@@ -19,10 +19,8 @@ function rounded(value: unknown): unknown {
   return value;
 }
 
-/** the chart of a .phc file, with its block areas and extras when it has them */
-export function decodePhc(data: Uint8Array): RawChart {
-  reset();
-  call("coo_phc_decode", ...bytes(data));
+/** the chart the last call left in slots 0 and 1, as `coo_phc_decode` gives it */
+export function readChart(): RawChart {
   const chart = JSON.parse(string(0)) as RawChart;
   // the text has 9 digits of each f32: the nearest f32 is the value itself, a note's type and time are integers
   chart.offset = Math.fround(chart.offset);
@@ -35,6 +33,13 @@ export function decodePhc(data: Uint8Array): RawChart {
   if (chart.blockAreaList) rounded(chart.blockAreaList);
   if (slot(1).length) chart.extras = JSON.parse(string(1));
   return chart;
+}
+
+/** the chart of a .phc file, with its block areas and extras when it has them */
+export function decodePhc(data: Uint8Array): RawChart {
+  reset();
+  call("coo_phc_decode", ...bytes(data));
+  return readChart();
 }
 
 export function encodePhc(raw: RawChart): Uint8Array {

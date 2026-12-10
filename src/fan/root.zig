@@ -19,10 +19,11 @@ pub const write = @import("write.zig");
 pub const Error = base.Error;
 pub const Diagnostic = base.Diagnostic;
 
-/// the .pez a chart came in. pec: a PEC chart, which a site may say without a package.
-/// offset: written over the chart's own
+/// the .pez a chart came in. pec: a PEC chart, which a site may say without a package
 pub const Package = struct {
     pec: bool = false,
+    /// seconds added to the offset the chart's text carries, which is then written again with "%.9g" (what
+    /// library.lua's official does with its site's offset). null or 0 leaves the chart's own
     offset: ?f64 = null,
     /// the manifest's table
     info: json.Value = .nil,
@@ -43,17 +44,94 @@ pub fn convert(arena: Allocator, chart: json.Value, pkg: *const Package, diag: *
     return bake.convert(arena, chart, pkg, diag);
 }
 
-/// library.lua's official: the BOM, PEC or "META" or an official chart passed through phc.parseJson,
-/// then pkg.offset written over its offset
+/// library.lua's official: the BOM taken off, then PEC text or Re:PhiEdit json (with "META") converted, or an
+/// official chart passed through phc.parseJson with pkg.offset added to its own
 pub fn official(arena: Allocator, source: []const u8, pkg: *const Package, diag: *Diagnostic) Error!phc.Chart {
-    _ = .{ arena, source, pkg, diag };
-    @panic("unported");
+    const body = if (std.mem.startsWith(u8, source, "\xef\xbb\xbf")) source[3..] else source;
+    var got = pkg.*;
+    got.pec = got.pec or !std.mem.startsWith(u8, body, "{");
+    if (got.offset != null and got.offset.? == 0) got.offset = null;
+    // rpe.lua is given no package without a manifest
+    const none = got.info == .nil or got.info == .bool and !got.info.bool;
+    const given: Package = if (none) .{ .pec = got.pec, .offset = got.offset } else got;
+    if (got.pec) return convert(arena, try pec.parse(arena, body, diag), &given, diag);
+    if (std.mem.find(u8, body, "\"META\"") != null) {
+        const chart = json.parse(arena, body) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Json => diag.refuse("malformed"),
+        };
+        return convert(arena, chart, &given, diag);
+    }
+    const offset = got.offset orelse return phc.parseJson(arena, body, diag);
+    return phc.parseJson(arena, try added(arena, body, offset, diag), diag);
 }
 
-/// the files the chart's extras name
+fn space(ch: u8) bool {
+    return ch == ' ' or (ch >= '\t' and ch <= '\r');
+}
+
+// the text with `offset` added to the number after its first "offset" key (lua's
+// gsub('"offset"%s*:%s*([%d.eE+-]+)', …, 1)), written back with "%.9g"
+fn added(arena: Allocator, chart: []const u8, offset: f64, diag: *Diagnostic) Error![]const u8 {
+    const key = "\"offset\"";
+    var from: usize = 0;
+    while (std.mem.findPos(u8, chart, from, key)) |at| {
+        from = at + 1;
+        var i = at + key.len;
+        while (i < chart.len and space(chart[i])) i += 1;
+        if (i == chart.len or chart[i] != ':') continue;
+        i += 1;
+        while (i < chart.len and space(chart[i])) i += 1;
+        const start = i;
+        while (i < chart.len and (std.ascii.isDigit(chart[i]) or std.mem.findScalar(u8, ".eE+-", chart[i]) != null)) i += 1;
+        if (i == start) continue;
+        const n: f64 = switch (base.num.tonumber(chart[start..i]) orelse return diag.refuse("malformed")) {
+            .int => |v| @floatFromInt(v),
+            .float => |v| v,
+        };
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        w.writeAll(chart[0..at]) catch return error.OutOfMemory;
+        w.writeAll("\"offset\":") catch return error.OutOfMemory;
+        base.fmt.g(w, n + offset, 9) catch return error.OutOfMemory;
+        w.writeAll(chart[i..]) catch return error.OutOfMemory;
+        return out.written();
+    }
+    return chart;
+}
+
+/// the files the chart's extras name (library.lua's named): each line's texture and hit sounds that aren't
+/// built in, then each effect's and video's file
 pub fn names(arena: Allocator, chart: *const phc.Chart) Error![]const []const u8 {
-    _ = .{ arena, chart };
-    @panic("unported");
+    const extras_text = chart.extras orelse return &.{};
+    const extras = json.parse(arena, extras_text) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Json => error.Refused,
+    };
+    var out: std.ArrayList([]const u8) = .empty;
+    if (extras != .map) return &.{};
+    for (json.items(extras.map.get("lines"))) |line| {
+        if (line != .map) continue;
+        try named(arena, &out, line.map.get("texture"));
+        for (json.items(line.map.get("looks"))) |look| {
+            const sound = if (look == .map) look.map.get("sound") else .nil;
+            if (sound == .string and isBuiltin(sound.string)) continue;
+            try named(arena, &out, sound);
+        }
+    }
+    for ([_][]const u8{ "effects", "videos" }) |list| {
+        for (json.items(extras.map.get(list))) |item| if (item == .map) try named(arena, &out, item.map.get("file"));
+    }
+    return out.items;
+}
+
+fn isBuiltin(sound: []const u8) bool {
+    for ([_][]const u8{ "tap", "drag", "flick" }) |name| if (std.mem.eql(u8, sound, name)) return true;
+    return false;
+}
+
+fn named(arena: Allocator, out: *std.ArrayList([]const u8), v: json.Value) Allocator.Error!void {
+    if (v == .string) try out.append(arena, v.string);
 }
 
 test {
@@ -66,4 +144,30 @@ test {
     _ = extra;
     _ = pec;
     _ = write;
+}
+
+const testing = std.testing;
+const fixtures = @import("fixtures");
+
+// as parity/fan.lua gives the cached .pez to the old path: its manifest and offset, no other file
+test "fixtures convert to the old path's charts" {
+    const cases = [_][3][]const u8{
+        .{ fixtures.rpe, fixtures.rpe_info, fixtures.rpe_golden },
+        .{ fixtures.rpe_extras, fixtures.rpe_extras_info, fixtures.rpe_extras_golden },
+        .{ fixtures.pec, fixtures.pec_info, fixtures.pec_golden },
+    };
+    for (cases) |case| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var diag: Diagnostic = .{};
+        const info = try json.parse(a, case[1]);
+        const pkg: Package = .{ .info = info, .offset = json.arith(info.map.get("offset")) orelse 0 };
+        const chart = try official(a, case[0], &pkg, &diag);
+        var file: std.ArrayList(u8) = .empty;
+        try phc.encode(a, &chart, &file);
+        const got = try phc.decode(a, file.items, &diag);
+        const want = try phc.decode(a, case[2], &diag);
+        try testing.expect(phc.eql(&got, &want));
+    }
 }

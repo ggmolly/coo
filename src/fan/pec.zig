@@ -356,8 +356,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
             const lead = ahead(alphas, n.start) orelse continue;
             const at = float(n.start);
             const shown = ahead(alphas, .{ .float = at - lead }) orelse lead;
-            if (time.marks.len == 0) return malformed(diag);
-            n.visible = time.at(at + 0.0) - time.at((at - shown) + 0.0);
+            n.visible = try time.at(at + 0.0, diag) - try time.at((at - shown) + 0.0, diag);
         }
         for (alphas) |*e| {
             e.start = hidden(e.start);

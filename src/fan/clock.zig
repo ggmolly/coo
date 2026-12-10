@@ -104,37 +104,49 @@ pub fn version(v: Value) f64 {
     return if (base.num.fmod(n, 1) == 0 and n >= -two31 and n < two31) n else 160;
 }
 
-pub const Mark = struct { beat: f64, sec: f64, bpm: f64 };
+/// bpm: the mark's bpm as written (rpe.lua keeps it so: it fails only where it's used), num its value as lua's
+/// arithmetic takes it, null when it takes none
+pub const Mark = struct {
+    beat: f64,
+    sec: f64,
+    bpm: Value,
+    num: ?f64,
+
+    /// mark.bpm in arithmetic: "malformed" as lua's arithmetic on nil or "abc" raises
+    pub fn tempo(m: Mark, diag: *Diagnostic) Error!f64 {
+        return m.num orelse diag.refuse("malformed");
+    }
+};
 
 /// the bpm list's marks, and beats to seconds through them
 pub const Clock = struct {
     marks: []const Mark,
 
-    /// clock(t): "malformed" for no marks or a beat lua can't do arithmetic on
+    /// clock(t): "malformed" for a beat lua can't do arithmetic on, then as at()
     pub fn sec(self: Clock, t: Value, diag: *Diagnostic) Error!f64 {
-        if (self.marks.len == 0) return diag.refuse("malformed");
-        return self.at(try beat(t, diag));
+        return self.at(try beat(t, diag), diag);
     }
 
-    /// the same from a beat already summed. marks must not be empty
-    pub fn at(self: Clock, b: f64) f64 {
+    /// the same from a beat already summed: "malformed" for no marks or a mark of no numeric bpm
+    pub fn at(self: Clock, b: f64, diag: *Diagnostic) Error!f64 {
+        if (self.marks.len == 0) return diag.refuse("malformed");
         var mark = self.marks[0];
         for (self.marks) |m| {
             if (m.beat <= b) mark = m;
         }
-        return mark.sec + (b - mark.beat) * 60 / mark.bpm;
+        return mark.sec + (b - mark.beat) * 60 / try mark.tempo(diag);
     }
 };
 
-/// the bpm list's marks: ipairs(bpms), each { startTime, bpm }
+/// the bpm list's marks: ipairs(bpms), each { startTime, bpm }. a bpm is only read as a number by the next mark
 pub fn newClock(arena: Allocator, bpms: Value, diag: *Diagnostic) Error!Clock {
-    const cx: Ctx = .{ .arena = arena, .diag = diag };
     const list = json.items(bpms);
     const marks = try arena.alloc(Mark, list.len);
     for (list, marks, 0..) |b, *m, i| {
         const at = try beat(get(b, "startTime"), diag);
-        const sec = if (i > 0) marks[i - 1].sec + (at - marks[i - 1].beat) * 60 / marks[i - 1].bpm else 0.0;
-        m.* = .{ .beat = at, .sec = sec, .bpm = try cx.num(get(b, "bpm")) };
+        const sec = if (i > 0) marks[i - 1].sec + (at - marks[i - 1].beat) * 60 / try marks[i - 1].tempo(diag) else 0.0;
+        const bpm = get(b, "bpm");
+        m.* = .{ .beat = at, .sec = sec, .bpm = bpm, .num = json.arith(bpm) };
     }
     return .{ .marks = marks };
 }

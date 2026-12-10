@@ -51,6 +51,22 @@ pub const Has = struct {
     }
 };
 
+/// what a value is as the key of a lua table: numbers by value, strings by their bytes, a table by itself (the
+/// mark `i` it's the bpm of). nil is no key: lua raises
+fn tableKey(cx: Ctx, v: Value, i: usize) Error![]const u8 {
+    return switch (v) {
+        .nil => cx.malformed(),
+        .bool => |b| if (b) "t" else "f",
+        .int, .float => key: {
+            const x = json.number(v).?;
+            const bits: u64 = @bitCast(if (x == 0) 0 else x);
+            break :key try std.mem.concat(cx.arena, u8, &.{ "n", std.mem.asBytes(&bits) });
+        },
+        .string => |bytes| try std.mem.concat(cx.arena, u8, &.{ "s", bytes }),
+        .list, .map => try std.mem.concat(cx.arena, u8, &.{ "i", std.mem.asBytes(&i) }),
+    };
+}
+
 /// a linear segment from va at a to vb at b, n values each (n of its bake), with the slopes a merged run allows
 pub const Seg = struct { a: f64, b: f64, va: [4]f64, vb: [4]f64, lo: [4]f64 = @splat(0), hi: [4]f64 = @splat(0) };
 pub const Segs = struct { list: []Seg, n: usize };
@@ -437,21 +453,18 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     if (!real) return diag.refuse("This chart has no notes");
     // the game bursts a held note every half beat of its line's bpm, so lines get the song's longest-lasting bpm,
     // which also sets the time unit notes are rounded to (1/32 beat)
-    var spent: std.AutoHashMapUnmanaged(u64, f64) = .empty;
-    const keyOf = struct {
-        fn keyOf(c: Ctx, bpm: f64) Error!u64 {
-            if (bpm != bpm) return c.malformed();
-            return @bitCast(if (bpm == 0) 0 else bpm);
-        }
-    }.keyOf;
-    for (marks, 0..) |m, i| {
-        const slot = try spent.getOrPutValue(arena, try keyOf(cx, m.bpm), 0);
+    var spent: std.StringHashMapUnmanaged(f64) = .empty;
+    const named = try arena.alloc([]const u8, marks.len);
+    for (marks, named, 0..) |m, *key, i| key.* = try tableKey(cx, m.bpm, i);
+    for (marks, named, 0..) |m, key, i| {
+        const slot = try spent.getOrPutValue(arena, key, 0);
         slot.value_ptr.* = slot.value_ptr.* + max(0, (if (i + 1 < marks.len) marks[i + 1].sec else finish) - m.sec);
     }
-    var bpm = marks[0].bpm;
-    for (marks) |m| {
-        if (spent.get(try keyOf(cx, m.bpm)).? > spent.get(try keyOf(cx, bpm)).?) bpm = m.bpm;
+    var best: usize = 0;
+    for (named, 0..) |key, i| {
+        if (spent.get(key).? > spent.get(named[best]).?) best = i;
     }
+    const bpm = try marks[best].tempo(diag);
     const tick = 1.875 / bpm;
 
     // whether the package has a file the chart names, which isn't shown without it

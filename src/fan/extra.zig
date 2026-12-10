@@ -170,13 +170,13 @@ pub fn extraKeys(cx: Ctx, text: []const u8, tick: f64, has: bake.Has, maxTime: f
             const time = try x.triple(get(b, "time"));
             if (clock.is(idx(time, 3), 0)) return x.invalid();
             const beat = try clock.beat(time, cx.diag);
-            const s = if (i > 0) marks[i - 1].sec + (beat - marks[i - 1].beat) * 60 / marks[i - 1].bpm else 0.0;
-            m.* = .{ .beat = beat, .sec = s, .bpm = json.number(at).? };
+            const s = if (i > 0) marks[i - 1].sec + (beat - marks[i - 1].beat) * 60 / marks[i - 1].num.? else 0.0;
+            m.* = .{ .beat = beat, .sec = s, .bpm = at, .num = json.number(at).? };
         }
         if (marks.len == 0) return x.invalid();
     } else {
         marks = try cx.arena.alloc(clock.Mark, 1);
-        marks[0] = .{ .beat = 0, .sec = 0, .bpm = json.number(bpm).? };
+        marks[0] = .{ .beat = 0, .sec = 0, .bpm = bpm, .num = json.number(bpm).? };
     }
     x.clk = .{ .marks = marks };
 

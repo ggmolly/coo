@@ -2,11 +2,20 @@
 // bun parity/fan.ts [--sample|--all] [--from N --count M]
 // the packages of parity/cache/pez/index.txt, each with its files then without has and file, both charts decoded
 // by the wrapper and compared by value. TS and Lua are two ports, so this only reports (same, within one f32 step,
-// different): it fails only when Zig refuses a chart the TS converts. what differs goes to parity/out/fan-ts/<id>.txt
+// different): it fails only when Zig refuses a chart the TS converts. what differs goes to parity/out/fan-ts/<id>.txt.
+// each package is converted by a process of its own (--one <id> full|bare), which keeps each under 2 GB
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { official } from "../../web/src/fan/chart";
 import { decodePhc, encodePhc } from "../ts/phc";
 import { convertFan } from "../ts/fan";
+import { bytes as input, call, reset, string } from "../ts/wasm";
+
+// a .phc's chart and extras text as the wrapper decodes it: equal texts are equal charts, no tree needed
+function decoded(phc: Uint8Array): string {
+  reset();
+  call("coo_phc_decode", ...input(phc));
+  return `${string(0)}\0${string(1)}`;
+}
 
 const CACHE = "parity/cache/pez";
 const OUT = "parity/out/fan-ts";
@@ -60,44 +69,52 @@ function compare(a: unknown, b: unknown, path: string, state: { near: boolean })
   }
 }
 
+// one package with or without its files, in a process of its own: what TS leaves behind is collected later the
+// bigger the wasm memory is, so a long run reached gigabytes. prints the outcome and its detail
+function one(id: string, bare: boolean): [keyof typeof counts, string] {
+  const bytes = readFileSync(`${CACHE}/${id}/chart`);
+  let ts: Uint8Array | undefined;
+  let zig: Uint8Array | undefined;
+  try {
+    ts = encodePhc(official(bytes, pkg(id, bare)));
+  } catch {}
+  try {
+    zig = convertFan(bytes, pkg(id, bare)).phc;
+  } catch (e) {
+    if (ts) return ["zig refuses", (e as Error).message];
+  }
+  if (!ts) return ["ts refuses", ""];
+  const state = { near: false };
+  // two decoded trees of a large chart take gigabytes: build them only when the texts differ
+  const found = decoded(ts) === decoded(zig!) ? undefined : compare(decodePhc(ts), decodePhc(zig!), "", state);
+  return found ? ["different", found] : [state.near ? "near" : "same", ""];
+}
+
+const counts = { same: 0, near: 0, different: 0, "ts refuses": 0, "zig refuses": 0 };
+const child = args.indexOf("--one");
+if (child >= 0) {
+  console.log(JSON.stringify(one(args[child + 1]!, args[child + 2] === "bare")));
+  process.exit(0);
+}
+
 const ids = readFileSync(`${CACHE}/index.txt`, "utf8").split("\n").filter(Boolean).sort();
 const want = Math.min(ids.length, Math.max(20, Math.ceil(ids.length / 20)));
 const picked = all ? ids : Array.from({ length: want }, (_, i) => ids[Math.floor((i * ids.length) / want)]!);
 const from = option("--from", 0);
 const to = Math.min(picked.length, from + option("--count", Infinity));
 
-const counts = { same: 0, near: 0, different: 0, "ts refuses": 0, "zig refuses": 0 };
 const refused: string[] = [];
 mkdirSync(OUT, { recursive: true });
 for (let i = from; i < to; i++) {
   const id = picked[i]!;
-  const bytes = readFileSync(`${CACHE}/${id}/chart`);
   for (const bare of [false, true]) {
     const name = bare ? `${id} without has and file` : id;
-    let ts: Uint8Array | undefined;
-    let zig: Uint8Array | undefined;
-    let why = "";
-    try {
-      ts = encodePhc(official(bytes, pkg(id, bare)));
-    } catch {}
-    try {
-      zig = convertFan(bytes, pkg(id, bare)).phc;
-    } catch (e) {
-      why = (e as Error).message;
-    }
-    if (!ts || !zig) {
-      if (ts) {
-        counts["zig refuses"]++;
-        refused.push(`${name}: ${why}`);
-      } else counts["ts refuses"]++;
-      continue;
-    }
-    const state = { near: false };
-    const found = compare(decodePhc(ts), decodePhc(zig), "", state);
-    if (found) {
-      counts.different++;
-      writeFileSync(`${OUT}/${name.replaceAll(" ", "-")}.txt`, `${found}\n`);
-    } else counts[state.near ? "near" : "same"]++;
+    const run = Bun.spawnSync(["bun", import.meta.path, "--one", id, bare ? "bare" : "full"], { stderr: "inherit" });
+    if (!run.success) throw new Error(`${name}: the child exited with ${run.exitCode}`);
+    const [kind, detail] = JSON.parse(run.stdout.toString()) as [keyof typeof counts, string];
+    counts[kind]++;
+    if (kind === "zig refuses") refused.push(`${name}: ${detail}`);
+    if (kind === "different") writeFileSync(`${OUT}/${name.replaceAll(" ", "-")}.txt`, `${detail}\n`);
   }
   if ((i - from + 1) % 10 === 0) console.error(`${i - from + 1}/${to - from} ${id}`);
 }

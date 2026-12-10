@@ -314,11 +314,7 @@ pub fn setEvents(doc: *Doc, ids: *Ids, sel: []const Id, k: Key, v: f64, out: *st
     for (found.items) |at| {
         if (at.list == .notes) continue;
         const e = itemAt(doc, at).ev;
-        try set(doc, out, e.id, k, switch (k) {
-            .from => e.from,
-            .to => e.to,
-            else => e.ease,
-        }, v);
+        try set(doc, out, e.id, k, if (k == .from) e.from else if (k == .to) e.to else e.ease, v);
     }
 }
 
@@ -435,9 +431,9 @@ pub fn clone(doc: *Doc, ids: *Ids, sel: []const Id, step: f64, made: *std.ArrayL
     try place(doc, ids, &clip, last - clip.origin + step, null, made, out);
 }
 
-/// the ids of every note and event of a line
-pub fn selectAll(arena: Allocator, doc: *const Doc, line: Id) Allocator.Error![]Id {
-    const in = &doc.lines.items[lineAt(doc, line) orelse return &.{}];
+/// the ids of every note and event of a line, refused for a line the document lacks
+pub fn selectAll(arena: Allocator, doc: *const Doc, line: Id) Error![]Id {
+    const in = &doc.lines.items[lineAt(doc, line) orelse return error.Refused];
     var count = in.notes.items.len;
     for (in.tracks) |track| count += track.items.len;
     const out = try arena.alloc(Id, count);

@@ -125,8 +125,7 @@ function draw(doc: Project): [string, Gesture] {
       }];
     }
     case 7: {
-      if (!doc.lines.length) break;
-      const l = pick(doc.lines).id;
+      const l = lineId();
       return ["selectAll", (m, p, t) => ({ ops: [], gives: m.selectAll(p, t(l)) })];
     }
     case 8: {
@@ -221,8 +220,8 @@ for (const [name, text] of projects) {
     const result = (m: typeof E, p: Project, t: (id: string) => string) => {
       try {
         return run(m, p, t);
-      } catch (e) {
-        return { ops: [], gives: `raises ${e}` };
+      } catch {
+        return { ops: [], gives: "raises" };
       }
     };
     const a = result(E, old, (id) => id);

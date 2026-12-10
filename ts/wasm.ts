@@ -60,6 +60,33 @@ export function text(value: string): [number, number] {
   return bytes(encoder.encode(value));
 }
 
+/** room for `count` f64 in the call's memory, aligned so a Float64Array reads them */
+export function floats(count: number): number {
+  const ptr = wasm.coo_alloc(count * 8 + 7) >>> 0;
+  if (!ptr) throw new Error("out of memory");
+  return ptr + (-ptr & 7);
+}
+
+/**
+ * JSON.stringify keeping -0 as -0.0, which base.json and phc read back. other numbers not finite are null as there,
+ * the infinities 1e999 and -1e999 with `infinite`, or refused (malformed) with `finite`
+ */
+export function json(value: unknown, numbers: "null" | "infinite" | "finite" = "null"): string | undefined {
+  if (typeof value === "number") {
+    if (Object.is(value, -0)) return "-0.0";
+    if (Number.isFinite(value)) return String(value);
+    if (numbers === "finite") throw new Error("malformed");
+    return numbers === "infinite" && !Number.isNaN(value) ? (value > 0 ? "1e999" : "-1e999") : "null";
+  }
+  if (Array.isArray(value)) return `[${value.map((item) => json(item, numbers) ?? "null").join(",")}]`;
+  if (!value || typeof value !== "object") return JSON.stringify(value);
+  const fields = Object.entries(value).flatMap(([key, item]) => {
+    const written = json(item, numbers);
+    return written === undefined ? [] : [`${JSON.stringify(key)}:${written}`];
+  });
+  return `{${fields.join(",")}}`;
+}
+
 /** an input that outlives the call, until `drop(ptr, len)` */
 export function keep(data: Uint8Array): [number, number] {
   return place(data, wasm.coo_keep(data.length));

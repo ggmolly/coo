@@ -1,7 +1,7 @@
 import { framesOf, headerOf, type ReplayFrame, type ReplayHeader, type Tally } from "./replay";
 import { WINDOWS, windowsOf } from "./rules";
 import type { RawBlockArea } from "./types";
-import { bytes, call, keep, reset, slot, string, text, view, wasm } from "./wasm";
+import { bytes, call, json, keep, reset, slot, string, text, view, wasm } from "./wasm";
 
 // perfect, good and bad windows in seconds: normal play's are the modifiers' (src/modifiers.ts), challenge mode
 // narrows them to these plus half the average of the last 10 delta times
@@ -151,24 +151,6 @@ export function mirrorBlock(b: RawBlockArea): RawBlockArea {
 export const visible = (b: RawBlockArea, t: number) => b.appearTime <= t && t < b.disappearTime;
 export const enabled = (b: RawBlockArea, t: number) => b.enableTime <= t && t < b.disableTime;
 
-// a block as json keeping every number's bits: JSON.stringify writes -0 as 0 and the infinities as null
-function blockJson(value: unknown): string {
-  if (typeof value === "number")
-    return Object.is(value, -0)
-      ? "-0.0"
-      : Number.isFinite(value)
-        ? String(value)
-        : Number.isNaN(value)
-          ? "null"
-          : value > 0
-            ? "1e999"
-            : "-1e999";
-  if (Array.isArray(value)) return `[${value.map(blockJson).join(",")}]`;
-  if (!value || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  const fields = Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}:${blockJson(item)}`);
-  return `{${fields.join(",")}}`;
-}
-
 // each block is handed to the wasm once, freed with it
 const blocks = new WeakMap<RawBlockArea, number>();
 const freed = new FinalizationRegistry<number>((handle) => wasm.coo_block_free!(handle));
@@ -180,7 +162,7 @@ export function blockPose(b: RawBlockArea, t: number, W: number, H: number): Blo
   let handle = blocks.get(b);
   if (handle === undefined) {
     reset();
-    handle = wasm.coo_block_new!(...text(blockJson(b)));
+    handle = wasm.coo_block_new!(...text(json(b, "infinite")!));
     if (!handle) throw new Error(string(0));
     blocks.set(b, handle);
     freed.register(b, handle);

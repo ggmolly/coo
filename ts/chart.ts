@@ -1,6 +1,6 @@
 // tracks of linear segments sampled at a time, in the track's own unit (ticks for a chart's). handles are native
 // objects kept until `freeChart`
-import { bytes, memory, reset, wasm } from "./wasm";
+import { bytes, floats, memory, reset, wasm } from "./wasm";
 
 export type Track = number;
 export type Curve = number;
@@ -16,13 +16,6 @@ function handle(made: number): number {
 function place(list: Float64Array | Uint32Array, size = 1): [number, number] {
   const [ptr] = bytes(new Uint8Array(list.buffer, list.byteOffset, list.byteLength));
   return [ptr, list.length / size];
-}
-
-// room for `count` f64 in the call's memory, aligned so a Float64Array reads them
-function floats(count: number): number {
-  const ptr = wasm.coo_alloc(count * 8 + 7) >>> 0;
-  if (!ptr) throw new Error("out of memory");
-  return ptr + (-ptr & 7);
 }
 
 /** 4 numbers per segment: s, e, a, b */

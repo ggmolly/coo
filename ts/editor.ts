@@ -1,10 +1,9 @@
 import { readChart } from "./phc";
 import type { RawBlockArea, RawChart } from "./types";
-import { bytes, call, reset, slot, string, text, view, wasm } from "./wasm";
+import { bytes, call, floats, json, memory, reset, slot, string, text, wasm } from "./wasm";
 
-// the chart editor's document, its gestures as ops, its session, its bake and the pure parts of its link.
-// a Project handed out here is a mirror of a native document: frozen by convention, rebuilt by path copying from
-// the change log of each call. a Project it does not know (read from storage, made by hand) is loaded for the call
+// the chart editor: a Project handed out here mirrors a native document, rebuilt by path copying from each call's
+// change log. one it does not know (from storage, made by hand) is loaded from its json, frozen by convention
 
 /** ticks per beat: 2^5 * 3^2 * 5 * 7, one official tick (1/32 beat) is 315 */
 export const TPB = 10080;
@@ -69,34 +68,16 @@ export type Op =
   | { op: "del"; id: Id }
   | { op: "set"; id: Id; k: string; v: unknown };
 
-// JSON.stringify keeping what it loses and base.json reads: -0 and the infinities. NaN stays null
-function exact(value: unknown): string | undefined {
-  if (typeof value === "number")
-    return Object.is(value, -0)
-      ? "-0.0"
-      : Number.isFinite(value)
-        ? String(value)
-        : Number.isNaN(value)
-          ? "null"
-          : value > 0
-            ? "1e999"
-            : "-1e999";
-  if (Array.isArray(value)) return `[${value.map((item) => exact(item) ?? "null").join(",")}]`;
-  if (!value || typeof value !== "object") return JSON.stringify(value);
-  const fields = Object.entries(value).flatMap(([key, item]) => {
-    const written = exact(item);
-    return written === undefined ? [] : [`${JSON.stringify(key)}:${written}`];
-  });
-  return `{${fields.join(",")}}`;
-}
+// what crosses into the wasm: json keeping -0, refusing what it cannot hold (NaN and the infinities)
+const exact = (value: unknown): string => json(value, "finite") ?? "null";
 
 // documents --------------------------------------------------------------------------------------------------------
 
 /**
- * a native document and its bake cache. `root` is the one mirror it matches: older roots load again when used.
- * `alone`: js holds the document alone and changes it in place. `keep` holds what owns it
+ * a native document, its bake cache and the one `root` it matches (older roots load again). `alone`: changed in
+ * place, `raw`: root is a caller's project rather than a mirror, `keep`: what owns the document
  */
-type Ref = { doc: number; cache: number; root: Project; alone?: boolean; keep?: object };
+type Ref = { doc: number; cache: number; root?: Project; handle?: number; alone?: boolean; raw?: boolean; keep?: object };
 
 const refs = new WeakMap<Project, Ref>();
 const opened = new FinalizationRegistry<number>((handle) => wasm.coo_editor_open_free!(handle));
@@ -109,13 +90,18 @@ function partsOf(handle: number): [number, number] {
   return [read.getUint32(0, true), read.getUint32(4, true)];
 }
 
-/** a document handle js holds from here, freed once no mirror names it */
-function own(handle: number, root: Project): Ref {
+/** a document handle js holds from here, freed once nothing names its Ref */
+function own(handle: number, raw = false): Ref {
   const [doc, cache] = partsOf(handle);
-  const ref = { doc, cache, root, alone: true };
-  refs.set(root, ref);
-  opened.register(ref, handle);
+  const ref: Ref = { doc, cache, handle, alone: !raw, raw };
+  opened.register(ref, handle, ref);
   return ref;
+}
+
+function bind(ref: Ref, root: Project): Project {
+  ref.root = root;
+  refs.set(root, ref);
+  return root;
 }
 
 function known(doc: Project): Ref | undefined {
@@ -123,17 +109,23 @@ function known(doc: Project): Ref | undefined {
   return ref?.root === doc ? ref : undefined;
 }
 
-/** f given the document of a mirror, or of a project loaded for the call. call `reset` first */
-function withDoc<T>(doc: Project, f: (ref: Ref) => T): T {
+// the documents loaded for projects the wrapper did not make, the last 4: a drag's first root loads once. one pushed
+// out is freed at once, its project loading again when used
+const loaded: Ref[] = [];
+
+/** the document of a mirror, or of a project loaded from its json. call `reset` first */
+function docOf(doc: Project): Ref {
   const ref = known(doc);
-  if (ref) return f(ref);
-  const handle = wasm.coo_editor_open!(...text(exact(doc)!));
-  const [d, cache] = partsOf(handle);
-  try {
-    return f({ doc: d, cache, root: doc });
-  } finally {
-    wasm.coo_editor_open_free!(handle);
+  if (ref) return ref;
+  const load = own(wasm.coo_editor_open!(...text(exact(doc))), true);
+  bind(load, doc);
+  if (loaded.push(load) > 4) {
+    const out = loaded.shift()!;
+    refs.delete(out.root!);
+    opened.unregister(out);
+    wasm.coo_editor_open_free!(out.handle!);
   }
+  return load;
 }
 
 type Put = Extract<Op, { op: "put" }>;
@@ -261,23 +253,20 @@ export function apply(doc: Project, ops: Op[]): { doc: Project; inv: Op[] } {
   const ref = known(doc);
   // a document js holds alone changes in place, its older root loading again when used
   if (ref?.alone) {
-    call("coo_editor_apply", ref.doc, ref.cache, ...text(exact(ops)!));
+    const failed = wasm.coo_editor_apply!(ref.doc, ref.cache, ...text(exact(ops)));
+    // 2: out of memory past the change, the document matches doc no more, which loads again when used
+    if (failed === 2) refs.delete(doc);
+    if (failed) throw new Error(string(0));
     const inv = JSON.parse(string(0)) as Op[];
-    ref.root = replay(doc, string(1));
-    refs.set(ref.root, ref);
-    return { doc: ref.root, inv };
+    return { doc: bind(ref, replay(doc, string(1))), inv };
   }
   // a session's document or a project loaded: a copy, which a session's mirror shares its branches with
-  const copy = own(ref ? wasm.coo_editor_copy!(ref.doc) : wasm.coo_editor_open!(...text(exact(doc)!)), doc);
-  call("coo_editor_apply", copy.doc, copy.cache, ...text(exact(ops)!));
+  const copy = own(ref ? wasm.coo_editor_copy!(ref.doc) : wasm.coo_editor_open!(...text(exact(doc))));
+  if (wasm.coo_editor_apply!(copy.doc, copy.cache, ...text(exact(ops)))) throw new Error(string(0));
   const inv = JSON.parse(string(0)) as Op[];
-  if (ref) copy.root = replay(doc, string(1));
-  else {
-    call("coo_editor_mirror", copy.doc);
-    copy.root = JSON.parse(string(0)) as Project;
-  }
-  refs.set(copy.root, copy);
-  return { doc: copy.root, inv };
+  if (ref && !ref.raw) return { doc: bind(copy, replay(doc, string(1))), inv };
+  call("coo_editor_mirror", copy.doc);
+  return { doc: bind(copy, JSON.parse(string(0)) as Project), inv };
 }
 
 // time
@@ -291,7 +280,7 @@ export const round = (x: number): number => wasm.coo_editor_round!(x);
 /** the marks of a sorted BPM list, the first one starting at tick 0 whatever its beat */
 export function tempo(bpm: Bpm[]): Mark[] {
   reset();
-  call("coo_editor_tempo", ...floats(bpm.flatMap((b) => [b.beat, b.bpm])), bpm.length);
+  call("coo_editor_tempo", numbers(bpm.flatMap((b) => [b.beat, b.bpm])), bpm.length);
   const marks = floatsOf(0);
   return bpm.map((_, i) => ({ tick: marks[i * 3]!, sec: marks[i * 3 + 1]!, bpm: marks[i * 3 + 2]! }));
 }
@@ -313,8 +302,10 @@ export function snap(tick: number, divisor: number): number {
 export const gridOf = (tick: number): number => wasm.coo_editor_grid!(tick);
 
 /** numbers as an input of f64 */
-function floats(values: number[]): [number, number] {
-  return bytes(new Uint8Array(new Float64Array(values).buffer));
+function numbers(values: number[]): number {
+  const at = floats(values.length);
+  new Float64Array(memory.buffer, at, values.length).set(values);
+  return at;
 }
 
 /** slot i as f64, copied */
@@ -338,7 +329,7 @@ function kept(list: Ev[] | Note[] | Mark[], kind: 0 | 1 | 2): number {
   if (handle === undefined) {
     reset();
     const values = (list as Record<string, number>[]).flatMap((o) => FIELDS[kind].map((k) => o[k]!));
-    handle = wasm.coo_editor_keep!(kind, floats(values)[0], list.length);
+    handle = wasm.coo_editor_keep!(kind, numbers(values), list.length);
     if (!handle) throw new Error("out of memory");
     lists.set(list, handle);
     unkept.register(list, handle);
@@ -364,11 +355,9 @@ export type Clip = { origin: number; items: Item[] };
 /** coo_editor_call: slots 0 and 1 as json texts, read before anything else runs */
 function calls(doc: Project | undefined, name: string, ...args: unknown[]): [string, string] {
   reset();
-  const run = (d: number): [string, string] => {
-    call("coo_editor_call", d, ...text(name), ...text(exact(args)!));
-    return [string(0), string(1)];
-  };
-  return doc ? withDoc(doc, (ref) => run(ref.doc)) : run(0);
+  const d = doc ? docOf(doc).doc : 0;
+  call("coo_editor_call", d, ...text(name), ...text(exact(args)));
+  return [string(0), string(1)];
 }
 
 function answer<T>(doc: Project | undefined, name: string, ...args: unknown[]): T {
@@ -481,6 +470,8 @@ export function copy(doc: Project, ids: Iterable<Id>): Clip {
 
 /** pastes at a tick: a clip from one line goes to `lineId`, else each object to its own line */
 export function paste(doc: Project, clip: Clip, tick: number, lineId: Id): Made {
+  // an empty clip's origin is Infinity, which json cannot hold: it pastes nothing
+  if (!clip.items.length) return { ops: [], ids: [] };
   return made(doc, "paste", exact(clip), tick, lineId);
 }
 
@@ -534,8 +525,11 @@ export const removeBpm = (doc: Project, id: Id, keep: Keep): Op[] => gesture(doc
 export const setOffset = (doc: Project, offset: number): Op[] => gesture(doc, "setOffset", offset);
 
 /** the BPM of taps (ms) once there are four: the first two are ignored, the rest averaged */
-export const tapBpm = (taps: number[]): number | undefined =>
-  answer<number | null>(undefined, "tapBpm", taps) ?? undefined;
+export const tapBpm = (taps: number[]): number | undefined => {
+  reset();
+  const bpm = wasm.coo_editor_tap!(numbers(taps), taps.length);
+  return Number.isNaN(bpm) ? undefined : bpm;
+};
 
 // session
 
@@ -566,14 +560,14 @@ const sessions = new FinalizationRegistry<number>((handle) => wasm.coo_editor_se
 // what coo_editor_session_call does
 const CALLS = { preview: 0, cancel: 1, commit: 2, commitOps: 3, undo: 4, redo: 5, remote: 6, select: 7 };
 
-// a gesture's previews each replace the last, then commit as one undo step. each committed step is
-// told to `heard`, and ops from elsewhere come in through `remote`, outside the history. the line edited passes to
-// its neighbour when it goes, as session.lua
+// a gesture's previews each replace the last, then commit as one undo step told to `heard`. ops from elsewhere come
+// in through `remote`, outside the history. the line edited passes to its neighbour when it goes, as session.lua
 export function session(start: Project, heard: (ops: Op[]) => void): Session {
   reset();
-  const handle = withDoc(start, (ref) => wasm.coo_editor_session_new!(ref.doc));
+  const from = docOf(start);
+  const handle = wasm.coo_editor_session_new!(from.doc);
   const [doc, cache] = partsOf(handle);
-  if (!known(start)) {
+  if (from.raw) {
     call("coo_editor_mirror", doc);
     start = JSON.parse(string(0)) as Project;
   }
@@ -589,20 +583,19 @@ export function session(start: Project, heard: (ops: Op[]) => void): Session {
   const run = (what: number, input?: string) => {
     reset();
     const bits = wasm.coo_editor_session_call!(handle, what, ...(input === undefined ? [0, 0] : text(input)));
-    const next = replay(state.doc, string(1));
-    if (next !== state.doc) {
-      ref.root = next;
-      refs.set(next, ref);
-    }
-    const told = bits & 8 ? (JSON.parse(string(2)) as Op[]) : undefined;
     const failed = bits & 1 ? string(0) : undefined;
-    state = {
-      ...state,
-      doc: next,
-      line: bits & 16 ? string(3) : undefined,
-      canUndo: (bits & 2) > 0,
-      canRedo: (bits & 4) > 0,
-    };
+    if (failed !== undefined && !(bits & 32)) throw new Error(failed);
+    const told = bits & 8 ? (JSON.parse(string(2)) as Op[]) : undefined;
+    const line = bits & 16 ? (JSON.parse(string(3)) as Id) : undefined;
+    let next = state.doc;
+    if (failed === undefined) next = replay(state.doc, string(1));
+    else {
+      // refused once changed, or out of memory: the mirror is read again from the document
+      call("coo_editor_mirror", doc);
+      next = JSON.parse(string(0)) as Project;
+    }
+    if (next !== state.doc) bind(ref, next);
+    state = { ...state, doc: next, line, canUndo: (bits & 2) > 0, canRedo: (bits & 4) > 0 };
     for (const watcher of watchers) watcher();
     if (told) heard(told);
     if (failed !== undefined) throw new Error(failed);
@@ -624,12 +617,12 @@ export function session(start: Project, heard: (ops: Op[]) => void): Session {
     remote: (ops) => run(CALLS.remote, exact(ops)),
     select(ids, line) {
       state = { ...state, selection: new Set(ids) };
-      run(CALLS.select, line ?? "");
+      run(CALLS.select, line === undefined ? undefined : exact(line));
     },
   };
   // the session lives as long as a mirror of its document or itself
-  const ref: Ref = { doc, cache, root: start, keep: self };
-  refs.set(start, ref);
+  const ref: Ref = { doc, cache, keep: self };
+  bind(ref, start);
   sessions.register(self, handle);
   return self;
 }
@@ -651,10 +644,9 @@ export function officialClock(bpm: Bpm[], base: number): (tick: number) => numbe
 /** the project in the official chart format (version 3) */
 export function bake(project: Project): RawChart {
   reset();
-  const chart = withDoc(project, (ref) => {
-    call("coo_editor_bake", ref.doc, ref.cache, 0);
-    return readChart();
-  });
+  const ref = docOf(project);
+  call("coo_editor_bake", ref.doc, ref.cache, 0);
+  const chart = readChart();
   // the block areas as the project holds them
   delete chart.blockAreaList;
   if (project.blocks) chart.blockAreaList = project.blocks;
@@ -663,10 +655,9 @@ export function bake(project: Project): RawChart {
 
 export const exportPhc = (doc: Project): Uint8Array => {
   reset();
-  return withDoc(doc, (ref) => {
-    call("coo_editor_bake", ref.doc, ref.cache, 1);
-    return slot(0).slice();
-  });
+  const ref = docOf(doc);
+  call("coo_editor_bake", ref.doc, ref.cache, 1);
+  return slot(0).slice();
 };
 
 type Kind =
@@ -696,9 +687,9 @@ export function verify(doc: Project, songSeconds?: number): Issue[] {
 /** a project from a .phc or an official chart's json, at the BPM of its line with the most notes */
 export function importChart(source: Uint8Array, meta: Partial<Meta> = {}): Project {
   reset();
-  const handle = wasm.coo_editor_import!(...bytes(source), ...text(exact(meta)!));
-  partsOf(handle);
-  return own(handle, JSON.parse(string(1)) as Project).root;
+  const shell = exact({ id: "", meta: { ...META, ...meta }, offset: 0, bpm: [], lines: [] });
+  const ref = own(wasm.coo_editor_import!(...bytes(source), ...text(shell)));
+  return bind(ref, JSON.parse(string(1)) as Project);
 }
 
 // link
@@ -730,10 +721,10 @@ export interface Transport {
 // seconds a playing follower may drift before it seeks, or the sound's owner before it corrects
 export const JUMP = 0.25;
 export const DRIFT = 0.02;
-/** seconds between two looks at the clocks */
-export const TICK = 0.25;
-// the least seconds between two playback states said, so a drag stays far under the relay's message limit
-export const SAY_EVERY = 0.1;
+/** ms between two looks at the clocks */
+export const TICK = 250;
+// the least ms between two playback states said, so a drag stays far under the relay's message limit
+export const SAY_EVERY = 100;
 
 // both ends compute the same outcome from the two `have`
 export type Outcome =
@@ -754,7 +745,7 @@ export function snapshot(doc: Project): Op[] {
 // parts of at most 12000 bytes of json, a longer op alone: each message must be valid alone
 export function cut(ops: Op[]): Op[][] {
   reset();
-  call("coo_editor_cut", ...text(exact(ops)!));
+  call("coo_editor_cut", ...text(exact(ops)));
   const counts = slot(0);
   const read = new DataView(counts.buffer, counts.byteOffset, counts.byteLength);
   const parts: Op[][] = [];

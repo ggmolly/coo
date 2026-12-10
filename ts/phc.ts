@@ -1,5 +1,5 @@
 import type { RawChart } from "./types";
-import { bytes, call, reset, slot, string, text } from "./wasm";
+import { bytes, call, json, reset, slot, string, text } from "./wasm";
 
 const LISTS = [
   "speedEvents",
@@ -40,18 +40,6 @@ export function decodePhc(data: Uint8Array): RawChart {
   reset();
   call("coo_phc_decode", ...bytes(data));
   return readChart();
-}
-
-// JSON.stringify writes -0 as 0, the file keeps the f32's sign
-function json(value: unknown): string | undefined {
-  if (Object.is(value, -0)) return "-0";
-  if (Array.isArray(value)) return `[${value.map((item) => json(item) ?? "null").join(",")}]`;
-  if (!value || typeof value !== "object") return JSON.stringify(value);
-  const fields = Object.entries(value).flatMap(([key, item]) => {
-    const written = json(item);
-    return written === undefined ? [] : [`${JSON.stringify(key)}:${written}`];
-  });
-  return `{${fields.join(",")}}`;
 }
 
 // the tail texts are web's JSON.stringify, -0 being 0 there

@@ -69,16 +69,17 @@ fn hold(doc: Doc) u32 {
     return handOut(handle, &open.doc, &open.cache);
 }
 
-fn written(doc: *const Doc) Allocator.Error![]const u8 {
+// the text f writes as its last argument, in the call arena
+fn print(comptime f: anytype, args: anytype) Allocator.Error![]const u8 {
     var text: Writer.Allocating = .init(abi.arena());
-    editor.write(doc, &text.writer) catch return error.OutOfMemory;
+    @call(.auto, f, args ++ .{&text.writer}) catch return error.OutOfMemory;
     return text.written();
 }
 
 // a document of its own with what doc holds
 fn copied(doc: *const Doc) Error!Doc {
     var diag = refusal();
-    return editor.parse(gpa, try written(doc), &diag);
+    return editor.parse(gpa, try print(editor.write, .{doc}), &diag);
 }
 
 /// project.json -> a document handle, slot 0 its document and cache pointers. 0 and the message when refused
@@ -101,14 +102,13 @@ export fn coo_editor_open_free(handle: u32) void {
 
 /// slot 0: the document's project.json
 export fn coo_editor_mirror(doc: u32) u32 {
-    abi.out(0, written(abi.at(Doc, doc)) catch return abi.refuse("out of memory"));
+    abi.out(0, print(editor.write, .{abi.at(Doc, doc)}) catch return abi.refuse("out of memory"));
     return 0;
 }
 
-// the change log as the wrapper replays it on its mirror: ["i", list, line, index, id, put], ["r", list, line,
-// index], ["s", list, line, index, put], ["m", meta], ["o", offset], ["b", blocks]. put is a put op of the object's
-// value once the call is over, null when the document no longer holds it (it is removed later in the log)
-fn writeChanges(w: *Writer, doc: *const Doc, changes: []const editor.Change) Writer.Error!void {
+// the change log the wrapper replays: ["i", list, line, index, id, put], ["r", list, line, index], ["s", list, line,
+// index, put], ["m", meta], ["o", offset], ["b", blocks]. put is the object's value at the end, null once removed
+fn writeChanges(doc: *const Doc, changes: []const editor.Change, w: *Writer) Writer.Error!void {
     try w.writeByte('[');
     for (changes, 0..) |change, i| {
         if (i > 0) try w.writeByte(',');
@@ -186,19 +186,12 @@ fn writeMeta(w: *Writer, meta: *const editor.Meta) Writer.Error!void {
     try w.writeByte('}');
 }
 
-fn opsText(doc: *const Doc, ops: []const Op) Allocator.Error![]const u8 {
-    var text: Writer.Allocating = .init(abi.arena());
-    editor.writeOps(doc, ops, &text.writer) catch return error.OutOfMemory;
-    return text.written();
+fn quote(text: []const u8, w: *Writer) Writer.Error!void {
+    return json.string(w, text);
 }
 
-fn changesText(doc: *const Doc, changes: []const editor.Change) Allocator.Error![]const u8 {
-    var text: Writer.Allocating = .init(abi.arena());
-    writeChanges(&text.writer, doc, changes) catch return error.OutOfMemory;
-    return text.written();
-}
-
-/// ops json applied to the document in place. slot 0: the inverse ops, slot 1: the change log
+/// ops json applied to the document in place. slot 0: the inverse ops, slot 1: the change log. returns 1 refused
+/// (unchanged), 2 out of memory once changed
 export fn coo_editor_apply(doc_ptr: u32, cache: u32, ptr: u32, len: u32) u32 {
     const doc = abi.at(Doc, doc_ptr);
     const arena = abi.arena();
@@ -212,8 +205,8 @@ export fn coo_editor_apply(doc_ptr: u32, cache: u32, ptr: u32, len: u32) u32 {
     defer log.deinit(gpa);
     editor.apply(doc, arena, ops, &inv, &dirty, &log) catch |err| return abi.fail(err, &diag);
     editor.forget(abi.at(editor.Cache, cache), dirty.keys());
-    abi.out(0, opsText(doc, inv.items) catch return abi.refuse("out of memory"));
-    abi.out(1, changesText(doc, log.items) catch return abi.refuse("out of memory"));
+    abi.out(0, print(editor.writeOps, .{ doc, inv.items }) catch return abi.refuse("out of memory") + 1);
+    abi.out(1, print(writeChanges, .{ doc, log.items }) catch return abi.refuse("out of memory") + 1);
     return 0;
 }
 
@@ -237,45 +230,62 @@ export fn coo_editor_session_free(handle: u32) void {
 
 const Call = enum(u32) { preview, cancel, commit, commit_ops, undo, redo, remote, select };
 
-/// a session's call with its ops json (the line's id for select, none to keep it). returns bits: 1 refused (the
-/// message in slot 0), 2 can undo, 4 can redo, 8 a step was heard (its ops in slot 2), 16 a line is edited (its id
-/// in slot 3). slot 1 is the change log, which the wrapper replays even when refused
+/// a session's call with its ops json, or the json string of the line for select. returns bits: 1 refused (slot 0),
+/// 2 can undo, 4 can redo, 8 a step was heard (slot 2), 16 a line is edited (slot 3), 32 changed though refused
 export fn coo_editor_session_call(handle: u32, what: u32, ptr: u32, len: u32) u32 {
     const e = abi.at(Edit, handle);
     const s = &e.session;
+    const arena = abi.arena();
+    const call = std.enums.fromInt(Call, what) orelse return abi.refuse("malformed");
+    const input = abi.input(ptr, len);
     var diag = refusal();
-    const failed = if (run(s, std.enums.fromInt(Call, what) orelse return 1, abi.input(ptr, len), &diag)) false else |err| fail: {
+    // read before the session runs: a refused text leaves the last call's report unread
+    const ops: []const Op = switch (call) {
+        .preview, .commit_ops, .remote => editor.readOps(arena, &s.doc, input, &diag) catch |err| return abi.fail(err, &diag),
+        else => &.{},
+    };
+    const line: ?Id = if (call != .select or input.len == 0) null else switch (json.parse(arena, input) catch return abi.refuse("malformed")) {
+        .string => |text| s.doc.intern(text) catch return abi.refuse("out of memory"),
+        else => return abi.refuse("malformed"),
+    };
+    const failed = if (run(s, call, ops, line)) false else |err| fail: {
         _ = abi.fail(err, &diag);
         break :fail true;
     };
     const changes = s.changes();
     editor.forget(&e.cache, if (changes.len == 1 and changes[0] == .reset) null else s.dirty());
-    abi.out(1, changesText(&s.doc, changes) catch return abi.refuse("out of memory") | 1);
-    var bits: u32 = @intFromBool(failed);
+    if (failed and changes.len == 0) return 1;
+    // the wrapper reads the whole document again on 32, its change log being of no use
+    const bits = report(s) catch return abi.refuse("out of memory") | 32;
+    return if (failed) bits | 1 | 32 else bits;
+}
+
+fn report(s: *editor.Session) Allocator.Error!u32 {
+    var bits: u32 = 0;
+    abi.out(1, try print(writeChanges, .{ &s.doc, s.changes() }));
     if (s.canUndo()) bits |= 2;
     if (s.canRedo()) bits |= 4;
     if (s.heard()) |told| {
-        abi.out(2, opsText(&s.doc, told) catch return abi.refuse("out of memory") | 1);
+        abi.out(2, try print(editor.writeOps, .{ &s.doc, told }));
         bits |= 8;
     }
     if (s.line) |line| {
-        abi.out(3, s.doc.text(line));
+        abi.out(3, try print(quote, .{s.doc.text(line)}));
         bits |= 16;
     }
     return bits;
 }
 
-fn run(s: *editor.Session, what: Call, input: []const u8, diag: *base.Diagnostic) Error!void {
-    const arena = abi.arena();
-    switch (what) {
-        .preview => try s.preview(try editor.readOps(arena, &s.doc, input, diag)),
+fn run(s: *editor.Session, call: Call, ops: []const Op, line: ?Id) Error!void {
+    switch (call) {
+        .preview => try s.preview(ops),
         .cancel => try s.cancel(),
         .commit => try s.commit(null),
-        .commit_ops => try s.commit(try editor.readOps(arena, &s.doc, input, diag)),
+        .commit_ops => try s.commit(ops),
         .undo => try s.undo(),
         .redo => try s.redo(),
-        .remote => try s.remote(try editor.readOps(arena, &s.doc, input, diag)),
-        .select => try s.select(&.{}, if (input.len > 0) try s.doc.intern(input) else null),
+        .remote => try s.remote(ops),
+        .select => try s.select(&.{}, line),
     }
 }
 
@@ -291,32 +301,8 @@ export fn coo_editor_bake(doc: u32, cache: u32, encode: u32) u32 {
     return 0;
 }
 
-const Malformed = error{Malformed};
-
-fn metaOf(v: json.Value) Malformed!editor.Meta {
-    if (v != .map) return error.Malformed;
-    var meta: editor.Meta = .{};
-    inline for (.{ "title", "composer", "charter", "illustrator", "level", "cover" }) |key| switch (v.map.get(key)) {
-        .nil => {},
-        .string => |text| @field(meta, key) = text,
-        else => return error.Malformed,
-    };
-    inline for (.{ "difficulty", "bar" }) |key| if (v.map.get(key) != .nil) {
-        @field(meta, key) = json.number(v.map.get(key)) orelse return error.Malformed;
-    };
-    const audio = v.map.get("audio");
-    if (audio != .nil) {
-        if (audio != .map) return error.Malformed;
-        const hash = audio.map.get("hash");
-        const kind = audio.map.get("type");
-        if (hash != .string or kind != .string) return error.Malformed;
-        meta.audio = .{ .hash = hash.string, .size = json.number(audio.map.get("size")) orelse return error.Malformed, .type = kind.string };
-    }
-    return meta;
-}
-
-/// a .phc or an official chart's json, and the meta json -> a document handle as coo_editor_open, slot 1 its
-/// project.json
+/// a .phc or an official chart's json, and a project.json of no lines giving the meta -> a document handle as
+/// coo_editor_open, slot 1 its project.json
 export fn coo_editor_import(ptr: u32, len: u32, meta_ptr: u32, meta_len: u32) u32 {
     const arena = abi.arena();
     var diag: base.Diagnostic = .{};
@@ -327,13 +313,19 @@ export fn coo_editor_import(ptr: u32, len: u32, meta_ptr: u32, meta_len: u32) u3
         phc.parseJson(arena, text, &diag)
     else
         phc.decode(arena, source, &diag)) catch |err| return none(err, &diag);
-    const tree = json.parse(arena, abi.input(meta_ptr, meta_len)) catch return none(error.Refused, &refusal());
-    const meta = metaOf(tree) catch return none(error.Refused, &refusal());
-    const doc = editor.import(gpa, &chart, &meta, ids(), &diag) catch |err| return none(err, &diag);
+    var shell = editor.parse(gpa, abi.input(meta_ptr, meta_len), &diag) catch |err| return none(err, &diag);
+    defer shell.deinit();
+    const doc = editor.import(gpa, &chart, &shell.meta, ids(), &diag) catch |err| return none(err, &diag);
     const handle = hold(doc);
-    if (handle != 0) abi.out(1, written(&abi.at(Open, handle).doc) catch return none(error.OutOfMemory, &.{}));
+    if (handle == 0) return 0;
+    abi.out(1, print(editor.write, .{&abi.at(Open, handle).doc}) catch {
+        coo_editor_open_free(handle);
+        return none(error.OutOfMemory, &.{});
+    });
     return handle;
 }
+
+const Malformed = error{Malformed};
 
 /// ops json -> slot 0: how many ops each part of link.cut holds, as u32
 export fn coo_editor_cut(ptr: u32, len: u32) u32 {
@@ -400,23 +392,18 @@ const Args = struct {
     fn have(self: Args, i: usize) Malformed!link.Have {
         const v = self.at(i);
         if (v != .map) return error.Malformed;
-        const of: Args = .{ .doc = null, .list = v.map.values };
-        const key = struct {
-            fn find(m: json.Map, name: []const u8) usize {
-                for (m.keys, 0..) |k, j| if (std.mem.eql(u8, k, name)) return j;
-                return m.keys.len;
-            }
-        }.find;
-        const dirty = v.map.get("dirty");
+        const m = v.map;
+        const of: Args = .{ .doc = null, .list = &.{ m.get("id"), m.get("name"), m.get("edited"), m.get("count"), m.get("n"), m.get("ahead") } };
+        const dirty = m.get("dirty");
         if (dirty != .bool) return error.Malformed;
         return .{
-            .id = try of.text(key(v.map, "id")),
-            .name = try of.text(key(v.map, "name")),
-            .edited = try of.num(key(v.map, "edited")),
-            .count = try of.int(u32, key(v.map, "count")),
-            .n = try of.int(u32, key(v.map, "n")),
+            .id = try of.text(0),
+            .name = try of.text(1),
+            .edited = try of.num(2),
+            .count = try of.int(u32, 3),
+            .n = try of.int(u32, 4),
             .dirty = dirty.bool,
-            .ahead = try of.int(u32, key(v.map, "ahead")),
+            .ahead = try of.int(u32, 5),
         };
     }
 };
@@ -451,7 +438,6 @@ const Name = enum {
     snapshot,
     verify,
     newId,
-    tapBpm,
     readClip,
     outcome,
 };
@@ -512,13 +498,6 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
             var buf: [16]u8 = undefined;
             return json.string(w, ids().next(&buf));
         },
-        .tapBpm => {
-            const v = a.at(0);
-            if (v != .list) return error.Malformed;
-            const taps = try abi.arena().alloc(f64, v.list.len);
-            for (v.list, taps) |item, *tap| tap.* = json.number(item) orelse return error.Malformed;
-            return if (edit.tapBpm(taps)) |bpm| fmt.shortest(w, bpm) else w.writeAll("null");
-        },
         .readClip => {
             const clip = try edit.readClip(abi.arena(), try a.text(0)) orelse return w.writeAll("null");
             return edit.writeClip(&clip, w);
@@ -544,7 +523,7 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
     defer made.deinit(gpa);
     const made_ids = ids();
     switch (name) {
-        .newId, .tapBpm, .readClip, .outcome => unreachable,
+        .newId, .readClip, .outcome => unreachable,
         .placeNote => {
             const at = a.at(1);
             if (at != .map) return error.Malformed;
@@ -605,7 +584,12 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
             const id = try edit.addLine(doc, made_ids, &out);
             try json.string(extra, doc.text(id));
         },
-        .reorder => try edit.reorder(doc, made_ids, try a.id(0), try a.int(u32, 1), &out),
+        .reorder => {
+            // as rest[index] in js: an index no list holds (negative, fractional) names no neighbour
+            const x = try a.num(1);
+            const index: u32 = if (@floor(x) == x and x >= 0 and x < std.math.maxInt(u32)) @intFromFloat(x) else std.math.maxInt(u32);
+            try edit.reorder(doc, made_ids, try a.id(0), index, &out);
+        },
         .bpmFits => return w.writeAll(if (edit.bpmFits(doc, try a.num(0), try a.optId(1))) "true" else "false"),
         .addBpm => try edit.addBpm(doc, made_ids, try a.num(0), try a.num(1), try a.named(edit.Keep, 2), try a.optId(3), &out),
         .moveBpm => try edit.moveBpm(doc, made_ids, try a.id(0), try a.num(1), try a.named(edit.Keep, 2), &out),
@@ -644,7 +628,7 @@ export fn coo_editor_keep(kind: u32, ptr: u32, n: u32) u32 {
         },
         1 => notes: {
             const notes = gpa.alloc(editor.Note, n) catch return 0;
-            for (notes, 0..) |*o, i| o.* = .{ .id = @enumFromInt(i), .type = 1, .beat = float(data, i * 3), .hold = float(data, i * 3 + 1), .x = float(data, i * 3 + 2), .above = true, .speed = 1 };
+            for (notes, 0..) |*o, i| o.* = .{ .id = @fromBackingInt(@intCast(i)), .type = 1, .beat = float(data, i * 3), .hold = float(data, i * 3 + 1), .x = float(data, i * 3 + 2), .above = true, .speed = 1 };
             break :notes .{ .line = .{ .id = .root, .z = 0, .notes = .fromOwnedSlice(notes), .tracks = @splat(.empty) } };
         },
         else => marks: {
@@ -720,6 +704,14 @@ export fn coo_editor_tempo(ptr: u32, n: u32) u32 {
     for (marks, 0..) |m, i| out[i * 3 ..][0..3].* = .{ m.tick, m.sec, m.bpm };
     abi.out(0, std.mem.sliceAsBytes(out));
     return 0;
+}
+
+/// n taps' times in ms -> the bpm they give, NaN for fewer than 4
+export fn coo_editor_tap(ptr: u32, n: u32) f64 {
+    const data = abi.input(ptr, n * 8);
+    const taps = abi.arena().alloc(f64, n) catch return std.math.nan(f64);
+    for (taps, 0..) |*tap, i| tap.* = float(data, i);
+    return edit.tapBpm(taps) orelse std.math.nan(f64);
 }
 
 export fn coo_editor_round(x: f64) f64 {

@@ -4,7 +4,7 @@
 // the order they show) and what else they give must agree, then the documents once apply took them. then the same
 // gestures go through a session on each side (previews, commits, cancels, undos, redos, remote batches): documents,
 // undo and redo, and what heard was told must agree. after each step, what the wrapper's mirror did not change
-// keeps its identity
+// keeps its identity. last, refused session calls and tempo lists of 1, 2 and 50 points
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { Ev, Note, Op, Project } from "../../web/src/editor/project";
 import * as C from "../ts/editor";
@@ -19,6 +19,7 @@ crypto.getRandomValues = <T extends ArrayBufferView | null>(array: T): T => {
 const W = await import("../../web/src/editor/project");
 const E = await import("../../web/src/editor/edit");
 const S = await import("../../web/src/editor/session");
+const T = await import("../../web/src/editor/time");
 
 const args = process.argv.slice(2);
 const all = args.includes("--all");
@@ -180,7 +181,7 @@ function draw(doc: Project): [string, Gesture] {
     }
     case 9: {
       if (!doc.lines.length) break;
-      const [l, i] = [pick(doc.lines).id, int(0, doc.lines.length)];
+      const [l, i] = [pick(doc.lines).id, pick([int(0, doc.lines.length), -1, int(0, doc.lines.length * 2) / 2])];
       return ["reorder", (m, p, t) => ({ ops: m.reorder(p, t(l), i) })];
     }
     case 10: {
@@ -212,6 +213,8 @@ function draw(doc: Project): [string, Gesture] {
       const taps: number[] = [];
       let t = int(0, 1000);
       for (let k = int(0, 8); k > 0; k--) taps.push((t += int(200, 700)));
+      // the last tap on the third gives Infinity
+      if (taps.length >= 4 && int(1, 4) === 1) taps.push(taps[2]!);
       return ["tapBpm", (m) => ({ ops: [], gives: m.tapBpm(taps) })];
     }
     case 17: {
@@ -228,11 +231,12 @@ function draw(doc: Project): [string, Gesture] {
       const [s, at, l] = [sel(), tick(), lineId()];
       const broken = int(0, 4);
       return ["paste", (m, p, t) => {
-        // the clip goes through the clipboard's text, broken sometimes
-        let text = JSON.stringify(m.copy(p, s.map(t)));
+        // the clip goes through the clipboard's text, broken sometimes, or is pasted as copy gave it
+        const copied = m.copy(p, s.map(t));
+        let text = JSON.stringify(copied);
         if (broken === 1) text = text.replace('"hold":', '"held":');
         if (broken === 2) text += " junk";
-        const clip = m.readClip(text);
+        const clip = broken === 3 ? copied : m.readClip(text);
         if (!clip) return { ops: [], gives: "no clip" };
         const made = m.paste(p, clip, at, t(l));
         return { ops: made.ops, gives: made.ids };
@@ -282,15 +286,17 @@ function both(gesture: Gesture, old: Project, doc: Project, ours: Namer, theirs:
 const ACTIONS = ["preview", "preview", "preview", "commit", "commitOps", "cancel", "undo", "redo", "remote"] as const;
 type Sessions = C.Session | ReturnType<typeof S.session>;
 
+// as a document holds it: importChart leaves events in the order it made them
+const sorted = (text: string): Project => {
+  const p: Project = JSON.parse(text);
+  W.sortSet(p.bpm);
+  W.sortSet(p.lines);
+  for (const line of p.lines) for (const c of W.CHILDREN) W.sortSet(line[c]);
+  return p;
+};
+
 for (const [name, text] of projects) {
-  // as a document holds it: importChart leaves events in the order it made them
-  const start = (): Project => {
-    const p: Project = JSON.parse(text);
-    W.sortSet(p.bpm);
-    W.sortSet(p.lines);
-    for (const line of p.lines) for (const c of W.CHILDREN) W.sortSet(line[c]);
-    return p;
-  };
+  const start = () => sorted(text);
   const [ours, theirs] = [namer(ids(start())), namer(ids(start()))];
   let apart: string | undefined;
   const fail = (i: number, what: string, found: string | undefined) => {
@@ -349,6 +355,48 @@ for (const [name, text] of projects) {
     }
     if (fail(i, `session ${action}`, found)) break;
   }
+}
+
+// a call refused (an unknown key) reports nothing: the ops a preview held stay, heard is told each step once
+{
+  const text = projects[0]![1];
+  const heard: [Op[][], Op[][]] = [[], []];
+  const old = S.session(sorted(text), (ops) => heard[0].push(ops));
+  const ours = C.session(C.apply(JSON.parse(text), []).doc, (ops) => void heard[1].push(ops));
+  const line = old.state.doc.lines[0]!.id;
+  const placed = E.placeNote(old.state.doc, line, { type: 1, beat: 0, x: 0, above: true });
+  const bad = [{ op: "set", id: "root", k: "nope", v: 1 }] as Op[];
+  old.preview(placed);
+  old.commit();
+  ours.preview(placed as C.Op[]);
+  const raises = (f: () => void) => {
+    try {
+      f();
+    } catch {
+      return true;
+    }
+  };
+  const refused = [raises(() => ours.preview(bad as C.Op[]))];
+  ours.commit();
+  refused.push(raises(() => ours.commit(bad as C.Op[])));
+  const found = differ([true, true, old.state.doc, heard[0]], [...refused, ours.state.doc, heard[1]]);
+  count("session refused", found && `session${found}`);
+  // refused once its preview was taken back (a line has no beat): the mirror is the document's again
+  ours.preview(E.placeNote(ours.state.doc, line, { type: 2, beat: 315, x: 0, above: true }) as C.Op[]);
+  const gone = E.placeNote(ours.state.doc, line, { type: 3, beat: 630, x: 0, above: true });
+  refused.push(raises(() => ours.preview([...gone, { op: "set", id: line, k: "beat", v: 1 }] as C.Op[])));
+  const baked = differ(C.bake(JSON.parse(JSON.stringify(ours.state.doc))), C.bake(ours.state.doc));
+  count("session refused", refused[2] ? baked && `bake${baked}` : "a key its object lacks was taken");
+  if (found || baked || !refused[2]) failed = true;
+}
+
+// tempo's marks of 1, 2 and 50 points
+for (const n of [1, 2, 50]) {
+  let beat = 0;
+  const bpm = Array.from({ length: n }, (_, i) => ({ id: `b${i}`, beat: (beat += int(0, 16) * 2520), bpm: int(60, 240) }));
+  const found = differ(T.tempo(bpm), C.tempo(bpm));
+  count("tempo", found);
+  if (found) failed = true;
 }
 for (const [gesture, [same, different]] of [...counts].sort(([a], [b]) => a.localeCompare(b)))
   console.log(`${gesture}: ${same} same, ${different} different, 0 skipped`);

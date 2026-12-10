@@ -54,10 +54,13 @@ function json(value: unknown): string | undefined {
   return `{${fields.join(",")}}`;
 }
 
+// the tail texts are web's JSON.stringify, -0 being 0 there
 export function encodePhc(raw: RawChart): Uint8Array {
-  const { extras, ...chart } = raw;
+  const { extras, blockAreaList, ...chart } = raw;
+  const values = json(chart)!;
+  const blocks = blockAreaList ? `${values.slice(0, -1)},"blockAreaList":${JSON.stringify(blockAreaList)}}` : values;
   reset();
-  const texts = [...text(json(chart)!), ...(extras ? text(json(extras)!) : [0, 0])];
+  const texts = [...text(blocks), ...(extras ? text(JSON.stringify(extras)) : [0, 0])];
   call("coo_phc_encode", ...texts);
   return slot(0).slice();
 }

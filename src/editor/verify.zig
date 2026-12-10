@@ -11,6 +11,7 @@ const TPB = doc_zig.TPB;
 const time = @import("time.zig");
 const bake = @import("bake.zig");
 const edit = @import("edit.zig");
+const js = @import("js.zig");
 
 pub const Kind = enum {
     shortHold,
@@ -62,7 +63,7 @@ const Verifier = struct {
         var tick = std.math.inf(f64);
         const ids = try self.arena.alloc(Id, self.hits.items.len);
         for (self.hits.items, ids) |hit, *id| {
-            tick = jsMin(tick, hit.start);
+            tick = js.min(tick, hit.start);
             id.* = hit.id;
         }
         try self.push(kind, ids, tick, line);
@@ -76,13 +77,6 @@ const Verifier = struct {
         try self.hits.append(self.arena, .{ .id = e.id, .start = e.start });
     }
 };
-
-// Math.min: NaN wins, -0 is below 0
-fn jsMin(a: f64, b: f64) f64 {
-    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.nan(f64);
-    if (a == b) return if (std.math.signbit(a)) a else b;
-    return @min(a, b);
-}
 
 // String.prototype.trim() gives "": only the white space and line ends of ECMAScript
 fn blank(text: []const u8) bool {

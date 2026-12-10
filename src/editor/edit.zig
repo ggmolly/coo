@@ -8,6 +8,7 @@ const num = base.num;
 const json = base.json;
 const fmt = base.fmt;
 const easing = @import("ease");
+const js = @import("js.zig");
 const doc_zig = @import("doc.zig");
 const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
@@ -290,7 +291,7 @@ fn born(doc: *Doc, line: u32, track: Track, start: f64, end: f64, id: Id, to: ?f
 pub fn makeEvent(doc: *Doc, ids: *Ids, line: Id, track: Track, start: f64, end: f64, id: ?Id, out: *std.ArrayList(Op)) Error!void {
     const made = id orelse try newId(doc, ids);
     const at = lineAt(doc, line) orelse return error.Refused;
-    try born(doc, at, track, num.min(start, end), num.max(start, end), made, null, out);
+    try born(doc, at, track, js.min(start, end), js.max(start, end), made, null, out);
 }
 
 /// one edge of an event, stopping at the other
@@ -300,8 +301,8 @@ pub fn moveEdge(doc: *Doc, ids: *Ids, id: Id, edge: Edge, tick: f64, out: *std.A
     if (at.list == .bpm or at.list == .lines or at.list == .notes) return;
     const e = itemAt(doc, at).ev;
     switch (edge) {
-        .start => try set(doc, out, e.id, .start, e.start, num.min(tick, e.end)),
-        .end => try set(doc, out, e.id, .end, e.end, num.max(tick, e.start)),
+        .start => try set(doc, out, e.id, .start, e.start, js.min(tick, e.end)),
+        .end => try set(doc, out, e.id, .end, e.end, js.max(tick, e.start)),
     }
 }
 
@@ -353,12 +354,17 @@ pub fn remove(doc: *Doc, ids: *Ids, sel: []const Id, out: *std.ArrayList(Op)) Er
 
 /// the clip's texts are the document's
 pub fn copy(arena: Allocator, doc: *const Doc, sel: []const Id) Allocator.Error!Clip {
+    return clipOf(arena, doc, sel, num.min);
+}
+
+// edit.lua's copy takes math.min, clone of edit.ts Math.min
+fn clipOf(arena: Allocator, doc: *const Doc, sel: []const Id, comptime min: fn (f64, f64) f64) Allocator.Error!Clip {
     var found = try items(arena, doc, sel);
     const entries = try arena.alloc(Entry, found.items.len);
     var origin = std.math.inf(f64);
     for (found.items, entries) |at, *entry| {
         entry.* = .{ .list = at.list, .line = doc.text(doc.lines.items[at.line].id), .v = itemAt(doc, at) };
-        origin = num.min(origin, startOf(entry.v));
+        origin = min(origin, startOf(entry.v));
     }
     found.deinit(arena);
     return .{ .origin = origin, .items = entries };
@@ -425,9 +431,9 @@ pub fn paste(doc: *Doc, ids: *Ids, clip: *const Clip, tick: f64, line: Id, made:
 pub fn clone(doc: *Doc, ids: *Ids, sel: []const Id, step: f64, made: *std.ArrayList(Id), out: *std.ArrayList(Op)) Error!void {
     var scratch: std.heap.ArenaAllocator = .init(doc.gpa);
     defer scratch.deinit();
-    const clip = try copy(scratch.allocator(), doc, sel);
+    const clip = try clipOf(scratch.allocator(), doc, sel, js.min);
     var last = -std.math.inf(f64);
-    for (clip.items) |i| last = num.max(last, endOf(i.v));
+    for (clip.items) |i| last = js.max(last, endOf(i.v));
     try place(doc, ids, &clip, last - clip.origin + step, null, made, out);
 }
 
@@ -664,19 +670,15 @@ fn field(o: Json, key: []const u8) ?Json {
 }
 
 fn finite(v: ?Json) ?f64 {
-    const text = switch (v orelse return null) {
-        .number_string => |t| t,
-        else => return null,
-    };
-    const x = std.fmt.parseFloat(f64, text) catch return null;
+    const j = v orelse return null;
+    if (j != .number_string) return null;
+    const x = std.fmt.parseFloat(f64, j.number_string) catch return null;
     return if (std.math.isFinite(x)) x else null;
 }
 
 fn string(v: ?Json) ?[]const u8 {
-    return switch (v orelse return null) {
-        .string => |t| t,
-        else => null,
-    };
+    const j = v orelse return null;
+    return if (j == .string) j.string else null;
 }
 
 // valibot's schema of edit.ts: an object of the fields, other keys left out

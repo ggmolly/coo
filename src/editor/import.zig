@@ -11,15 +11,9 @@ const Doc = doc_zig.Doc;
 const Ids = doc_zig.Ids;
 const Track = doc_zig.Track;
 const round = @import("time.zig").round;
+const js = @import("js.zig");
 
 const Seg = struct { s: f64, e: f64, a: f64, b: f64 };
-
-// Math.max: NaN wins, 0 is above -0
-fn jsMax(a: f64, b: f64) f64 {
-    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.nan(f64);
-    if (a == b) return if (std.math.signbit(a)) b else a;
-    return @max(a, b);
-}
 
 // official time to ticks at the document's bpm
 const Clock = struct {
@@ -84,7 +78,7 @@ const Events = struct {
                 if (!self.made and a != lead.?) try self.push(s, s, lead.?, a);
                 try self.push(s, e, a, b);
             }
-            end = jsMax(s, e);
+            end = js.max(s, e);
         }
     }
 };

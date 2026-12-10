@@ -80,9 +80,11 @@ const charts = [
 ];
 for (const path of charts) {
   const data = new Uint8Array(readFileSync(path));
+  // modChart copies what it moves: one decoded chart serves every seed
+  const raw = decodePhc(data);
   for (const seed of SEEDS)
     for (const mirror of [false, true]) {
-      const want = old.modChart(decodePhc(data), old.Mod.RD, seed, mirror);
+      const want = old.modChart(raw, old.Mod.RD, seed, mirror);
       check("modChart", `${path.split("/").slice(-2).join(".")}.${seed}.${mirror}`, differ(want, coo.modChart(data, old.Mod.RD, seed, mirror), "chart"));
     }
 }

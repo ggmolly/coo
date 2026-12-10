@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Glob } from "bun";
 import type { Ev, Note, Project } from "../../web/src/editor/project";
 import { decodePhc } from "../../web/src/player/phc";
+import { digest, refs } from "./ref";
 
 // project.ts names ids after 4 random digits when it loads: 0000 then the counter, as Ids of coo. so it is
 // imported after Math.random is set, which static imports (hoisted) cannot do
@@ -53,20 +54,27 @@ if (args.includes("--golden")) {
 
 // only when comparing: the wrapper loads the wasm, which --golden must not need
 const wrapper = await import("../ts/editor");
+const ref = refs("editor-import", [
+  "../web/src/editor/import.ts",
+  "../web/src/editor/verify.ts",
+  "../web/src/editor/project.ts",
+  "../web/src/player/phc.ts",
+]);
 
 type Tree = Record<string, unknown>;
 
-/** a copy where every id is its rank among the project's ids, which is the order they were made in */
-function renamed<T>(value: T, project: Project): T {
+/** makes copies where every id is its rank among the project's ids, which is the order they were made in */
+function renamer(project: Project) {
   const all: string[] = [project.id, ...project.bpm.map((b) => b.id)];
   for (const line of project.lines) {
     all.push(line.id, ...line.notes.map((n: Note) => n.id));
     for (const t of TRACKS) all.push(...line[t].map((e: Ev) => e.id));
   }
   const rank = new Map(all.sort().map((id, i) => [id, `#${i}`]));
-  return JSON.parse(JSON.stringify(value), (key, v) =>
-    typeof v === "string" && (key === "id" || key === "line" || /^\d+$/.test(key)) && rank.has(v) ? rank.get(v) : v,
-  );
+  return <T>(value: T): T =>
+    JSON.parse(JSON.stringify(value), (key, v) =>
+      typeof v === "string" && (key === "id" || key === "line" || /^\d+$/.test(key)) && rank.has(v) ? rank.get(v) : v,
+    );
 }
 
 /** undefined when a and b hold the same values, else where they first differ */
@@ -82,20 +90,30 @@ function differ(a: unknown, b: unknown, path: string): string | undefined {
   return undefined;
 }
 
-function check(data: Uint8Array): string | undefined {
-  const old = sorted(importChart(decodePhc(data)));
+const SECONDS = [undefined, 90];
+
+// the cache keeps the digest of the project and its issues, renamed, of a case found the same
+function check(data: Uint8Array, key: string): string | undefined {
   const now = wrapper.importChart(data) as unknown as Project;
-  const found = differ(renamed(old, old), renamed(now, now), "import: import.ts against coo");
+  const ours = renamer(now);
+  const known = ref.get(key);
+  if (known && known === digest([ours(now), ...SECONDS.map((s) => ours(wrapper.verify(now as never, s)))]))
+    return void ref.hits++;
+  const old = sorted(importChart(decodePhc(data)));
+  const theirs = renamer(old);
+  const results = [theirs(old)];
+  const found = differ(results[0], ours(now), "import: import.ts against coo");
   if (found) return found;
-  for (const seconds of [undefined, 90]) {
+  for (const seconds of SECONDS) {
+    results.push(theirs(verify(old, seconds)));
     const issues = differ(
-      renamed(verify(old, seconds), old),
-      renamed(wrapper.verify(now as never, seconds), now),
+      results.at(-1),
+      ours(wrapper.verify(now as never, seconds)),
       `verify(${seconds}): verify.ts against coo`,
     );
     if (issues) return issues;
   }
-  return undefined;
+  ref.put(key, digest(results));
 }
 
 const all = args.includes("--all");
@@ -105,7 +123,7 @@ let same = 0;
 let different = 0;
 for (let i = 0; i < want; i++) {
   const path = files[Math.floor((i * files.length) / want)]!;
-  const found = check(new Uint8Array(readFileSync(path)));
+  const found = check(new Uint8Array(readFileSync(path)), ref.key(path, path));
   if (!found) same++;
   else {
     different++;
@@ -114,4 +132,5 @@ for (let i = 0; i < want; i++) {
   }
 }
 console.log(`official charts: ${same} same, ${different} different, 0 skipped`);
+ref.report();
 process.exit(different ? 1 : 0);

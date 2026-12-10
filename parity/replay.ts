@@ -5,9 +5,11 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as old from "../../web/src/pigeon";
 import * as coo from "../ts/replay";
+import { digest, refs } from "./ref";
 
 const OUT = "parity/out/replay";
-const all = process.argv[2] === "--all";
+const all = process.argv.includes("--all");
+const ref = refs("replay", ["../web/src/pigeon.ts"]);
 
 // where a and b first differ, numbers by Object.is so that NaN is itself and -0 is not 0
 function differ(a: unknown, b: unknown, path: string): string | undefined {
@@ -34,28 +36,41 @@ function attempt<T>(run: () => T): { value?: T; error?: string } {
   }
 }
 
-function check(data: Uint8Array, signed: boolean): string | undefined {
+// the seeder's frames are on whole pixels: only those are encoded, as pigeon.ts's encoder supposes
+const whole = (frames: coo.ReplayFrame[]) =>
+  frames.every((frame) => frame.touches.every((touch) => Number.isInteger(touch.x) && Number.isInteger(touch.y)));
+
+// what coo gives of a file: decoded, its header alone and its frames encoded then decoded, as digests
+function digests(data: Uint8Array, signed: boolean): string {
+  const read = attempt(() => coo.decodeReplay(data, signed));
+  if (!read.value) return "fails";
+  const { header, frames } = read.value;
+  const encoded = whole(frames) ? digest(coo.decodeReplay(coo.encodeReplay(header, frames)), true) : "-";
+  return `${digest(read.value, true)} ${digest(coo.replayHeader(data), true)} ${encoded}`;
+}
+
+function check(data: Uint8Array, signed: boolean, key: string): string | undefined {
+  const known = ref.get(key);
+  if (known && attempt(() => digests(data, signed)).value === known) return void ref.hits++;
   const was = attempt(() => old.decodeReplay(data, signed));
   const is = attempt(() => coo.decodeReplay(data, signed));
-  if (!was.value || !is.value)
-    return was.value || is.value
-      ? `pigeon.ts ${was.error ?? "reads it"}, coo ${is.error ?? "reads it"}`
-      : undefined;
-  const found =
-    differ(was.value, is.value, "decoded") ??
-    differ(old.replayHeader(data), coo.replayHeader(data), "header alone");
+  if (!was.value || !is.value) {
+    if (was.value || is.value) return `pigeon.ts ${was.error ?? "reads it"}, coo ${is.error ?? "reads it"}`;
+    return void ref.put(key, "fails");
+  }
+  const header = old.replayHeader(data);
+  const found = differ(was.value, is.value, "decoded") ?? differ(header, coo.replayHeader(data), "header alone");
   if (found) return found;
-  // the seeder's frames are on whole pixels: only those are encoded, as pigeon.ts's encoder supposes
-  const { header, frames } = was.value;
-  if (
-    frames.some((frame) =>
-      frame.touches.some((touch) => !Number.isInteger(touch.x) || !Number.isInteger(touch.y)),
-    )
-  )
-    return;
-  const wrote = attempt(() => coo.decodeReplay(coo.encodeReplay(header, frames)));
-  if (!wrote.value) return `encodeReplay: ${wrote.error}`;
-  return differ(old.decodeReplay(old.encodeReplay(header, frames)), wrote.value, "encoded");
+  let encoded = "-";
+  if (whole(was.value.frames)) {
+    const wrote = attempt(() => coo.decodeReplay(coo.encodeReplay(was.value!.header, was.value!.frames)));
+    if (!wrote.value) return `encodeReplay: ${wrote.error}`;
+    const back = old.decodeReplay(old.encodeReplay(was.value.header, was.value.frames));
+    const differs = differ(back, wrote.value, "encoded");
+    if (differs) return differs;
+    encoded = digest(back, true);
+  }
+  ref.put(key, `${digest(was.value, true)} ${digest(header, true)} ${encoded}`);
 }
 
 function walk(dir: string, into: string[] = []): string[] {
@@ -85,7 +100,7 @@ for (const [name, dir, signed] of [
   let same = 0;
   let different = 0;
   for (const path of sample(walk(dir))) {
-    const found = check(new Uint8Array(readFileSync(path)), signed);
+    const found = check(new Uint8Array(readFileSync(path)), signed, ref.key(`${name} ${path}`, path));
     if (!found) {
       same++;
       continue;
@@ -100,6 +115,7 @@ for (const [name, dir, signed] of [
   console.log(`${name}: ${same} same, ${different} different, 0 skipped`);
   failed ||= different > 0;
 }
+ref.report();
 // json would make -0 into 0 and the infinities into NaN: the header's floats keep their bits both ways
 const odd: coo.ReplayHeader = {
   ...coo.NO_TALLY,

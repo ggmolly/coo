@@ -2,7 +2,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const Bpm = @import("doc.zig").Bpm;
+const doc = @import("doc.zig");
+const Bpm = doc.Bpm;
+const TPB = doc.TPB;
 
 /// where a bpm starts, in ticks and seconds
 pub const Mark = struct { tick: f64, sec: f64, bpm: f64 };
@@ -10,30 +12,49 @@ pub const Mark = struct { tick: f64, sec: f64, bpm: f64 };
 /// the rounding used everywhere: floor(x + 0.5)
 pub const round = base.num.round;
 
-/// the marks of a sorted bpm list, the first one starting at tick 0 whatever its beat
-pub fn tempo(gpa: Allocator, bpm: []const Bpm) Allocator.Error![]Mark {
-    _ = .{ gpa, bpm };
-    @panic("unported");
+// the last mark at or before v, else the first
+fn markAt(marks: []const Mark, comptime key: []const u8, v: f64) Mark {
+    var lo: usize = 0;
+    var hi = marks.len - 1;
+    while (lo < hi) {
+        const mid = (lo + hi + 1) / 2;
+        if (@field(marks[mid], key) <= v) lo = mid else hi = mid - 1;
+    }
+    return marks[lo];
 }
 
+/// the marks of a sorted bpm list, the first one starting at tick 0 whatever its beat
+pub fn tempo(gpa: Allocator, bpm: []const Bpm) Allocator.Error![]Mark {
+    const marks = try gpa.alloc(Mark, bpm.len);
+    for (bpm, 0..) |b, i| {
+        const tick = if (i > 0) b.beat else 0;
+        marks[i] = .{ .tick = tick, .sec = if (i > 0) secOf(marks[0..i], tick) else 0, .bpm = b.bpm };
+    }
+    return marks;
+}
+
+/// marks hold one mark at least, here and in tickOf
 pub fn secOf(marks: []const Mark, tick: f64) f64 {
-    _ = .{ marks, tick };
-    @panic("unported");
+    const m = markAt(marks, "tick", tick);
+    return m.sec + ((tick - m.tick) * 60) / (TPB * m.bpm);
 }
 
 pub fn tickOf(marks: []const Mark, sec: f64) f64 {
-    _ = .{ marks, sec };
-    @panic("unported");
+    const m = markAt(marks, "sec", sec);
+    return round(m.tick + ((sec - m.sec) * TPB * m.bpm) / 60);
 }
 
 /// the nearest tick on a 1/divisor beat grid
 pub fn snap(tick: f64, divisor: f64) f64 {
-    _ = .{ tick, divisor };
-    @panic("unported");
+    const step = TPB / divisor;
+    return round(round(tick / step) * step);
 }
 
 /// the coarsest beat division tick sits on of model.lua's 1, 2, 3, 4, 6, 8, 12, 16, 0 if none
 pub fn gridOf(tick: f64) f64 {
-    _ = tick;
-    @panic("unported");
+    for ([_]f64{ 1, 2, 3, 4, 6, 8, 12, 16 }) |d| {
+        // every one of them divides TPB
+        if (base.num.fmod(tick, TPB / d) == 0) return d;
+    }
+    return 0;
 }

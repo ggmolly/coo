@@ -28,7 +28,7 @@ pub const Head = struct { id: Id, z: f64 };
 
 pub const Audio = struct { hash: []const u8, size: f64, type: []const u8 };
 
-/// strings are owned by the document. level is one of LEVELS
+/// strings are owned by the document, but level: it is one of LEVELS itself
 pub const Meta = struct {
     title: []const u8 = "",
     composer: []const u8 = "",
@@ -45,7 +45,31 @@ pub const META: Meta = .{};
 /// line is unused for bpm and lines
 pub const Where = struct { line: u32, list: List, index: u32 };
 
-/// lists stay sorted by `before`: lines by z, bpm and notes by beat, events by start, then the id's text
+/// the list a track's events are in
+pub fn listOf(track: Track) List {
+    return @fromBackingInt(@intCast(@as(u3, @backingInt(track)) + @backingInt(List.x)));
+}
+
+/// the track of an event list
+pub fn trackOf(list: List) Track {
+    return @fromBackingInt(@intCast(@backingInt(list) - @backingInt(List.x)));
+}
+
+// what an id names: its list, the line of a child, and the z, beat or start it is sorted by
+const Place = struct { list: List, in: Id, rank: f64 };
+
+fn rankOf(item: anytype) f64 {
+    return switch (@TypeOf(item)) {
+        Line => item.z,
+        Bpm, Note => item.beat,
+        Ev => item.start,
+        else => @compileError("not an object of a list"),
+    };
+}
+
+/// lists stay sorted by `before`: lines by z, bpm and notes by beat, events by start, then the id's text.
+/// objects come and go through the add, remove and moveLine below only, which keep `where` right: a z, beat or
+/// start is never changed in place
 pub const Doc = struct {
     gpa: Allocator,
     /// the project's id, owned
@@ -56,41 +80,173 @@ pub const Doc = struct {
     lines: std.ArrayList(Line) = .empty,
     /// the block areas as json text, owned
     blocks: ?[]const u8 = null,
-    /// the text of each Id by its number, "meta" and "root" first
+    /// the text of each Id by its number, "meta" and "root" first. an Id lives as long as the document
     ids: std.ArrayList([]const u8) = .empty,
     names: std.StringHashMapUnmanaged(Id) = .empty,
+    /// by an Id's number: where the object of that id is, null when the document has none
+    places: std.ArrayList(?Place) = .empty,
+    texts: std.heap.ArenaAllocator,
 
     /// a project of nothing, as an id's first snapshot part starts from
     pub fn init(gpa: Allocator, id: []const u8) Allocator.Error!Doc {
-        _ = .{ gpa, id };
-        @panic("unported");
+        var self: Doc = .{ .gpa = gpa, .id = try gpa.dupe(u8, id), .texts = .init(gpa) };
+        errdefer self.deinit();
+        _ = try self.intern("meta");
+        _ = try self.intern("root");
+        return self;
     }
 
     pub fn deinit(self: *Doc) void {
-        _ = self;
-        @panic("unported");
+        const gpa = self.gpa;
+        for (self.lines.items) |*line| free(gpa, line);
+        self.lines.deinit(gpa);
+        self.bpm.deinit(gpa);
+        self.places.deinit(gpa);
+        self.names.deinit(gpa);
+        self.ids.deinit(gpa);
+        self.texts.deinit();
+        for ([_][]const u8{ self.meta.title, self.meta.composer, self.meta.charter, self.meta.illustrator }) |owned| gpa.free(owned);
+        if (self.meta.audio) |audio| {
+            gpa.free(audio.hash);
+            gpa.free(audio.type);
+        }
+        if (self.meta.cover) |cover| gpa.free(cover);
+        if (self.blocks) |blocks| gpa.free(blocks);
+        gpa.free(self.id);
+        self.* = undefined;
+    }
+
+    fn free(gpa: Allocator, line: *Line) void {
+        line.notes.deinit(gpa);
+        for (&line.tracks) |*track| track.deinit(gpa);
+    }
+
+    /// puts a copy of `value` in an owned string of the document (its id, a meta string), freeing the one it held
+    pub fn keep(self: *Doc, slot: *[]const u8, value: []const u8) Allocator.Error!void {
+        const copy = try self.gpa.dupe(u8, value);
+        self.gpa.free(slot.*);
+        slot.* = copy;
     }
 
     pub fn intern(self: *Doc, name: []const u8) Allocator.Error!Id {
-        _ = .{ self, name };
-        @panic("unported");
+        if (self.names.get(name)) |id| return id;
+        try self.ids.ensureUnusedCapacity(self.gpa, 1);
+        try self.places.ensureUnusedCapacity(self.gpa, 1);
+        try self.names.ensureUnusedCapacity(self.gpa, 1);
+        const own = try self.texts.allocator().dupe(u8, name);
+        const id: Id = @fromBackingInt(@intCast(self.ids.items.len));
+        self.ids.appendAssumeCapacity(own);
+        self.places.appendAssumeCapacity(null);
+        self.names.putAssumeCapacityNoClobber(own, id);
+        return id;
     }
 
     pub fn text(self: *const Doc, id: Id) []const u8 {
-        _ = .{ self, id };
-        @panic("unported");
+        return self.ids.items[@backingInt(id)];
     }
 
     /// which list and index holds that id
     pub fn where(self: *const Doc, id: Id) ?Where {
-        _ = .{ self, id };
-        @panic("unported");
+        const place = self.places.items[@backingInt(id)] orelse return null;
+        const lines = self.lines.items;
+        return switch (place.list) {
+            .bpm => .{ .line = 0, .list = .bpm, .index = self.seek(Bpm, self.bpm.items, place.rank, id) },
+            .lines => .{ .line = 0, .list = .lines, .index = self.seek(Line, lines, place.rank, id) },
+            else => |list| {
+                const line = self.seek(Line, lines, self.places.items[@backingInt(place.in)].?.rank, place.in);
+                return .{ .line = line, .list = list, .index = if (list == .notes)
+                    self.seek(Note, lines[line].notes.items, place.rank, id)
+                else
+                    self.seek(Ev, lines[line].tracks[@backingInt(trackOf(list))].items, place.rank, id) };
+            },
+        };
     }
 
     /// model.lua's order of two objects of a list: x and y are their z, beat or start
     pub fn before(self: *const Doc, x: f64, a: Id, y: f64, b: Id) bool {
-        _ = .{ self, x, a, y, b };
-        @panic("unported");
+        if (x != y) return x < y;
+        return std.mem.lessThan(u8, self.text(a), self.text(b));
+    }
+
+    /// model.lua's find: the index in a sorted list where the object of that rank and id is, or would go
+    pub fn find(self: *const Doc, comptime T: type, list: []const T, rank: f64, id: Id) u32 {
+        var lo: usize = 0;
+        var hi = list.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (self.before(rankOf(list[mid]), list[mid].id, rank, id)) lo = mid + 1 else hi = mid;
+        }
+        return @intCast(lo);
+    }
+
+    // the index of an object the list holds
+    fn seek(self: *const Doc, comptime T: type, list: []const T, rank: f64, id: Id) u32 {
+        const at = self.find(T, list, rank, id);
+        if (at < list.len and list[at].id == id) return at;
+        // a NaN rank has no sorted place
+        for (list, 0..) |item, i| if (item.id == id) return @intCast(i);
+        unreachable;
+    }
+
+    fn add(self: *Doc, comptime T: type, list: *std.ArrayList(T), place: Place, item: T) Allocator.Error!u32 {
+        const slot = &self.places.items[@backingInt(item.id)];
+        std.debug.assert(slot.* == null and item.id != .meta and item.id != .root);
+        const at = self.find(T, list.items, place.rank, item.id);
+        try list.insert(self.gpa, at, item);
+        slot.* = place;
+        return at;
+    }
+
+    /// the four adds put an object whose id the document does not hold at its sorted place, and give its index
+    pub fn addBpm(self: *Doc, v: Bpm) Allocator.Error!u32 {
+        return self.add(Bpm, &self.bpm, .{ .list = .bpm, .in = .root, .rank = v.beat }, v);
+    }
+
+    /// a line of no notes and no events
+    pub fn addLine(self: *Doc, v: Head) Allocator.Error!u32 {
+        const line: Line = .{ .id = v.id, .z = v.z, .notes = .empty, .tracks = @splat(.empty) };
+        return self.add(Line, &self.lines, .{ .list = .lines, .in = .root, .rank = v.z }, line);
+    }
+
+    /// `line` is the line's index
+    pub fn addNote(self: *Doc, line: u32, v: Note) Allocator.Error!u32 {
+        const in = &self.lines.items[line];
+        return self.add(Note, &in.notes, .{ .list = .notes, .in = in.id, .rank = v.beat }, v);
+    }
+
+    pub fn addEv(self: *Doc, line: u32, track: Track, v: Ev) Allocator.Error!u32 {
+        const in = &self.lines.items[line];
+        return self.add(Ev, &in.tracks[@backingInt(track)], .{ .list = listOf(track), .in = in.id, .rank = v.start }, v);
+    }
+
+    /// takes out what `at` names. a line goes with its notes and events
+    pub fn remove(self: *Doc, at: Where) void {
+        const places = self.places.items;
+        const id = switch (at.list) {
+            .bpm => self.bpm.orderedRemove(at.index).id,
+            .lines => id: {
+                var line = self.lines.orderedRemove(at.index);
+                for (line.notes.items) |note| places[@backingInt(note.id)] = null;
+                for (line.tracks) |track| for (track.items) |ev| {
+                    places[@backingInt(ev.id)] = null;
+                };
+                free(self.gpa, &line);
+                break :id line.id;
+            },
+            .notes => self.lines.items[at.line].notes.orderedRemove(at.index).id,
+            else => |list| self.lines.items[at.line].tracks[@backingInt(trackOf(list))].orderedRemove(at.index).id,
+        };
+        places[@backingInt(id)] = null;
+    }
+
+    /// gives the line at `index` another z, its notes and events staying in it. returns its new index
+    pub fn moveLine(self: *Doc, index: u32, z: f64) u32 {
+        var line = self.lines.orderedRemove(index);
+        line.z = z;
+        const at = self.find(Line, self.lines.items, z, line.id);
+        self.lines.insertAssumeCapacity(at, line);
+        self.places.items[@backingInt(line.id)].?.rank = z;
+        return at;
     }
 };
 
@@ -98,13 +254,30 @@ pub fn head(line: *const Line) Head {
     return .{ .id = line.id, .z = line.z };
 }
 
+const DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz";
+
 /// model.lua's newId: the prefix then the count in base 36, padded to 4 so ids sort as they were made
 pub const Ids = struct {
     prefix: [4]u8,
     count: u32 = 0,
 
     pub fn next(self: *Ids, buf: *[16]u8) []const u8 {
-        _ = .{ self, buf };
-        @panic("unported");
+        // a u32 is 7 digits at most
+        var digits: [7]u8 = undefined;
+        var from = digits.len;
+        var n = self.count;
+        self.count += 1;
+        while (true) {
+            from -= 1;
+            digits[from] = DIGITS[n % 36];
+            n /= 36;
+            if (n == 0) break;
+        }
+        const text = digits[from..];
+        const zeros = 4 -| text.len;
+        buf[0..4].* = self.prefix;
+        @memset(buf[4..][0..zeros], '0');
+        @memcpy(buf[4 + zeros ..][0..text.len], text);
+        return buf[0 .. 4 + zeros + text.len];
     }
 };

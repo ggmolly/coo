@@ -37,6 +37,8 @@ pub const Doc = doc.Doc;
 pub const Where = doc.Where;
 pub const Ids = doc.Ids;
 pub const head = doc.head;
+pub const listOf = doc.listOf;
+pub const trackOf = doc.trackOf;
 
 pub const parse = json.parse;
 pub const write = json.write;

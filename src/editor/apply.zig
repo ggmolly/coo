@@ -1,12 +1,18 @@
 //! the ops that change a document, applied in place with their inverse and a log a mirror replays
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
 const base = @import("base");
 const json = base.json;
+const fmt = base.fmt;
 const doc_zig = @import("doc.zig");
 const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
 const List = doc_zig.List;
 const Where = doc_zig.Where;
+const Note = doc_zig.Note;
+const Ev = doc_zig.Ev;
+const Bpm = doc_zig.Bpm;
 
 pub const Item = union(enum) { line: doc_zig.Head, bpm: doc_zig.Bpm, note: doc_zig.Note, ev: doc_zig.Ev };
 
@@ -39,40 +45,628 @@ pub const Key = enum {
     blocks,
 };
 
-/// a line put carries only its own fields. a set of id .meta or .root names the document's own
+/// a line put carries only its own fields. a set of id .meta or .root names the document's own.
+/// the strings, lists and maps of a set's value are only read while the op is applied
 pub const Op = union(enum) {
     put: struct { list: List, in: ?Id, v: Item },
     del: Id,
     set: struct { id: Id, k: Key, v: json.Value },
 };
 
-pub const Change = union(enum) { insert: Where, remove: Where, set: struct { at: Where, k: Key }, meta: Key, root: Key, reset };
+/// an object of a list and where it is (or was) at that moment
+pub const Placed = struct { at: Where, id: Id };
+
+/// a move (a put over an object the document holds, a set of a z, beat or start that changes its index) is a
+/// remove then an insert of the same id, next to each other: a moved line keeps its notes and events. a deleted
+/// line has them removed first, last first, then itself
+pub const Change = union(enum) { insert: Placed, remove: Placed, set: struct { at: Where, id: Id, k: Key }, meta: Key, root: Key, reset };
 
 /// the ids of the lines whose content changed, in the order model.apply first touches them
 pub const Dirty = std.AutoArrayHashMapUnmanaged(Id, void);
 
+const META_KEYS = [_]Key{ .title, .composer, .charter, .illustrator, .level, .difficulty, .bar, .audio, .cover };
+
+fn between(k: Key, first: Key, last: Key) bool {
+    return @intFromEnum(k) >= @intFromEnum(first) and @intFromEnum(k) <= @intFromEnum(last);
+}
+
+// whether objects of that list have the key
+fn owns(list: List, k: Key) bool {
+    return switch (list) {
+        .bpm => k == .beat or k == .bpm,
+        .lines => k == .z,
+        .notes => between(k, .type, .speed),
+        else => between(k, .start, .ease),
+    };
+}
+
+// the key a list is sorted by
+fn rankKey(list: List) Key {
+    return switch (list) {
+        .bpm, .notes => .beat,
+        .lines => .z,
+        else => .start,
+    };
+}
+
+fn level(text: []const u8) ?[]const u8 {
+    for (doc_zig.LEVELS) |known| if (std.mem.eql(u8, known, text)) return known;
+    return null;
+}
+
+fn noteType(v: f64) bool {
+    return v == 1 or v == 2 or v == 3 or v == 4;
+}
+
+// whether v is a value of the key
+fn fits(k: Key, v: json.Value) bool {
+    return switch (k) {
+        .type => if (json.number(v)) |n| noteType(n) else false,
+        .above => v == .bool,
+        .title, .composer, .charter, .illustrator => v == .string,
+        .level => v == .string and level(v.string) != null,
+        .audio => v == .nil or (v == .map and v.map.get("hash") == .string and
+            json.number(v.map.get("size")) != null and v.map.get("type") == .string),
+        .cover => v == .nil or v == .string,
+        .blocks => v == .nil or v == .list,
+        .meta => v == .map and for (META_KEYS) |key| {
+            if (!fits(key, v.map.get(@tagName(key)))) break false;
+        } else true,
+        else => json.number(v) != null,
+    };
+}
+
+// what apply refuses whatever the document holds
+fn shape(op: Op) bool {
+    return switch (op) {
+        .del => true,
+        .put => |p| idOf(p.v) != .meta and idOf(p.v) != .root and switch (p.list) {
+            .bpm => p.in == null and p.v == .bpm,
+            .lines => p.in == null and p.v == .line,
+            .notes => p.in != null and p.v == .note and noteType(@floatFromInt(p.v.note.type)),
+            else => p.in != null and p.v == .ev,
+        },
+        .set => |s| fits(s.k, s.v) and switch (s.id) {
+            .meta => between(s.k, .title, .cover),
+            .root => between(s.k, .meta, .blocks),
+            else => between(s.k, .type, .z),
+        },
+    };
+}
+
+fn idOf(v: Item) Id {
+    return switch (v) {
+        inline else => |item| item.id,
+    };
+}
+
+// the value of an object's key as an op carries it. the object has the key
+fn read(item: Item, k: Key) json.Value {
+    return switch (item) {
+        inline else => |o| switch (k) {
+            inline else => |key| if (!@hasField(@TypeOf(o), @tagName(key))) unreachable else {
+                const x = @field(o, @tagName(key));
+                return switch (@TypeOf(x)) {
+                    bool => .{ .bool = x },
+                    u8 => .{ .float = @floatFromInt(x) },
+                    else => .{ .float = x },
+                };
+            },
+        },
+    };
+}
+
+// v fits the key, which the object has
+fn write(item: *Item, k: Key, v: json.Value) void {
+    switch (item.*) {
+        inline else => |*o| switch (k) {
+            inline else => |key| if (!@hasField(@TypeOf(o.*), @tagName(key))) unreachable else {
+                const slot = &@field(o.*, @tagName(key));
+                slot.* = switch (@TypeOf(slot.*)) {
+                    bool => v.bool,
+                    u8 => @trunc(json.number(v).?),
+                    else => json.number(v).?,
+                };
+            },
+        },
+    }
+}
+
+// model.lua's same: every field equal, so a NaN never is
+fn same(a: anytype, b: @TypeOf(a)) bool {
+    inline for (@typeInfo(@TypeOf(a)).@"struct".field_names) |name| {
+        if (!(@field(a, name) == @field(b, name))) return false;
+    }
+    return true;
+}
+
+const Run = struct {
+    doc: *Doc,
+    /// null while taking ops back
+    inv: ?*std.ArrayList(Op),
+    dirty: ?*Dirty,
+    log: ?*std.ArrayList(Change),
+
+    fn give(self: *Run, op: Op) Allocator.Error!void {
+        if (self.inv) |inv| try inv.append(self.doc.gpa, op);
+    }
+
+    fn note(self: *Run, change: Change) Allocator.Error!void {
+        if (self.log) |log| try log.append(self.doc.gpa, change);
+    }
+
+    fn touch(self: *Run, line: Id) Allocator.Error!void {
+        if (self.dirty) |dirty| try dirty.put(self.doc.gpa, line, {});
+    }
+
+    // the line a child at w is in
+    fn lineOf(self: *Run, w: Where) Id {
+        return self.doc.lines.items[w.line].id;
+    }
+
+    fn itemAt(self: *Run, w: Where) Item {
+        const doc = self.doc;
+        return switch (w.list) {
+            .bpm => .{ .bpm = doc.bpm.items[w.index] },
+            .lines => .{ .line = doc_zig.head(&doc.lines.items[w.index]) },
+            .notes => .{ .note = doc.lines.items[w.line].notes.items[w.index] },
+            else => |list| .{ .ev = doc.lines.items[w.line].tracks[@backingInt(doc_zig.trackOf(list))].items[w.index] },
+        };
+    }
+
+    fn add(self: *Run, list: List, line: u32, v: Item) Allocator.Error!Where {
+        const doc = self.doc;
+        return switch (list) {
+            .bpm => .{ .line = 0, .list = list, .index = try doc.addBpm(v.bpm) },
+            .lines => .{ .line = 0, .list = list, .index = try doc.addLine(v.line) },
+            .notes => .{ .line = line, .list = list, .index = try doc.addNote(line, v.note) },
+            else => .{ .line = line, .list = list, .index = try doc.addEv(line, doc_zig.trackOf(list), v.ev) },
+        };
+    }
+
+    // the inverse ops of an op are given last first: apply reverses the whole batch's at the end
+    fn one(self: *Run, op: Op) base.Error!void {
+        switch (op) {
+            .put => |p| try self.put(p.list, p.in, p.v),
+            .del => |id| try self.del(id),
+            .set => |s| switch (s.id) {
+                .meta => try self.setMeta(s.k, s.v),
+                .root => try self.setRoot(s.k, s.v),
+                else => try self.set(s.id, s.k, s.v),
+            },
+        }
+    }
+
+    fn put(self: *Run, list: List, in: ?Id, v: Item) base.Error!void {
+        const doc = self.doc;
+        var line: u32 = 0;
+        if (in) |id| {
+            const w = doc.where(id) orelse return;
+            if (w.list != .lines) return;
+            line = w.index;
+        }
+        const id = idOf(v);
+        const old = doc.where(id);
+        if (old) |w| if ((w.list == .lines) != (list == .lines)) return error.Refused;
+        if (list == .lines) {
+            const z = v.line.z;
+            if (old) |w| {
+                const was = doc.lines.items[w.index].z;
+                try self.give(.{ .put = .{ .list = .lines, .in = null, .v = .{ .line = .{ .id = id, .z = was } } } });
+                try self.note(.{ .remove = .{ .at = w, .id = id } });
+                const at = doc.moveLine(w.index, z);
+                try self.note(.{ .insert = .{ .at = .{ .line = 0, .list = .lines, .index = at }, .id = id } });
+                if (!(was == z)) try self.touch(id);
+            } else {
+                try self.give(.{ .del = id });
+                const at = try self.add(.lines, 0, v);
+                try self.note(.{ .insert = .{ .at = at, .id = id } });
+                try self.touch(id);
+            }
+            return;
+        }
+        var changed = true;
+        if (old) |w| {
+            const was = self.itemAt(w);
+            const from = if (w.list == .bpm) null else self.lineOf(w);
+            changed = !(w.list == list and from == in and switch (was) {
+                .line => unreachable,
+                inline else => |item, tag| v == tag and same(item, @field(v, @tagName(tag))),
+            });
+            try self.give(.{ .put = .{ .list = w.list, .in = from, .v = was } });
+            try self.note(.{ .remove = .{ .at = w, .id = id } });
+            doc.remove(w);
+            if (changed) if (from) |l| try self.touch(l);
+        } else try self.give(.{ .del = id });
+        const at = try self.add(list, line, v);
+        try self.note(.{ .insert = .{ .at = at, .id = id } });
+        if (changed) if (in) |l| try self.touch(l);
+    }
+
+    fn del(self: *Run, id: Id) base.Error!void {
+        const doc = self.doc;
+        const w = doc.where(id) orelse return;
+        if (w.list == .lines) {
+            // its children go first, last first, so a mirror tells a deleted line from a moved one
+            const line = &doc.lines.items[w.index];
+            var i: usize = doc_zig.CHILDREN.len;
+            while (i > 0) {
+                i -= 1;
+                const list = doc_zig.CHILDREN[i];
+                const count = if (list == .notes) line.notes.items.len else line.tracks[@backingInt(doc_zig.trackOf(list))].items.len;
+                var j = count;
+                while (j > 0) {
+                    j -= 1;
+                    const at: Where = .{ .line = w.index, .list = list, .index = @intCast(j) };
+                    const child = self.itemAt(at);
+                    try self.give(.{ .put = .{ .list = list, .in = id, .v = child } });
+                    try self.note(.{ .remove = .{ .at = at, .id = idOf(child) } });
+                }
+            }
+            try self.give(.{ .put = .{ .list = .lines, .in = null, .v = .{ .line = doc_zig.head(line) } } });
+            try self.note(.{ .remove = .{ .at = w, .id = id } });
+            doc.remove(w);
+            try self.touch(id);
+            return;
+        }
+        const from = if (w.list == .bpm) null else self.lineOf(w);
+        try self.give(.{ .put = .{ .list = w.list, .in = from, .v = self.itemAt(w) } });
+        try self.note(.{ .remove = .{ .at = w, .id = id } });
+        doc.remove(w);
+        if (from) |l| try self.touch(l);
+    }
+
+    fn set(self: *Run, id: Id, k: Key, v: json.Value) base.Error!void {
+        const doc = self.doc;
+        const w = doc.where(id) orelse return;
+        if (!owns(w.list, k)) return error.Refused;
+        var item = self.itemAt(w);
+        const old = read(item, k);
+        try self.give(.{ .set = .{ .id = id, .k = k, .v = old } });
+        if (if (old == .bool) old.bool == v.bool else old.float == json.number(v).?) return;
+        const line = if (w.list == .lines) id else if (w.list == .bpm) null else self.lineOf(w);
+        write(&item, k, v);
+        // its place in the list may depend on the key
+        if (k == rankKey(w.list)) {
+            const at: Where = if (w.list == .lines)
+                .{ .line = 0, .list = .lines, .index = doc.moveLine(w.index, item.line.z) }
+            else at: {
+                doc.remove(w);
+                break :at try self.add(w.list, w.line, item);
+            };
+            if (at.index == w.index) {
+                try self.note(.{ .set = .{ .at = at, .id = id, .k = k } });
+            } else {
+                try self.note(.{ .remove = .{ .at = w, .id = id } });
+                try self.note(.{ .insert = .{ .at = at, .id = id } });
+            }
+        } else {
+            switch (item) {
+                .line => unreachable,
+                .bpm => |o| doc.bpm.items[w.index] = o,
+                .note => |o| doc.lines.items[w.line].notes.items[w.index] = o,
+                .ev => |o| doc.lines.items[w.line].tracks[@backingInt(doc_zig.trackOf(w.list))].items[w.index] = o,
+            }
+            try self.note(.{ .set = .{ .at = w, .id = id, .k = k } });
+        }
+        if (line) |l| try self.touch(l);
+    }
+
+    fn keep(self: *Run, text: []const u8) Allocator.Error![]const u8 {
+        return self.doc.texts.allocator().dupe(u8, text);
+    }
+
+    // a meta key's value as an op carries it, its strings kept by the document
+    fn metaValue(self: *Run, k: Key) Allocator.Error!json.Value {
+        const meta = &self.doc.meta;
+        return switch (k) {
+            .level => .{ .string = meta.level },
+            .difficulty => .{ .float = meta.difficulty },
+            .bar => .{ .float = meta.bar },
+            .audio => if (meta.audio) |audio| map: {
+                const arena = self.doc.texts.allocator();
+                const keys = try arena.dupe([]const u8, &.{ "hash", "size", "type" });
+                const values = try arena.dupe(json.Value, &.{ .{ .string = try self.keep(audio.hash) }, .{ .float = audio.size }, .{ .string = try self.keep(audio.type) } });
+                break :map .{ .map = .{ .keys = keys, .values = values } };
+            } else .nil,
+            .cover => if (meta.cover) |cover| .{ .string = try self.keep(cover) } else .nil,
+            inline .title, .composer, .charter, .illustrator => |key| .{ .string = try self.keep(@field(meta, @tagName(key))) },
+            else => unreachable,
+        };
+    }
+
+    // v fits k
+    fn writeMeta(self: *Run, k: Key, v: json.Value) Allocator.Error!void {
+        const doc = self.doc;
+        const gpa = doc.gpa;
+        const meta = &doc.meta;
+        switch (k) {
+            .level => meta.level = level(v.string).?,
+            .difficulty => meta.difficulty = json.number(v).?,
+            .bar => meta.bar = json.number(v).?,
+            .audio => {
+                var audio: ?doc_zig.Audio = null;
+                if (v == .map) {
+                    const hash = try gpa.dupe(u8, v.map.get("hash").string);
+                    errdefer gpa.free(hash);
+                    audio = .{ .hash = hash, .size = json.number(v.map.get("size")).?, .type = try gpa.dupe(u8, v.map.get("type").string) };
+                }
+                if (meta.audio) |old| {
+                    gpa.free(old.hash);
+                    gpa.free(old.type);
+                }
+                meta.audio = audio;
+            },
+            .cover => {
+                const cover = if (v == .string) try gpa.dupe(u8, v.string) else null;
+                if (meta.cover) |old| gpa.free(old);
+                meta.cover = cover;
+            },
+            inline .title, .composer, .charter, .illustrator => |key| try doc.keep(&@field(meta, @tagName(key)), v.string),
+            else => unreachable,
+        }
+    }
+
+    fn setMeta(self: *Run, k: Key, v: json.Value) Allocator.Error!void {
+        try self.give(.{ .set = .{ .id = .meta, .k = k, .v = try self.metaValue(k) } });
+        try self.writeMeta(k, v);
+        try self.note(.{ .meta = k });
+    }
+
+    fn setRoot(self: *Run, k: Key, v: json.Value) Allocator.Error!void {
+        const doc = self.doc;
+        const arena = doc.texts.allocator();
+        switch (k) {
+            .offset => {
+                try self.give(.{ .set = .{ .id = .root, .k = k, .v = .{ .float = doc.offset } } });
+                doc.offset = json.number(v).?;
+            },
+            .blocks => {
+                // the parsed value points into the text it reads
+                const old: json.Value = if (doc.blocks) |text| json.parse(arena, try self.keep(text)) catch |err| switch (err) {
+                    error.Json => unreachable,
+                    error.OutOfMemory => return error.OutOfMemory,
+                } else .nil;
+                try self.give(.{ .set = .{ .id = .root, .k = k, .v = old } });
+                var blocks: ?[]const u8 = null;
+                if (v == .list) {
+                    var out: Writer.Allocating = .init(doc.gpa);
+                    errdefer out.deinit();
+                    value(&out.writer, v) catch return error.OutOfMemory;
+                    blocks = try out.toOwnedSlice();
+                }
+                if (doc.blocks) |text| doc.gpa.free(text);
+                doc.blocks = blocks;
+            },
+            .meta => {
+                var keys: std.ArrayList([]const u8) = try .initCapacity(arena, META_KEYS.len);
+                var values: std.ArrayList(json.Value) = try .initCapacity(arena, META_KEYS.len);
+                inline for (META_KEYS) |key| {
+                    const was = try self.metaValue(key);
+                    if (was != .nil) {
+                        keys.appendAssumeCapacity(@tagName(key));
+                        values.appendAssumeCapacity(was);
+                    }
+                }
+                try self.give(.{ .set = .{ .id = .root, .k = k, .v = .{ .map = .{ .keys = keys.items, .values = values.items } } } });
+                inline for (META_KEYS) |key| try self.writeMeta(key, v.map.get(@tagName(key)));
+            },
+            else => unreachable,
+        }
+        try self.note(.{ .root = k });
+    }
+};
+
 /// gives the inverse ops and dirty line ids model.apply gives, in its order. changes are logged with the index
-/// each had at that moment, a set that moves an object in its sorted list as remove then insert.
-/// an op naming an unknown id, list or key, or a value of the wrong type, refuses the whole batch before
-/// anything changes. inv, dirty and log grow with the document's allocator
+/// each had at that moment. an op naming an unknown list or key, a value of the wrong type, a line put over
+/// another object's id or the reverse, refuses the whole batch and nothing changes. an op naming an id the
+/// document does not hold does nothing, as in model.lua. inv, dirty and log grow with the document's allocator,
+/// the values of inv live as long as the document
 pub fn apply(doc: *Doc, ops: []const Op, inv: *std.ArrayList(Op), dirty: *Dirty, log: ?*std.ArrayList(Change)) base.Error!void {
-    _ = .{ doc, ops, inv, dirty, log };
-    @panic("unported");
+    for (ops) |op| if (!shape(op)) return error.Refused;
+    const first = inv.items.len;
+    const logged = if (log) |l| l.items.len else 0;
+    const touched = dirty.count();
+    var run: Run = .{ .doc = doc, .inv = inv, .dirty = dirty, .log = log };
+    for (ops) |op| run.one(op) catch |err| {
+        // the inverse ops given so far, last first, take back what the ops before this one did
+        var back: Run = .{ .doc = doc, .inv = null, .dirty = null, .log = null };
+        var i = inv.items.len;
+        while (i > first) {
+            i -= 1;
+            try back.one(inv.items[i]);
+        }
+        inv.shrinkRetainingCapacity(first);
+        if (log) |l| l.shrinkRetainingCapacity(logged);
+        dirty.shrinkRetainingCapacity(touched);
+        return err;
+    };
+    std.mem.reverse(Op, inv.items[first..]);
+}
+
+// what readOps calls malformed
+const Malformed = error{Malformed};
+
+fn number(v: json.Value) Malformed!f64 {
+    return json.number(v) orelse error.Malformed;
+}
+
+fn string(v: json.Value) Malformed![]const u8 {
+    return if (v == .string) v.string else error.Malformed;
+}
+
+fn readItem(doc: *Doc, list: List, v: json.Value) (Malformed || Allocator.Error)!Item {
+    if (v != .map) return error.Malformed;
+    const m = v.map;
+    const id = try doc.intern(try string(m.get("id")));
+    return switch (list) {
+        .lines => .{ .line = .{ .id = id, .z = try number(m.get("z")) } },
+        .bpm => .{ .bpm = .{ .id = id, .beat = try number(m.get("beat")), .bpm = try number(m.get("bpm")) } },
+        .notes => note: {
+            const kind = try number(m.get("type"));
+            const above = m.get("above");
+            if (!noteType(kind) or above != .bool) return error.Malformed;
+            break :note .{ .note = .{
+                .id = id,
+                .type = @trunc(kind),
+                .beat = try number(m.get("beat")),
+                .hold = try number(m.get("hold")),
+                .x = try number(m.get("x")),
+                .above = above.bool,
+                .speed = try number(m.get("speed")),
+            } };
+        },
+        else => .{ .ev = .{
+            .id = id,
+            .start = try number(m.get("start")),
+            .end = try number(m.get("end")),
+            .from = try number(m.get("from")),
+            .to = try number(m.get("to")),
+            .ease = try number(m.get("ease")),
+        } },
+    };
+}
+
+fn readOp(doc: *Doc, v: json.Value) (Malformed || Allocator.Error)!Op {
+    if (v != .map) return error.Malformed;
+    const m = v.map;
+    const kind = try string(m.get("op"));
+    const op: Op = if (std.mem.eql(u8, kind, "put")) put: {
+        const list = std.meta.stringToEnum(List, try string(m.get("list"))) orelse return error.Malformed;
+        const in: ?Id = switch (m.get("in")) {
+            .nil => null,
+            .string => |text| try doc.intern(text),
+            else => return error.Malformed,
+        };
+        break :put .{ .put = .{ .list = list, .in = in, .v = try readItem(doc, list, m.get("v")) } };
+    } else if (std.mem.eql(u8, kind, "del"))
+        .{ .del = try doc.intern(try string(m.get("id"))) }
+    else if (std.mem.eql(u8, kind, "set")) .{ .set = .{
+        .id = try doc.intern(try string(m.get("id"))),
+        .k = std.meta.stringToEnum(Key, try string(m.get("k"))) orelse return error.Malformed,
+        .v = m.get("v"),
+    } } else return error.Malformed;
+    return if (shape(op)) op else error.Malformed;
 }
 
 /// ops as the json the two hosts and the link exchange: a list of `{ op, list, in, id, k, v }`. ids are interned
-/// in the document, a malformed op refuses the whole text
+/// in the document, a malformed op refuses the whole text. values live in the arena and the text
 pub fn readOps(arena: std.mem.Allocator, doc: *Doc, text: []const u8, diag: *base.Diagnostic) base.Error![]Op {
-    _ = .{ arena, doc, text, diag };
-    @panic("unported");
+    const root = json.parse(arena, text) catch |err| switch (err) {
+        error.Json => return diag.refuse("malformed"),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (root != .list) return diag.refuse("malformed");
+    const ops = try arena.alloc(Op, root.list.len);
+    for (root.list, ops) |item, *op| op.* = readOp(doc, item) catch |err| switch (err) {
+        error.Malformed => return diag.refuse("malformed"),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return ops;
 }
 
-pub fn writeOp(doc: *const Doc, op: Op, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    _ = .{ doc, op, w };
-    @panic("unported");
+// a tree of base.json as json text, a nil of a map left out
+fn value(w: *Writer, v: json.Value) Writer.Error!void {
+    switch (v) {
+        .nil => try w.writeAll("null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .int => |i| try fmt.int(w, i),
+        .float => |f| try fmt.shortest(w, f),
+        .string => |text| try json.string(w, text),
+        .list => |items| {
+            try w.writeByte('[');
+            for (items, 0..) |item, i| {
+                if (i > 0) try w.writeByte(',');
+                try value(w, item);
+            }
+            try w.writeByte(']');
+        },
+        .map => |m| {
+            try w.writeByte('{');
+            var first = true;
+            for (m.keys, m.values) |key, item| {
+                if (item == .nil) continue;
+                if (!first) try w.writeByte(',');
+                first = false;
+                try json.string(w, key);
+                try w.writeByte(':');
+                try value(w, item);
+            }
+            try w.writeByte('}');
+        },
+    }
 }
 
-pub fn writeOps(doc: *const Doc, ops: []const Op, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    _ = .{ doc, ops, w };
-    @panic("unported");
+fn field(w: *Writer, comptime key: []const u8, x: f64) Writer.Error!void {
+    try w.writeAll("," ++ key ++ ":");
+    try fmt.shortest(w, x);
+}
+
+fn writeItem(doc: *const Doc, v: Item, w: *Writer) Writer.Error!void {
+    try w.writeAll("{\"id\":");
+    try json.string(w, doc.text(idOf(v)));
+    switch (v) {
+        .line => |o| try field(w, "\"z\"", o.z),
+        .bpm => |o| {
+            try field(w, "\"beat\"", o.beat);
+            try field(w, "\"bpm\"", o.bpm);
+        },
+        .note => |o| {
+            try field(w, "\"type\"", @floatFromInt(o.type));
+            try field(w, "\"beat\"", o.beat);
+            try field(w, "\"hold\"", o.hold);
+            try field(w, "\"x\"", o.x);
+            try w.writeAll(if (o.above) ",\"above\":true" else ",\"above\":false");
+            try field(w, "\"speed\"", o.speed);
+        },
+        .ev => |o| {
+            try field(w, "\"start\"", o.start);
+            try field(w, "\"end\"", o.end);
+            try field(w, "\"from\"", o.from);
+            try field(w, "\"to\"", o.to);
+            try field(w, "\"ease\"", o.ease);
+        },
+    }
+    try w.writeByte('}');
+}
+
+/// an op's json, its keys in project.ts's order. a set to nothing has no v
+pub fn writeOp(doc: *const Doc, op: Op, w: *Writer) Writer.Error!void {
+    switch (op) {
+        .put => |p| {
+            try w.writeAll("{\"op\":\"put\",\"list\":\"");
+            try w.writeAll(@tagName(p.list));
+            if (p.in) |in| {
+                try w.writeAll("\",\"in\":");
+                try json.string(w, doc.text(in));
+                try w.writeAll(",\"v\":");
+            } else try w.writeAll("\",\"v\":");
+            try writeItem(doc, p.v, w);
+        },
+        .del => |id| {
+            try w.writeAll("{\"op\":\"del\",\"id\":");
+            try json.string(w, doc.text(id));
+        },
+        .set => |s| {
+            try w.writeAll("{\"op\":\"set\",\"id\":");
+            try json.string(w, doc.text(s.id));
+            try w.writeAll(",\"k\":\"");
+            try w.writeAll(@tagName(s.k));
+            try w.writeByte('"');
+            if (s.v != .nil) {
+                try w.writeAll(",\"v\":");
+                try value(w, s.v);
+            }
+        },
+    }
+    try w.writeByte('}');
+}
+
+pub fn writeOps(doc: *const Doc, ops: []const Op, w: *Writer) Writer.Error!void {
+    try w.writeByte('[');
+    for (ops, 0..) |op, i| {
+        if (i > 0) try w.writeByte(',');
+        try writeOp(doc, op, w);
+    }
+    try w.writeByte(']');
 }

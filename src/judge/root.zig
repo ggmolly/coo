@@ -1,6 +1,5 @@
-//! judges a replay on its chart as the game does, whole or fed live. a port of web/src/judge.ts statement by
-//! statement (Phigros 4.0.1's FingerManagement, JudgeControl, note controls, ScoreControl): every value is an f32
-//! and every operation rounds once, like the game
+//! judges a replay on its chart as the game does, whole or fed live: web/src/judge.ts statement by statement,
+//! every value an f32 and every operation rounding once, like the game
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
@@ -93,7 +92,6 @@ const Note = struct {
     realTime: f64,
     holdTime: f64,
     positionX: f64,
-    floorPosition: f64,
     line: u32,
     isJudged: bool = false,
     isJudgedForFlick: bool = false,
@@ -341,7 +339,6 @@ pub const Judge = struct {
                         .realTime = f(f(f(@floatFromInt(note.time)) * 1.875) / bpm),
                         .holdTime = f(f(f(@trunc(f(f(note.hold) + 9.999999747378752e-5))) * 1.875) / bpm),
                         .positionX = positionX,
-                        .floorPosition = f(note.fp),
                         .line = @intCast(i),
                         .below = below,
                         .index = index,
@@ -396,6 +393,7 @@ pub const Judge = struct {
         const byTime = try kept.alloc(u32, notes.len);
         for (byTime, 0..) |*index, k| index.* = @intCast(k);
         introsort.sort(u32, byTime, @as([]const Note, notes), byRealTime);
+        const areas = try areasOf(kept, temp, &raw, mirror);
 
         return .{
             .gpa = gpa,
@@ -410,7 +408,7 @@ pub const Judge = struct {
             .byTime = byTime,
             .queue = queue,
             .lines = lines,
-            .areas = try areasOf(kept, temp, &raw, mirror),
+            .areas = areas,
             .total = f(@floatFromInt(notes.len)),
         };
     }

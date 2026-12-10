@@ -1,8 +1,8 @@
 -- fan against library.lua's official (rpe.lua, pec.lua) then the old tophc, from coo/:
--- zig-out/bin/plua parity/fan.lua [--sample|--all] [--from N --count M] [--only official|rpe|pec] [--golden]
--- every package of parity/cache/pez/index.txt converted by both, with its files then without has and file: the
--- same words when refused, else the same chart and extras text through coo.phc and the same file names. a lua
--- runtime error of the old code is skipped
+-- zig-out/bin/plua parity/fan.lua [--sample|--all] [--from N --count M] [--only official|rpe|pec] [--golden] [--fresh]
+-- every package of parity/cache/pez/index.txt converted by both, with its files then (not with --all) without has
+-- and file: the same words when refused, else the same chart and extras text through coo.phc and the same file
+-- names. a lua runtime error of the old code is skipped. the old side's results are kept by parity/ref.lua
 
 dofile("parity/stubs.lua")
 local rpe, pec, json = require("rpe"), require("pec"), phigrospp.json
@@ -88,45 +88,79 @@ local function classOf(source)
   return text:sub(1, 1) ~= "{" and "pec" or text:find('"META"', 1, true) and "rpe" or "official"
 end
 
--- nil when both sides agree on the package, else what differs, or "skipped" and why
-local function check(source, dir, bare)
-  local zok, zphc, znames = pcall(coo.fan.convert, source, package(dir, bare))
+-- what a side makes of a package: why the old one was skipped, the words it raises, or its chart and extras text
+-- through coo.phc and its file names
+local function before(source, dir, bare)
   local ok, chart, extras = pcall(official, source, package(dir, bare))
-  if not ok and runtime(chart) then return "skipped", chart end
+  if not ok and runtime(chart) then return { skipped = chart } end
   local file
   if ok then
     ok, file = pcall(old.tophc, chart, extras)
     -- tophc names where the lua calling it is
     if not ok then chart = file:gsub("^[^\n]-:%d+: ", "") end
   end
-  if not ok then
-    local want = chart:find("^json: ") and "malformed" or chart
-    if zok then return "old raises " .. chart .. ", zig gives " .. #zphc .. " bytes" end
-    if zphc ~= want then return "old raises " .. chart .. ", zig raises " .. zphc end
+  if not ok then return { raised = chart, want = chart:find("^json: ") and "malformed" or chart } end
+  local text, more = coo.phc(file)
+  return { size = #file, text = text, extras = more, names = extras and named(json.decode(extras)) or {} }
+end
+
+local function after(source, dir, bare)
+  local ok, file, names = pcall(coo.fan.convert, source, package(dir, bare))
+  if not ok then return { raised = file, want = file } end
+  local text, more = coo.phc(file)
+  return { size = #file, text = text, extras = more, names = names }
+end
+
+-- what is compared of an outcome
+local function digest(o)
+  if o.want then return coo.sha256("raises\0" .. o.want) end
+  return coo.sha256(table.concat({ o.text, o.extras and "some" or "none", o.extras or "", table.concat(o.names, "\0") }, "\0"))
+end
+
+-- nil when both outcomes are the same, else what differs
+local function differ(was, now)
+  if was.raised then
+    if not now.raised then return "old raises " .. was.raised .. ", zig gives " .. now.size .. " bytes" end
+    if now.raised ~= was.want then return "old raises " .. was.raised .. ", zig raises " .. now.raised end
     return
   end
-  if not zok then return "old gives " .. #file .. " bytes, zig raises " .. zphc end
-  local a, ax = coo.phc(file)
-  local b, bx = coo.phc(zphc)
+  if now.raised then return "old gives " .. was.size .. " bytes, zig raises " .. now.raised end
+  local a, ax, b, bx = was.text, was.extras, now.text, now.extras
   if a ~= b then return ("chart text: first differing offset %d of %d and %d bytes"):format(first(a, b), #a, #b) end
   if ax ~= bx then
     return ("extras text: %s"):format(ax and bx and ("first differing offset %d of %d and %d bytes"):format(first(ax, bx), #ax, #bx)
       or ("old %s, zig %s"):format(ax and "has some" or "has none", bx and "has some" or "has none"))
   end
-  local want = extras and named(json.decode(extras)) or {}
-  if not lists(want, znames) then
-    return ("names: old %s, zig %s"):format(table.concat(want, " "), table.concat(znames, " "))
+  if not lists(was.names, now.names) then
+    return ("names: old %s, zig %s"):format(table.concat(was.names, " "), table.concat(now.names, " "))
   end
 end
 
--- the class of the package and nil when both sides agree with its files and without them, else what differs
+local refs
+
+-- nil when both sides agree on the package, else what differs, or "skipped" and why. the old side only runs when
+-- the new one is not what the cache holds of it
+local function check(source, dir, bare)
+  local key = refs:key(dir .. (bare and " bare" or ""), { dir .. "chart", dir .. "info.json", dir .. "extra.json", dir .. "names.txt" })
+  local kept = refs:get(key)
+  if kept and kept:find("^skipped ") and refs:same(key, kept) then return "skipped", kept:sub(9) end
+  local now = after(source, dir, bare)
+  if refs:same(key, digest(now)) then return end
+  local was = before(source, dir, bare)
+  refs:put(key, was.skipped and "skipped " .. was.skipped or digest(was))
+  if was.skipped then return "skipped", was.skipped end
+  return differ(was, now)
+end
+
+-- the class of the package and nil when both sides agree with its files and, unless --all, without them, else what
+-- differs
 local function compare(id)
   local dir = CACHE .. id .. "/"
   local source = host.read(dir .. "chart")
   local class = classOf(source)
   if only and class ~= only then return class, "filtered" end
   local found, why = check(source, dir, false)
-  if found then return class, found, why end
+  if found or all then return class, found, why end
   found, why = check(source, dir, true)
   if found and found ~= "skipped" then found = "without has and file: " .. found end
   return class, found, why
@@ -179,6 +213,7 @@ if not all then
   picked = {}
   for i = 0, want - 1 do picked[#picked + 1] = ids[i * #ids // want + 1] end
 end
+refs = dofile("parity/ref.lua")((from > 0 or count < math.huge) and ("%d+%s"):format(from, count))
 
 local counts, order, skipped, failed = {}, { "official", "rpe", "pec" }, {}, false
 for _, class in ipairs(order) do counts[class] = { 0, 0, 0 } end
@@ -205,4 +240,5 @@ for _, class in ipairs(order) do
   print(("%s: %d same, %d different, %d skipped"):format(class, c[1], c[2], c[3]))
 end
 for _, line in ipairs(skipped) do print("skipped " .. line) end
+refs:report()
 os.exit(failed and 1 or 0)

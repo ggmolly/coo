@@ -87,6 +87,21 @@ local function damaged(what, x)
   return found
 end
 
+-- x cut at 20 offsets, then with 20 single bytes flipped: the first bytes are the container's
+local function damages(x)
+  local list = {}
+  for i = 1, 20 do
+    local at = i <= 5 and i or i * #x // 21
+    list[#list + 1] = { "cut at " .. at, x:sub(1, at) }
+  end
+  for i = 1, 20 do
+    local at = i <= 5 and i or i * #x // 21
+    local flipped = x:sub(1, at - 1) .. string.char(x:byte(at) ~ (1 << i % 8)) .. x:sub(at + 1)
+    list[#list + 1] = { ("byte %d flipped to %d"):format(at - 1, flipped:byte(at)), flipped }
+  end
+  return list
+end
+
 local function file(x)
   local found = decoded(x)
   if found then return found end
@@ -102,18 +117,36 @@ local function file(x)
     local seen, seen2 = old.phc(again)
     if seen ~= text or seen2 ~= extras then return "encode: the old decoder reads another chart in the file encoded again" end
   end
-  -- cut at 20 offsets, then 20 single bytes flipped: the first bytes are the container's
-  for i = 1, 20 do
-    local at = i <= 5 and i or i * #x // 21
-    found = damaged("cut at " .. at, x:sub(1, at))
+  for _, d in ipairs(damages(x)) do
+    found = damaged(d[1], d[2])
     if found then return found end
   end
-  for i = 1, 20 do
-    local at = i <= 5 and i or i * #x // 21
-    local flipped = x:sub(1, at - 1) .. string.char(x:byte(at) ~ (1 << i % 8)) .. x:sub(at + 1)
-    found = damaged(("byte %d flipped to %d"):format(at - 1, flipped:byte(at)), flipped)
-    if found then return found end
+end
+
+-- a pcall's outcome as bytes, a mark for the text and extras of the whole file
+local function said(ok, text, extras, whole, more)
+  if ok and whole and text == whole and extras == more then return "\2" end
+  return string.pack("<BBs4s4", ok and 1 or 0, extras and 1 or 0, tostring(text), extras or "")
+end
+
+-- what coo gives in file(x), as a sha256
+local function madeFile(x)
+  local ok, text, extras = pcall(coo.phc, x)
+  local out = { said(ok, text, extras) }
+  local whole, more = ok and text, ok and extras
+  if ok then
+    local fine, again = pcall(coo.tophc, text, extras)
+    out[#out + 1] = said(fine, again)
+    if fine then
+      local back, t, e = pcall(coo.phc, again)
+      out[#out + 1] = said(back, t, e, whole, more)
+    end
   end
+  for _, d in ipairs(damages(x)) do
+    local fine, t, e = pcall(coo.phc, d[2])
+    out[#out + 1] = said(fine, t, e, whole, more)
+  end
+  return coo.sha256(table.concat(out))
 end
 
 local function json(j)
@@ -126,8 +159,18 @@ local function json(j)
   if old.phc(now) ~= coo.phc(now) then return "tophc: the old decoder reads another chart in the new file" end
 end
 
+local function madeJson(j)
+  local ok, now = pcall(coo.tophc, j)
+  return coo.sha256(said(ok, now) .. (ok and said(pcall(coo.phc, now)) or ""))
+end
+
+-- the chart each side reads back from its own file, or the words it refuses the text with
+local function back(lib)
+  return function(text, extras) return lib.phc(lib.tophc(text, extras)) end
+end
+
 -- a chart's json broken in ways read_chart names a byte for
-local function broken(j)
+local function breaks(j)
   local cases = {
     "", "{", "{}", "[]", "null", j .. "x", j .. " \n", " " .. j, j:sub(1, -2), j:gsub("3", "0x3", 1), j:gsub("3", "-", 1),
     j:gsub("3", "-inf", 1), j:gsub("3", "-nan(ab_1)", 1), j:gsub("3", "-.5", 1), j:gsub("3", "3.", 1), j:gsub("3", "3e", 1),
@@ -149,15 +192,24 @@ local function broken(j)
     j:sub(1, -2) .. ',"blockAreaList":[1,]}', j:sub(1, -2) .. ',"blockAreaList":["a\\', j:sub(1, -2) .. ',"blockAreaList":[0x1]}',
   }
   for i = 1, 40 do cases[#cases + 1] = j:sub(1, i * #j // 41) end
-  -- the chart each side reads back from its own file, or the words it refuses the text with
-  local function back(lib)
-    return function(text, extras) return lib.phc(lib.tophc(text, extras)) end
-  end
+  return cases
+end
+
+local function broken(j)
   local was, now = back(old), back(coo)
-  for i, case in ipairs(cases) do
+  for i, case in ipairs(breaks(j)) do
     local found = differ("case " .. i, was, now, case) or differ("case " .. i .. " with extras", was, now, case, "{}")
     if found then return found .. "\n" .. case:sub(1, 300) end
   end
+end
+
+local function madeBroken(j)
+  local now, out = back(coo), {}
+  for _, case in ipairs(breaks(j)) do
+    out[#out + 1] = said(pcall(now, case))
+    out[#out + 1] = said(pcall(now, case, "{}"))
+  end
+  return coo.sha256(table.concat(out))
 end
 
 local modes = { [1] = {}, [4] = {}, [5] = {}, [6] = {} }
@@ -170,11 +222,14 @@ for _, path in ipairs(files) do
 end
 local raw = sample(walk("../chart-codec/raw", ".json", {}))
 
+-- a check runs only when coo gives of the file what it did not give the last time the check found nothing
+local refs = dofile("parity/ref.lua")()
 local failed = false
-local function run(class, paths, check)
+local function run(class, paths, check, made)
   local same, different = 0, 0
   for _, path in ipairs(paths) do
-    local found = check(host.read(path))
+    local x = host.read(path)
+    local found = refs:check(refs:key(class .. " " .. path, { path }), made(x), function() return check(x) end)
     if found then
       different = different + 1
       host.write(OUT .. class:gsub(" ", "") .. "." .. path:gsub("^[./]+", ""):gsub("/", "_") .. ".txt", found .. "\n")
@@ -186,9 +241,10 @@ local function run(class, paths, check)
   failed = failed or different > 0
 end
 
-for _, mode in ipairs({ 1, 4, 5, 6 }) do run("mode " .. mode, sample(modes[mode]), file) end
-run("raw json", raw, json)
+for _, mode in ipairs({ 1, 4, 5, 6 }) do run("mode " .. mode, sample(modes[mode]), file, madeFile) end
+run("raw json", raw, json, madeJson)
 local few = {}
 for i = 1, all and 20 or 3 do few[i] = raw[(i - 1) * #raw // 20 + 1] end
-run("bad json", few, broken)
+run("bad json", few, broken, madeBroken)
+refs:report()
 os.exit(failed and 1 or 0)

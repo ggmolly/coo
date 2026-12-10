@@ -398,19 +398,8 @@ local function check(id, x)
   count("shading", id .. ".shading", pcall(run, x.effects and x.effects[1], shaded, x))
 end
 
--- a chart's extras as library.lua's official() has them made, nil when it has none with a track
-local function extrasOf(id)
-  local source = host.read(CACHE .. id .. "/chart")
-  if not source then return end
-  source = source:gsub("^\239\187\191", "")
-  local names = {}
-  for name in (host.read(CACHE .. id .. "/names.txt") or ""):gmatch("[^\n]+") do names[name] = true end
-  local info = host.read(CACHE .. id .. "/info.json")
-  local pkg = { info = info and json.decode(info) or {}, extra = host.read(CACHE .. id .. "/extra.json"),
-    file = function(name) return host.read(CACHE .. id .. "/files/" .. name) end,
-    has = function(name) return names[name] or false end }
-  pkg.pec = source:sub(1, 1) ~= "{"
-  if not pkg.pec and not source:find('"META"', 1, true) then return end
+-- rpe.lua's extras of a chart and the bpm its chart says, nil when it gives none
+local function converted(source, pkg)
   local co = coroutine.create(function() return rpe.convert(pkg.pec and pec.parse(source) or json.decode(source), pkg) end)
   local chart, extras
   repeat
@@ -419,16 +408,52 @@ local function extrasOf(id)
     if not ok then return end
   until coroutine.status(co) == "dead"
   if not extras then return end
-  local x, bpm = json.decode(extras), tonumber(chart:match('"bpm":([%d.eE+-]+)'))
-  local tracked = false
+  return extras, chart:match('"bpm":([%d.eE+-]+)')
+end
+
+-- the extras read, each line given the chart's bpm as phigrospp.extras does, nil when they have no track
+local function tracked(extras, bpm)
+  local x, has = json.decode(extras), false
   for _, line in ipairs(x.lines) do
-    -- as phigrospp.extras gives each line its chart's bpm
-    line.bpm = bpm
+    line.bpm = tonumber(bpm)
     for _, key in ipairs({ "alpha", "scaleX", "scaleY", "color", "brush", "gif", "incline", "hide", "text", "control" }) do
-      tracked = tracked or line[key] ~= nil
+      has = has or line[key] ~= nil
     end
   end
-  return tracked and x or nil
+  return has and x or nil
+end
+
+-- rpe.lua's conversion is the input here and the slowest part: its extras are kept as a sha256, later runs take
+-- coo's extras of the package when they are the same bytes
+local refs = dofile("parity/ref.lua")()
+
+-- a chart's extras as library.lua's official() has them made, nil when it has none with a track
+local function extrasOf(id)
+  local dir = CACHE .. id .. "/"
+  local raw = host.read(dir .. "chart")
+  if not raw then return end
+  local source = raw:gsub("^\239\187\191", "")
+  local names = {}
+  for name in (host.read(dir .. "names.txt") or ""):gmatch("[^\n]+") do names[name] = true end
+  local info = host.read(dir .. "info.json")
+  local pkg = { info = info and json.decode(info) or {}, extra = host.read(dir .. "extra.json"),
+    file = function(name) return host.read(dir .. "files/" .. name) end,
+    has = function(name) return names[name] or false end }
+  pkg.pec = source:sub(1, 1) ~= "{"
+  if not pkg.pec and not source:find('"META"', 1, true) then return end
+  local key = refs:key(id, { dir .. "chart", dir .. "info.json", dir .. "extra.json", dir .. "names.txt" })
+  local stored = refs:get(key)
+  if stored and refs:same(key, "none") then return end
+  if stored then
+    local ok, file = pcall(coo.fan.convert, raw, pkg)
+    local extras = ok and select(2, coo.phc(file))
+    local bpm = stored:match(" (.*)$")
+    if extras and refs:same(key, coo.sha256(extras) .. " " .. bpm) then return tracked(extras, bpm) end
+  end
+  local extras, bpm = converted(source, pkg)
+  local x = extras and tracked(extras, bpm)
+  refs:put(key, x and coo.sha256(extras) .. " " .. bpm or "none")
+  return x
 end
 
 -- extras with every key, their events overlapping, lasting no time and leaving gaps
@@ -505,5 +530,6 @@ for _, class in ipairs(CLASSES) do
   print(("%s: %d same, %d different, %d skipped"):format(class, c[1], c[2], c[3]))
   failed = failed or c[2] > 0
 end
+refs:report()
 if golden then writeGolden() end
 os.exit((failed or charts < WANT) and 1 or 0)

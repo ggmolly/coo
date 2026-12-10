@@ -74,7 +74,7 @@ local function oldChunk(h, recorded, events, from)
   return file.encode(h, table.move(recorded, from + 1, #recorded, 1, {}), moved)
 end
 
-local counts, order, failed = {}, {}, false
+local counts, order, failed, told = {}, {}, false, nil
 local function count(class, result, name, what)
   if not counts[class] then
     counts[class] = { same = 0, different = 0, skipped = 0 }
@@ -83,6 +83,7 @@ local function count(class, result, name, what)
   counts[class][result] = counts[class][result] + 1
   if result ~= "same" then host.write(("%s%s.%s.txt"):format(OUT, name, (class:gsub("^.* ", ""))), what .. "\n") end
   failed = failed or result == "different"
+  if told then told[#told + 1] = result end
 end
 
 -- the three checks on one file's bytes. `game` when the game's encoder wrote it
@@ -122,6 +123,81 @@ local function check(class, name, data, game)
     if found then found = ("from %d: %s"):format(from, found) break end
   end
   count(class .. " chunk", found and "different" or "same", name, found)
+end
+
+local function before(a, b)
+  if type(a) ~= type(b) then return type(a) < type(b) end
+  return a < b
+end
+
+-- a tree as bytes, numbers by kind and bits and keys sorted: two trees differ() finds nothing between are the same
+local function canon(v, out)
+  local kind = type(v)
+  if kind == "number" then
+    out[#out + 1] = math.type(v) == "integer" and string.pack("<Bj", 1, v) or string.pack("<Bd", 2, v)
+  elseif kind == "string" then
+    out[#out + 1] = string.pack("<Bs4", 3, v)
+  elseif kind == "boolean" then
+    out[#out + 1] = v and "\4" or "\5"
+  elseif kind == "table" then
+    local n, keys, mixed = #v, {}, false
+    out[#out + 1] = string.pack("<Bj", 6, n)
+    for i = 1, n do canon(v[i], out) end
+    for k in pairs(v) do
+      if math.type(k) ~= "integer" or k < 1 or k > n then
+        keys[#keys + 1] = k
+        mixed = mixed or type(k) ~= "string"
+      end
+    end
+    table.sort(keys, mixed and before or nil)
+    for _, k in ipairs(keys) do
+      canon(k, out)
+      canon(v[k], out)
+    end
+    out[#out + 1] = "\7"
+  else
+    out[#out + 1] = "\0"
+  end
+end
+
+-- what coo makes of a file in check(), as a sha256, and its encoding when it reads it
+local function made(data, game)
+  local ok, h, list, events = pcall(new.decode, data)
+  if not ok then return coo.sha256("raises") end
+  local out = {}
+  canon({ h, list, events, new.header(data) }, out)
+  canon(new.current(data), out)
+  local rec = record(list, events)
+  local again = rec:encode(h)
+  out[#out + 1] = string.pack("<s4", again)
+  if not game then h.version = new.decode(again).version end
+  for _, from in ipairs({ #list // 2, #list * 9 // 10, #list - 1, #list }) do
+    local chunk = rec:chunk(h, from)
+    out[#out + 1] = string.pack("<Bs4", chunk and 1 or 0, chunk or "")
+  end
+  return coo.sha256(table.concat(out)), again
+end
+
+-- check() run only when coo makes of the file what it did not make the last time all its checks found nothing
+local refs = dofile("parity/ref.lua")()
+local function cached(class, name, data, game)
+  local key = refs:key(class .. " " .. coo.sha256(data))
+  local digest, again = made(data, game)
+  local kept = refs:get(key)
+  if kept and kept:sub(-64) == digest and refs:same(key, kept) then
+    local i = 0
+    for result in kept:gmatch("(%a+) ") do
+      i = i + 1
+      local kind = ({ "decode", "encode", "chunk" })[i]
+      count(class .. " " .. kind, result, name, result == "skipped" and "the old encoder does not give the file back: " .. bytes(data, again))
+    end
+    return
+  end
+  told = {}
+  check(class, name, data, game)
+  local results = table.concat(told, " ")
+  told = nil
+  if not results:find("different", 1, true) then refs:put(key, results .. " " .. digest) end
 end
 
 -- every .pigeon under dir, sorted
@@ -210,14 +286,14 @@ end
 local function run(class, paths, cut, game)
   for _, path in ipairs(sample(paths)) do
     local data = host.read(path)
-    check(class, (path:gsub("^%.%./", ""):gsub("/", "_")), cut and data:sub(1, -SIGNED - 1) or data, game)
+    cached(class, (path:gsub("^%.%./", ""):gsub("/", "_")), cut and data:sub(1, -SIGNED - 1) or data, game)
   end
 end
 
 run("uploads", names("../replay-analysis/replays"), true, true)
 run("seeded", names("../web/data/replays"), false, false)
 run("plays", plays, false, true)
-check("version 8", "v8", dressed(), true)
+cached("version 8", "v8", dressed(), true)
 
 -- headers whose fields replayfile.lua takes as they are given: rec:encode writes what file.encode writes
 for k, given in ipairs({ { mods = "0", seed = 1234 } }) do
@@ -231,4 +307,5 @@ for _, class in ipairs(order) do
   local c = counts[class]
   print(("%s: %d same, %d different, %d skipped"):format(class, c.same, c.different, c.skipped))
 end
+refs:report()
 os.exit(failed and 1 or 0)

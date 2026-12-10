@@ -6,5 +6,6 @@ pub fn open(L: ?*c.lua_State) void {
     inline for (.{
         @import("json_echo.zig"),
         @import("hook_chart.zig"),
+        @import("hook_ref.zig"),
     }) |hook| hook.open(L);
 }

@@ -85,15 +85,26 @@ end
 
 -- the projects ----------------------------------------------------------------------------------------------------
 
+-- the comparisons are the same while coo makes the same files: refs keep what it made that compared the same. the
+-- script is among the sources as its edits make the rounds
+local refs = dofile("parity/ref.lua")(nil, { "parity/editor-bake.lua" })
+
 local altale = assert(host.read(PROJECT))
-local found = differ("altale", lua(altale), zig(altale))
+local altaleZig = zig(altale)
+local found = refs:check(refs:key("altale", { PROJECT }), coo.sha256(altaleZig), function()
+  return differ("altale", lua(altale), altaleZig)
+end)
 report("altale", found and 0 or 1, found and 1 or 0, 0, { found })
 
 local ids = pcall(host.list, PROJECTS) and host.list(PROJECTS) or {}
 local same, different, notes = 0, 0, {}
 for _, id in ipairs(sample(ids)) do
-  local text = assert(host.read(PROJECTS .. "/" .. id .. "/project.json"))
-  local diff = blocks(id, lua(text), zig(text)) or differ(id .. " baseBpm", luaBase(text), zigBase(text))
+  local path = PROJECTS .. "/" .. id .. "/project.json"
+  local text = assert(host.read(path))
+  local file, base = zig(text), zigBase(text)
+  local diff = refs:check(refs:key(id, { path }), coo.sha256(file .. "\0" .. base), function()
+    return blocks(id, lua(text), file) or differ(id .. " baseBpm", luaBase(text), base)
+  end)
   if diff then different, notes[#notes + 1] = different + 1, diff else same = same + 1 end
 end
 report("official", same, different, 0, notes)
@@ -249,19 +260,24 @@ for round = 1, rounds do
   for _, id in ipairs(dirty) do set[id] = true end
   text = json.encode(p)
   bake.forget(set)
-  local cachedLua = outcome(bake.bake, p)
-  local freshLua = outcome(bake.bake, json.decode(text))
   local cachedZig = outcome(function()
     sync(z)
     return coo.editor.phc(z)
   end)
   local freshZig = zig(text)
-  local diff = differ(round .. " lua cached", freshLua, cachedLua)
-    or differ(round .. " zig fresh", outcome(old.tophc, freshLua), freshZig)
-    or differ(round .. " zig cached", freshZig, cachedZig)
-    or differ(round .. " baseBpm", bits(function() return bake.baseBpm(p) end), bits(function() return coo.editor.baseBpm(z) end))
+  local zigBpm = bits(function() return coo.editor.baseBpm(z) end)
+  local key = refs:key("round " .. round, { PROJECT })
+  local diff = refs:check(key, coo.sha256(table.concat({ freshZig, cachedZig, zigBpm }, "\0")), function()
+    local cachedLua = outcome(bake.bake, p)
+    local freshLua = outcome(bake.bake, json.decode(text))
+    return differ(round .. " lua cached", freshLua, cachedLua)
+      or differ(round .. " zig fresh", outcome(old.tophc, freshLua), freshZig)
+      or differ(round .. " zig cached", freshZig, cachedZig)
+      or differ(round .. " baseBpm", bits(function() return bake.baseBpm(p) end), zigBpm)
+  end)
   if diff then different, notes[#notes + 1] = different + 1, diff else same = same + 1 end
 end
 report("cache", same, different, 0, notes)
+refs:report()
 
 os.exit(failed and 1 or 0)

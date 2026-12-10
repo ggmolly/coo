@@ -42,10 +42,9 @@ local function old(text)
   return ok, tree
 end
 
+-- coo's tree as lua source, or false and why it refuses the text
 local function new(text)
-  local ok, source = pcall(coo.json_echo, text)
-  if not ok then return false, source end
-  return true, assert(load(source, "=echo"))()
+  return pcall(coo.json_echo, text)
 end
 
 local packages = {}
@@ -54,33 +53,47 @@ table.sort(packages)
 local picked, want = {}, all and 300 or 20
 for i = 0, math.min(want, #packages) - 1 do picked[#picked + 1] = packages[i * (#packages // math.min(want, #packages)) + 1] end
 
+-- the comparison is the same while coo writes the same source of a file: refs keep what it gave of a source
+local refs = dofile("parity/ref.lua")()
 local failed = false
 for _, class in ipairs(CLASSES) do
   local same, different, skipped = 0, 0, 0
   for _, id in ipairs(picked) do
-    local text = host.read(CACHE .. id .. "/" .. class)
+    local path = CACHE .. id .. "/" .. class
+    local text = host.read(path)
     if not text then
       skipped = skipped + 1
     else
-      local ok, tree = old(text)
-      local zok, ztree = new(text)
-      local found
-      if ok ~= zok then
-        found = ("lua %s, zig %s"):format(ok and "reads it" or "raises " .. tostring(tree), zok and "reads it" or "raises " .. tostring(ztree))
-      elseif ok then
-        found = differ(tree, ztree, "")
-      end
-      if not found then
+      local zok, source = new(text)
+      local key, digest = refs:key(path, { path }), coo.sha256(zok and source or "raises")
+      if refs:same(key, "same " .. digest) then
         same = same + 1
-      elseif tree == "json: lua never ends" and not zok then
+      elseif refs:same(key, "skipped " .. digest) then
         skipped = skipped + 1
       else
-        different = different + 1
-        host.write(OUT .. id .. "." .. class .. ".txt", found .. "\n")
+        local ok, tree = old(text)
+        local ztree = zok and assert(load(source, "=echo"))() or source
+        local found
+        if ok ~= zok then
+          found = ("lua %s, zig %s"):format(ok and "reads it" or "raises " .. tostring(tree), zok and "reads it" or "raises " .. tostring(ztree))
+        elseif ok then
+          found = differ(tree, ztree, "")
+        end
+        if not found then
+          same = same + 1
+          refs:put(key, "same " .. digest)
+        elseif tree == "json: lua never ends" and not zok then
+          skipped = skipped + 1
+          refs:put(key, "skipped " .. digest)
+        else
+          different = different + 1
+          host.write(OUT .. id .. "." .. class .. ".txt", found .. "\n")
+        end
       end
     end
   end
   print(("%s: %d same, %d different, %d skipped"):format(class, same, different, skipped))
   failed = failed or different > 0
 end
+refs:report()
 os.exit(failed and 1 or 0)

@@ -1,10 +1,46 @@
 import type { RawChart } from "./types";
+import { bytes, call, reset, slot, string, text } from "./wasm";
+
+const LISTS = [
+  "speedEvents",
+  "notesAbove",
+  "notesBelow",
+  "judgeLineMoveEvents",
+  "judgeLineRotateEvents",
+  "judgeLineDisappearEvents",
+] as const;
+
+// every number of a block area, as f32 like every other value of the chart
+function rounded(value: unknown): unknown {
+  if (typeof value === "number") return Math.fround(value);
+  if (!value || typeof value !== "object") return value;
+  const items = value as Record<string, unknown>;
+  for (const key in items) items[key] = rounded(items[key]);
+  return value;
+}
 
 /** the chart of a .phc file, with its block areas and extras when it has them */
 export function decodePhc(data: Uint8Array): RawChart {
-  throw new Error("unported");
+  reset();
+  call("coo_phc_decode", ...bytes(data));
+  const chart = JSON.parse(string(0)) as RawChart;
+  // the text has 9 digits of each f32: the nearest f32 is the value itself, a note's type and time are integers
+  chart.offset = Math.fround(chart.offset);
+  for (const line of chart.judgeLineList) {
+    line.bpm = Math.fround(line.bpm);
+    for (const list of LISTS)
+      for (const item of line[list] as unknown as Record<string, number>[])
+        for (const key in item) if (key !== "type" && key !== "time") item[key] = Math.fround(item[key]!);
+  }
+  if (chart.blockAreaList) rounded(chart.blockAreaList);
+  if (slot(1).length) chart.extras = JSON.parse(string(1));
+  return chart;
 }
 
 export function encodePhc(raw: RawChart): Uint8Array {
-  throw new Error("unported");
+  const { extras, ...chart } = raw;
+  reset();
+  const texts = [...text(JSON.stringify(chart)), ...(extras ? text(JSON.stringify(extras)) : [0, 0])];
+  call("coo_phc_encode", ...texts);
+  return slot(0).slice();
 }

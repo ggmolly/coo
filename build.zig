@@ -88,6 +88,9 @@ const Graph = struct {
                 .libc_file = options.libc_file,
             });
             translator.addIncludePath(include);
+            // aro does not define the api level the ndk's headers require, clang reads it from the triple
+            const os = options.target.result.os;
+            if (options.target.result.abi.isAndroid()) translator.defineCMacro("__ANDROID_MIN_SDK_VERSION__", b.fmt("{d}", .{os.version_range.linux.android}));
             const module = graph.add("lua", "src/lua/root.zig", &CORE);
             module.link_libc = true;
             module.addImport("c", translator.mod);

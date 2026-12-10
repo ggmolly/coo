@@ -54,6 +54,39 @@ local function decoded(x)
   return differ("decode", old.phc, coo.phc, x)
 end
 
+local MAX_TAIL = 1 << 28 -- phc.MAX_TAIL
+
+-- whether a mode 5 or 6 file, or the one inside it, says its deflated text is larger than MAX_TAIL (as phc.c reads it)
+local function huge(x)
+  while x:byte(1) == 5 or x:byte(1) == 6 do
+    local at = 2
+    local function varint()
+      local n, shift = 0, 0
+      while at <= #x and shift < 64 do
+        local b = x:byte(at)
+        at = at + 1
+        n = n | (b & 0x7f) << shift
+        if b < 0x80 then break end
+        shift = shift + 7
+      end
+      return n
+    end
+    local length = varint()
+    local inner = at
+    at = at + length
+    if varint() & 0xffffffff > MAX_TAIL then return true end
+    x = x:sub(inner, inner + length - 1)
+  end
+  return false
+end
+
+-- differ, but coo refusing a damaged file whose text says it is larger than MAX_TAIL is on purpose
+local function damaged(what, x)
+  local found = differ(what, old.phc, coo.phc, x)
+  if found and huge(x) and found:match(": old gives %d+ bytes, zig raises broken %.phc file$") then return nil end
+  return found
+end
+
 local function file(x)
   local found = decoded(x)
   if found then return found end
@@ -72,13 +105,13 @@ local function file(x)
   -- cut at 20 offsets, then 20 single bytes flipped: the first bytes are the container's
   for i = 1, 20 do
     local at = i <= 5 and i or i * #x // 21
-    found = differ("cut at " .. at, old.phc, coo.phc, x:sub(1, at))
+    found = damaged("cut at " .. at, x:sub(1, at))
     if found then return found end
   end
   for i = 1, 20 do
     local at = i <= 5 and i or i * #x // 21
     local flipped = x:sub(1, at - 1) .. string.char(x:byte(at) ~ (1 << i % 8)) .. x:sub(at + 1)
-    found = differ(("byte %d flipped to %d"):format(at - 1, flipped:byte(at)), old.phc, coo.phc, flipped)
+    found = damaged(("byte %d flipped to %d"):format(at - 1, flipped:byte(at)), flipped)
     if found then return found end
   end
 end

@@ -44,6 +44,8 @@ pub const Chart = struct {
 pub const Error = base.Error;
 pub const Diagnostic = base.Diagnostic;
 pub const MAX_COUNT = 1 << 24;
+/// the most a mode 5 or 6 file's deflated text may say it holds, about 24 times the largest real one
+pub const MAX_TAIL = 1 << 28;
 
 /// every slice of the chart lives in the arena. refuses with phc.c's messages: `broken .phc file` and
 /// `unsupported .phc mode %d`
@@ -176,8 +178,23 @@ fn fuzzBytes(_: void, smith: *testing.Smith) !void {
     try testing.expect(eql(&chart, &again));
 }
 
+// a corpus entry as `smith.slice` reads it: its length first. tap in a mode 5 or 6 file, then `tail`
+fn seed(comptime data: []const u8) []const u8 {
+    return &(std.mem.toBytes(std.mem.nativeToLittle(u32, data.len)) ++ data[0..data.len].*);
+}
+fn wrapped(comptime mode: u8, comptime tail: []const u8) []const u8 {
+    return seed(&([_]u8{ mode, fixtures.tap.len % 128 + 128, fixtures.tap.len / 128 } ++ fixtures.tap.* ++ tail[0..tail.len].*));
+}
+
 test "fuzz: any bytes decode to a chart that survives encoding, or are refused" {
-    try testing.fuzz({}, fuzzBytes, .{ .corpus = &.{ fixtures.tap, fixtures.patched } });
+    try testing.fuzz({}, fuzzBytes, .{ .corpus = &.{
+        comptime seed(fixtures.tap),
+        comptime seed(fixtures.patched),
+        comptime wrapped(5, "\x03\x01\x03\x00\xfc\xffabc"),
+        comptime wrapped(6, "\x02\x01\x02\x00\xfd\xff{}"),
+        // size 1, then a fixed block's literal and a stored block of 2 that std inflates in one call
+        comptime wrapped(5, "\x01\x4a\x04\x04\x02\x00\xfd\xff\x62\x63"),
+    } });
 }
 
 fn fuzzFloat(smith: *testing.Smith) f32 {

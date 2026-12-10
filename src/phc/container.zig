@@ -34,12 +34,14 @@ fn putVarint(gpa: Allocator, out: *std.ArrayList(u8), at: usize, length: usize) 
     try out.insertSlice(gpa, at, buffer[0 .. used + 1]);
 }
 
-// a deflated text, which says its size first: the text may be shorter than it says, never longer
+// a deflated text, which says its size first: the text may be shorter than it says (tinf gives what it wrote), never
+// longer. with a window of its own the decompressor fills it, and `stream` only copies out of it up to our limit
 fn inflated(arena: Allocator, data: []const u8, from: usize, diag: *phc.Diagnostic) phc.Error![]const u8 {
     var at = from;
     const size: u32 = @truncate(varint(data, &at));
+    if (size > phc.MAX_TAIL) return diag.refuse(BROKEN);
     var in: std.Io.Reader = .fixed(data[at..]);
-    var inflate: flate.Decompress = .init(&in, .raw, &.{});
+    var inflate: flate.Decompress = .init(&in, .raw, try arena.alloc(u8, flate.max_window_len));
     var text: Writer.Allocating = .init(arena);
     var left: u64 = @as(u64, size) + 1;
     while (left > 0) {

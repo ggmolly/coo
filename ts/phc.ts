@@ -42,10 +42,22 @@ export function decodePhc(data: Uint8Array): RawChart {
   return readChart();
 }
 
+// JSON.stringify writes -0 as 0, the file keeps the f32's sign
+function json(value: unknown): string | undefined {
+  if (Object.is(value, -0)) return "-0";
+  if (Array.isArray(value)) return `[${value.map((item) => json(item) ?? "null").join(",")}]`;
+  if (!value || typeof value !== "object") return JSON.stringify(value);
+  const fields = Object.entries(value).flatMap(([key, item]) => {
+    const written = json(item);
+    return written === undefined ? [] : [`${JSON.stringify(key)}:${written}`];
+  });
+  return `{${fields.join(",")}}`;
+}
+
 export function encodePhc(raw: RawChart): Uint8Array {
   const { extras, ...chart } = raw;
   reset();
-  const texts = [...text(JSON.stringify(chart)), ...(extras ? text(JSON.stringify(extras)) : [0, 0])];
+  const texts = [...text(json(chart)!), ...(extras ? text(json(extras)!) : [0, 0])];
   call("coo_phc_encode", ...texts);
   return slot(0).slice();
 }

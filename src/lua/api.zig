@@ -105,7 +105,11 @@ pub fn class(L: ?*State, comptime T: type, name: [*:0]const u8, methods: []const
         fn gc(state: ?*State) callconv(.c) c_int {
             const self: *T = @ptrCast(@alignCast(c.lua_touserdata(state, 1)));
             switch (@typeInfo(T)) {
-                .optional => if (self.*) |*native| native.deinit(),
+                // a finalizer running later may still reach this userdata: it then finds no native
+                .optional => if (self.*) |*native| {
+                    native.deinit();
+                    self.* = null;
+                },
                 else => self.deinit(),
             }
             return 0;

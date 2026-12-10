@@ -80,7 +80,7 @@ fn owns(list: List, k: Key) bool {
     };
 }
 
-// the key a list is sorted by. no else prong: zig 0.17 .fast gave .type for it (a lookup table bug)
+// no else prong: llvm's bitmap over a u3 loses value 7 when an else holds 3 or more results
 fn rankKey(list: List) Key {
     return switch (list) {
         .bpm, .notes => .beat,
@@ -458,11 +458,8 @@ const Run = struct {
     }
 };
 
-/// gives the inverse ops and dirty line ids model.apply gives, in its order. changes are logged with the index
-/// each had at that moment. an op naming an unknown list or key, a value of the wrong type, a line put over
-/// another object's id or the reverse, refuses the whole batch and nothing changes. an op naming an id the
-/// document does not hold does nothing, as in model.lua. inv, dirty and log grow with the document's allocator,
-/// the strings, lists and maps of inv's values with `values`
+/// model.apply's inverse ops and dirty lines, changes logged with their index then. an op it cannot take refuses
+/// the whole batch, unchanged. inv's strings, lists and maps live in `values`
 pub fn apply(doc: *Doc, values: Allocator, ops: []const Op, inv: *std.ArrayList(Op), dirty: *Dirty, log: ?*std.ArrayList(Change)) base.Error!void {
     for (ops) |op| if (!shape(op)) return error.Refused;
     const first = inv.items.len;

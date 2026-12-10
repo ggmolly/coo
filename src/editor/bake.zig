@@ -39,15 +39,21 @@ pub const Cache = struct {
         inline for (.{ "speed", "above", "below", "move", "rotate", "alpha" }) |list| self.gpa.free(@field(line, list));
     }
 
-    // what bpmKey tells apart: the beats and bpms of the list, and the base bpm
+    // bakeLine's hit: bpmKey's %.17g text of the list equal, and the base bpm by lua's == (a nan never hits)
     fn holds(self: *const Cache, bpm: []const doc_zig.Bpm, base_bpm: f64) bool {
         if (self.key.items.len != bpm.len or self.base != base_bpm) return false;
         for (self.key.items, bpm) |x, y| {
-            if (x.beat != y.beat or x.bpm != y.bpm) return false;
+            if (!sameText(x.beat, y.beat) or !sameText(x.bpm, y.bpm)) return false;
         }
         return true;
     }
 };
+
+// whether %.17g writes x and y the same: by bits, a nan by its sign only (nan or -nan)
+fn sameText(x: f64, y: f64) bool {
+    if (std.math.isNan(x) and std.math.isNan(y)) return std.math.signbit(x) == std.math.signbit(y);
+    return @as(u64, @bitCast(x)) == @as(u64, @bitCast(y));
+}
 
 /// the bpm lasting longest between tick 0 and the last note's end. marks are tempo(doc.bpm), never empty
 pub fn baseBpm(marks: []const Mark, doc: *const Doc) f64 {
@@ -95,9 +101,8 @@ pub fn forget(cache: *Cache, dirty: ?[]const Id) void {
     }
 }
 
-/// values are rounded with f32r where the lua packs a float. the chart's lines are the cache's: they live
-/// until forget names them or the next bake. refuses what the lua raises on or what phc.c then refuses
-/// (an empty bpm list, an easing not 1 to 29, a time that is no integer, a value no f32 holds)
+/// values are f32r where the lua packs a float, lines are the cache's until forget or the next bake. refuses what
+/// the lua or phc.c refuse: no bpm, an easing not 1 to 29, a time no integer, a value no f32 holds
 pub fn bake(arena: Allocator, doc: *const Doc, cache: *Cache) base.Error!phc.Chart {
     if (doc.bpm.items.len == 0) return error.Refused;
     const marks = try time.tempo(arena, doc.bpm.items);

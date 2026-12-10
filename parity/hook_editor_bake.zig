@@ -64,10 +64,15 @@ fn again(L: ?*c.lua_State) callconv(.c) c_int {
     if (self.doc) |*old| {
         if (all) editor.forget(&self.cache, null);
         for (names) |name| if (old.names.get(name)) |id| editor.forget(&self.cache, &.{id});
+        // lines of an id the new document lacks are freed, the others move to its ids
+        var gone: std.ArrayList(editor.Id) = .empty;
+        var lines = self.cache.lines.keyIterator();
+        while (lines.next()) |id| if (fresh.names.get(old.text(id.*)) == null) gone.append(scope.allocator(), id.*) catch @panic("not enough memory");
+        editor.forget(&self.cache, gone.items);
         var moved: @TypeOf(self.cache.lines) = .empty;
         var it = self.cache.lines.iterator();
         while (it.next()) |kv| {
-            const id = fresh.names.get(old.text(kv.key_ptr.*)) orelse continue;
+            const id = fresh.names.get(old.text(kv.key_ptr.*)).?;
             moved.put(api.gpa, id, kv.value_ptr.*) catch @panic("not enough memory");
         }
         self.cache.lines.deinit(api.gpa);

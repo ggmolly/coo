@@ -1,0 +1,13 @@
+name: test
+on:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: cachix/install-nix-action@v31
+      - run: nix-shell --run 'zig build test && zig build wasm && bun test ts'

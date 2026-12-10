@@ -1,0 +1,11 @@
+{
+  "name": "coo",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#coo-wasm": {
+      "browser": "./ts/load.browser.ts",
+      "default": "./ts/load.bun.ts"
+    }
+  }
+}

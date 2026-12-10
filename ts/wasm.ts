@@ -1,0 +1,83 @@
+// coo.wasm, instantiated once at module load: every export of the wrapper stays synchronous
+import { source } from "#coo-wasm";
+
+type Exports = Record<string, (...args: number[]) => number> & { memory: WebAssembly.Memory };
+
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+/** what the wasm asks for during a call: the files of a fan package (`fan.ts` sets them around a conversion) */
+export const host = {
+  has: (_name: string): boolean => false,
+  file: (_name: string): Uint8Array | undefined => undefined,
+};
+
+const env = {
+  coo_has: (ptr: number, len: number) => +host.has(decoder.decode(view().subarray(ptr, ptr + len))),
+  coo_file: (ptr: number, len: number) => {
+    const data = host.file(decoder.decode(view().subarray(ptr, ptr + len)));
+    if (!data) return 0;
+    wasm.coo_give(...bytes(data));
+    return 1;
+  },
+  coo_random: (ptr: number, len: number) => void crypto.getRandomValues(view().subarray(ptr, ptr + len)),
+};
+
+const { instance } =
+  source instanceof Promise
+    ? await WebAssembly.instantiateStreaming(source, { env })
+    : await WebAssembly.instantiate(source, { env });
+
+export const wasm = instance.exports as Exports;
+export const memory = wasm.memory;
+
+let cached = new Uint8Array(memory.buffer);
+/** the memory as bytes: made again when it grew, so never kept across a call */
+export function view(): Uint8Array {
+  if (cached.buffer !== memory.buffer) cached = new Uint8Array(memory.buffer);
+  return cached;
+}
+
+/** frees what the last one-shot call took: the first thing every one-shot function does */
+export function reset(): void {
+  wasm.coo_reset();
+}
+
+function place(data: Uint8Array, ptr: number): [number, number] {
+  if (!ptr && data.length) throw new Error("out of memory");
+  view().set(data, ptr);
+  return [ptr, data.length];
+}
+
+/** copies an input into the call's memory: its pointer and length, the two arguments an export takes for it */
+export function bytes(data: Uint8Array): [number, number] {
+  return place(data, wasm.coo_alloc(data.length));
+}
+
+export function text(value: string): [number, number] {
+  return bytes(encoder.encode(value));
+}
+
+/** an input that outlives the call, until `drop(ptr, len)` */
+export function keep(data: Uint8Array): [number, number] {
+  return place(data, wasm.coo_keep(data.length));
+}
+
+export function drop(ptr: number, len: number): void {
+  wasm.coo_drop(ptr, len);
+}
+
+/** output slot `i` of the last call, a view of the memory: copy it (`slice`) to keep it past the next call */
+export function slot(i: number): Uint8Array {
+  const ptr = wasm.coo_out(i);
+  return view().subarray(ptr, ptr + wasm.coo_len(i));
+}
+
+export function string(i: number): string {
+  return decoder.decode(slot(i));
+}
+
+/** calls a one-shot export, throwing the message it left when it failed */
+export function call(name: string, ...args: number[]): void {
+  if (wasm[name](...args)) throw new Error(string(0));
+}

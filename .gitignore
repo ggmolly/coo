@@ -1,0 +1,7 @@
+.direnv/
+.zig-cache/
+zig-out/
+parity/out/
+parity/cache/
+node_modules/
+zig-pkg/

@@ -43,10 +43,12 @@ export function reset(): void {
   wasm.coo_reset();
 }
 
+// an empty input has no bytes to copy: its pointer is zig's dangling one, read as a negative i32
 function place(data: Uint8Array, ptr: number): [number, number] {
-  if (!ptr && data.length) throw new Error("out of memory");
-  view().set(data, ptr);
-  return [ptr, data.length];
+  if (!data.length) return [0, 0];
+  if (!ptr) throw new Error("out of memory");
+  view().set(data, ptr >>> 0);
+  return [ptr >>> 0, data.length];
 }
 
 /** copies an input into the call's memory: its pointer and length, the two arguments an export takes for it */

@@ -17,7 +17,8 @@ pub fn arena() Allocator {
 }
 
 pub fn input(ptr: u32, len: u32) []u8 {
-    return @as([*]u8, @ptrFromInt(ptr))[0..len];
+    // the wrapper gives 0 for an empty input, which is no pointer
+    return if (len == 0) &.{} else @as([*]u8, @ptrFromInt(ptr))[0..len];
 }
 
 /// leaves bytes (of the call arena, or static) in output slot i

@@ -63,6 +63,8 @@ pub const BEGAN = 0;
 pub const MAX_FRAMES = 1 << 22;
 /// per frame
 pub const MAX_TOUCHES = 64;
+/// per file, over all its frames
+pub const MAX_TOUCHES_TOTAL = 1 << 24;
 
 /// what a file that reads wrong is refused with, where lua would raise by itself
 pub const MALFORMED = "malformed";

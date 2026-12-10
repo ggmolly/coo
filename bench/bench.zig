@@ -153,7 +153,7 @@ fn phcDecode(b: *Bench) !void {
             defer arena.deinit();
             for (all) |data| {
                 _ = try phcText(arena.allocator(), data);
-                _ = arena.reset(.retain_capacity);
+                _ = arena.reset(.free_all);
             }
         }
     }.work);
@@ -180,7 +180,7 @@ fn phcEncode(b: *Bench) !void {
             defer out.deinit(bench.gpa());
             for (all) |text| {
                 try phcBytes(arena.allocator(), bench.gpa(), text, &out);
-                _ = arena.reset(.retain_capacity);
+                _ = arena.reset(.free_all);
             }
         }
     }.work);
@@ -195,7 +195,7 @@ fn replayDecode(b: *Bench) !void {
             for (all) |data| {
                 var diag: base.Diagnostic = .{};
                 _ = try replay.decode(arena.allocator(), data, &diag);
-                _ = arena.reset(.retain_capacity);
+                _ = arena.reset(.free_all);
             }
         }
     }.work);
@@ -258,7 +258,7 @@ fn fanConvert(b: *Bench) !void {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(bench.gpa());
             for (all) |dir| {
-                defer _ = arena_state.reset(.retain_capacity);
+                defer _ = arena_state.reset(.free_all);
                 var pez: Pez = .{ .io = bench.io, .dir = dir };
                 var names = std.mem.tokenizeScalar(u8, Pez.file(&pez, "names.txt", arena).?, '\n');
                 while (names.next()) |name| try pez.names.put(arena, name, {});
@@ -308,7 +308,7 @@ fn judgeRow(b: *Bench) !void {
             var arena: std.heap.ArenaAllocator = .init(bench.gpa());
             defer arena.deinit();
             for (all) |upload| {
-                defer _ = arena.reset(.retain_capacity);
+                defer _ = arena.reset(.free_all);
                 var diag: base.Diagnostic = .{};
                 const chart = try phc.decode(arena.allocator(), upload.chart, &diag);
                 const play = try replay.decode(arena.allocator(), upload.play[0 .. upload.play.len - replay.SIGNED], &diag);
@@ -348,7 +348,7 @@ fn editorBake(b: *Bench) !void {
                 // every bake is a whole one
                 editor.forget(&cache, null);
                 _ = try editor.bake(arena.allocator(), document, &cache);
-                _ = arena.reset(.retain_capacity);
+                _ = arena.reset(.free_all);
             }
         }
     }.work);

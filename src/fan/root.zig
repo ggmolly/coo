@@ -40,8 +40,7 @@ pub const Files = struct {
 
 /// the chart (RPE json) as an official chart with its extras: rpe.lua's convert, whole
 pub fn convert(arena: Allocator, chart: json.Value, pkg: *const Package, diag: *Diagnostic) Error!phc.Chart {
-    _ = .{ arena, chart, pkg, diag };
-    @panic("unported");
+    return bake.convert(arena, chart, pkg, diag);
 }
 
 /// library.lua's official: the BOM, PEC or "META" or an official chart passed through phc.parseJson,

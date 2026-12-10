@@ -45,7 +45,6 @@ const Asker = struct {
 
     fn has(ctx: *anyopaque, name: []const u8) bool {
         const self: *Asker = @ptrCast(@alignCast(ctx));
-        if (c.lua_type(self.L, HAS) <= c.LUA_TNIL) return true;
         if (!self.call(HAS, name)) return false;
         const yes = c.lua_toboolean(self.L, -1) != 0;
         c.lua_settop(self.L, -2);
@@ -55,7 +54,7 @@ const Asker = struct {
     // the string stays alive in KEEP until the call returns
     fn read(ctx: *anyopaque, name: []const u8, _: std.mem.Allocator) ?[]const u8 {
         const self: *Asker = @ptrCast(@alignCast(ctx));
-        if (c.lua_type(self.L, FILE) <= c.LUA_TNIL or !self.call(FILE, name)) return null;
+        if (!self.call(FILE, name)) return null;
         const data = if (c.lua_type(self.L, -1) == c.LUA_TSTRING) api.optBytes(self.L, -1) else null;
         c.lua_settop(self.L, -2);
         return data;
@@ -106,7 +105,11 @@ fn convert(L: ?*c.lua_State) callconv(.c) c_int {
     const arena = scope.allocator();
     var diag: base.Diagnostic = .{};
     var asker: Asker = .{ .L = L };
-    const files: fan.Files = .{ .ctx = &asker, .has = Asker.has, .read = Asker.read };
+    const files: fan.Files = .{
+        .ctx = &asker,
+        .has = if (c.lua_type(L, HAS) <= c.LUA_TNIL) null else Asker.has,
+        .read = if (c.lua_type(L, FILE) <= c.LUA_TNIL) null else Asker.read,
+    };
     const info = manifest(arena, L) catch |err| return api.fail(L, err, &diag);
     const pkg: fan.Package = .{
         .pec = c.lua_toboolean(L, PEC) != 0,

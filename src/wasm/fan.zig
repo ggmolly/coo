@@ -20,7 +20,8 @@ fn read(_: *anyopaque, name: []const u8, _: std.mem.Allocator) ?[]const u8 {
     return if (coo_file(@intFromPtr(name.ptr), @intCast(name.len)) != 0) abi.given() else null;
 }
 
-/// chart file bytes and the package as json ({ pec, offset, info, extra }) -> slot 0 the .phc bytes,
+/// chart file bytes and the package as json ({ pec, offset, info, extra, has, file }, the last two whether js
+/// gave those callbacks) -> slot 0 the .phc bytes,
 /// slot 1 the names of the files its extras name as a json list
 export fn coo_fan_convert(src_ptr: u32, src_len: u32, pkg_json_ptr: u32, pkg_json_len: u32) u32 {
     const arena = abi.arena();
@@ -28,8 +29,12 @@ export fn coo_fan_convert(src_ptr: u32, src_len: u32, pkg_json_ptr: u32, pkg_jso
     const given = json.parse(arena, abi.input(pkg_json_ptr, pkg_json_len)) catch return abi.refuse("bad package json");
     if (given != .map) return abi.refuse("bad package json");
     const extra = given.map.get("extra");
-    // the wrapper's host answers: no context
-    const files: fan.Files = .{ .ctx = undefined, .has = has, .read = read };
+    // the wrapper's host answers, for the callbacks the package has: no context
+    const files: fan.Files = .{
+        .ctx = undefined,
+        .has = if (given.map.get("has") == .bool and given.map.get("has").bool) has else null,
+        .read = if (given.map.get("file") == .bool and given.map.get("file").bool) read else null,
+    };
     const pkg: fan.Package = .{
         .pec = given.map.get("pec") == .bool and given.map.get("pec").bool,
         .offset = json.number(given.map.get("offset")),

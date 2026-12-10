@@ -43,7 +43,8 @@ pub const Has = struct {
 
     pub fn has(h: Has, name: Value) bool {
         const f = h.files orelse return true;
-        return name == .string and f.has(f.ctx, name.string);
+        const ask = f.has orelse return true;
+        return name == .string and ask(f.ctx, name.string);
     }
 
     pub fn always(h: Has) bool {

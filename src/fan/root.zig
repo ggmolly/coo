@@ -35,8 +35,10 @@ pub const Package = struct {
 /// the package's other files: whether it has one, and one's bytes in the arena, null for none
 pub const Files = struct {
     ctx: *anyopaque,
-    has: *const fn (ctx: *anyopaque, name: []const u8) bool,
-    read: *const fn (ctx: *anyopaque, name: []const u8, arena: Allocator) ?[]const u8,
+    /// null as rpe.lua's absent pkg.has: every file is there
+    has: ?*const fn (ctx: *anyopaque, name: []const u8) bool = null,
+    /// null as rpe.lua's absent pkg.file: no file is read, a GIF's length is left out
+    read: ?*const fn (ctx: *anyopaque, name: []const u8, arena: Allocator) ?[]const u8 = null,
 };
 
 /// the chart (RPE json) as an official chart with its extras: rpe.lua's convert, whole

@@ -19,10 +19,10 @@ export function convertFan(data: Uint8Array, pkg: Package = {}): { phc: Uint8Arr
   const { file, has, ...rest } = pkg;
   const { has: hadHas, file: hadFile } = host;
   reset();
-  host.has = has ?? (() => true);
-  host.file = file ?? (() => undefined);
+  if (has) host.has = has;
+  if (file) host.file = file;
   try {
-    call("coo_fan_convert", ...bytes(data), ...text(JSON.stringify(rest)));
+    call("coo_fan_convert", ...bytes(data), ...text(JSON.stringify({ ...rest, has: !!has, file: !!file })));
   } finally {
     host.has = hadHas;
     host.file = hadFile;

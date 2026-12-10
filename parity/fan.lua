@@ -1,7 +1,8 @@
 -- fan against library.lua's official (rpe.lua, pec.lua) then the old tophc, from coo/:
 -- zig-out/bin/plua parity/fan.lua [--sample|--all] [--from N --count M] [--only official|rpe|pec] [--golden]
--- every package of parity/cache/pez/index.txt converted by both: the same words when refused, else the same chart
--- and extras text through coo.phc and the same file names. a lua runtime error of the old code is skipped
+-- every package of parity/cache/pez/index.txt converted by both, with its files then without has and file: the
+-- same words when refused, else the same chart and extras text through coo.phc and the same file names. a lua
+-- runtime error of the old code is skipped
 
 dofile("parity/stubs.lua")
 local rpe, pec, json = require("rpe"), require("pec"), phigrospp.json
@@ -51,14 +52,17 @@ local function optional(path)
   return ok and data or nil
 end
 
--- what phira.lua's unpack gives for a package of the cache, made again for each side as official changes it
-local function package(dir)
+-- what phira.lua's unpack gives for a package of the cache, made again for each side as official changes it.
+-- bare: its manifest without has and file, as a site's package that gives no files
+local function package(dir, bare)
   local info = json.decode(host.read(dir .. "info.json"))
+  local got = { offset = tonumber(info.offset) or 0, info = info, extra = optional(dir .. "extra.json") }
+  if bare then return got end
   local names = {}
   for name in host.read(dir .. "names.txt"):gmatch("[^\n]+") do names[name] = true end
-  return { offset = tonumber(info.offset) or 0, info = info, extra = optional(dir .. "extra.json"),
-    file = function(name) return optional(dir .. "files/" .. name) end,
-    has = function(name) return names[name] or false end }
+  got.file = function(name) return optional(dir .. "files/" .. name) end
+  got.has = function(name) return names[name] or false end
+  return got
 end
 
 -- an error of the lua itself (not an error("…", 0) of its own): "file.lua:line: …"
@@ -84,15 +88,11 @@ local function classOf(source)
   return text:sub(1, 1) ~= "{" and "pec" or text:find('"META"', 1, true) and "rpe" or "official"
 end
 
--- the class of the package and nil when both sides agree, else what differs, or "skipped" and why
-local function compare(id)
-  local dir = CACHE .. id .. "/"
-  local source = host.read(dir .. "chart")
-  local class = classOf(source)
-  if only and class ~= only then return class, "filtered" end
-  local zok, zphc, znames = pcall(coo.fan.convert, source, package(dir))
-  local ok, chart, extras = pcall(official, source, package(dir))
-  if not ok and runtime(chart) then return class, "skipped", chart end
+-- nil when both sides agree on the package, else what differs, or "skipped" and why
+local function check(source, dir, bare)
+  local zok, zphc, znames = pcall(coo.fan.convert, source, package(dir, bare))
+  local ok, chart, extras = pcall(official, source, package(dir, bare))
+  if not ok and runtime(chart) then return "skipped", chart end
   local file
   if ok then
     ok, file = pcall(old.tophc, chart, extras)
@@ -101,23 +101,35 @@ local function compare(id)
   end
   if not ok then
     local want = chart:find("^json: ") and "malformed" or chart
-    if zok then return class, "old raises " .. chart .. ", zig gives " .. #zphc .. " bytes" end
-    if zphc ~= want then return class, "old raises " .. chart .. ", zig raises " .. zphc end
-    return class
+    if zok then return "old raises " .. chart .. ", zig gives " .. #zphc .. " bytes" end
+    if zphc ~= want then return "old raises " .. chart .. ", zig raises " .. zphc end
+    return
   end
-  if not zok then return class, "old gives " .. #file .. " bytes, zig raises " .. zphc end
+  if not zok then return "old gives " .. #file .. " bytes, zig raises " .. zphc end
   local a, ax = coo.phc(file)
   local b, bx = coo.phc(zphc)
-  if a ~= b then return class, ("chart text: first differing offset %d of %d and %d bytes"):format(first(a, b), #a, #b) end
+  if a ~= b then return ("chart text: first differing offset %d of %d and %d bytes"):format(first(a, b), #a, #b) end
   if ax ~= bx then
-    return class, ("extras text: %s"):format(ax and bx and ("first differing offset %d of %d and %d bytes"):format(first(ax, bx), #ax, #bx)
+    return ("extras text: %s"):format(ax and bx and ("first differing offset %d of %d and %d bytes"):format(first(ax, bx), #ax, #bx)
       or ("old %s, zig %s"):format(ax and "has some" or "has none", bx and "has some" or "has none"))
   end
   local want = extras and named(json.decode(extras)) or {}
   if not lists(want, znames) then
-    return class, ("names: old %s, zig %s"):format(table.concat(want, " "), table.concat(znames, " "))
+    return ("names: old %s, zig %s"):format(table.concat(want, " "), table.concat(znames, " "))
   end
-  return class
+end
+
+-- the class of the package and nil when both sides agree with its files and without them, else what differs
+local function compare(id)
+  local dir = CACHE .. id .. "/"
+  local source = host.read(dir .. "chart")
+  local class = classOf(source)
+  if only and class ~= only then return class, "filtered" end
+  local found, why = check(source, dir, false)
+  if found then return class, found, why end
+  found, why = check(source, dir, true)
+  if found and found ~= "skipped" then found = "without has and file: " .. found end
+  return class, found, why
 end
 
 local ids = {}

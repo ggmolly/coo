@@ -1,6 +1,5 @@
-//! PEC text read into the tree of an RPE chart, as pec.lua builds it, with the units and rules Phira reads it by.
-//! the words are lua values (tonumber(w) or w), so arithmetic and comparisons follow lua's, and where lua would
-//! raise on them the chart is refused as "malformed"
+//! PEC text read into the tree of an RPE chart, as pec.lua builds it. words are lua values (tonumber(w) or w):
+//! where lua would raise on them the chart is refused as "malformed"
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
@@ -72,11 +71,7 @@ fn isNumber(v: Value) bool {
 }
 
 fn float(v: Value) f64 {
-    return switch (v) {
-        .int => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => unreachable,
-    };
+    return if (v == .int) @floatFromInt(v.int) else v.float;
 }
 
 // lua's i < f and f < i, exact for every i64 (no NaN reaches them)
@@ -252,7 +247,7 @@ fn hidden(v: Value) Value {
     return if (w != 1) .{ .int = 0 } else v;
 }
 
-/// errors: pec.lua's messages
+/// refuses "malformed" where pec.lua raises
 pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value {
     var lines: std.ArrayList(Line) = .empty;
     var bpms: std.ArrayList(Value) = .empty;

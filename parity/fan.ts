@@ -1,8 +1,8 @@
 // convertFan of the wrapper against web's fan/chart.ts official + encodePhc, from coo/ after `zig build wasm`:
 // bun parity/fan.ts [--sample|--all] [--from N --count M]
-// the packages of parity/cache/pez/index.txt, both charts decoded by the wrapper and compared by value. TS and Lua
-// are two ports, so this only reports (same, within one f32 step, different): it fails only when Zig refuses a
-// chart the TS converts. what differs goes to parity/out/fan-ts/<id>.txt
+// the packages of parity/cache/pez/index.txt, each with its files then without has and file, both charts decoded
+// by the wrapper and compared by value. TS and Lua are two ports, so this only reports (same, within one f32 step,
+// different): it fails only when Zig refuses a chart the TS converts. what differs goes to parity/out/fan-ts/<id>.txt
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { official } from "../../web/src/fan/chart";
 import { decodePhc, encodePhc } from "../ts/phc";
@@ -20,16 +20,17 @@ const option = (name: string, fallback: number) => {
 const optional = (path: string) => (existsSync(path) ? readFileSync(path) : undefined);
 
 // what phira.ts unpacks of a cached .pez, without the offset official doesn't take
-function pkg(id: string) {
+// bare: its manifest without has and file, as a site's package that gives no files
+function pkg(id: string, bare: boolean) {
   const dir = `${CACHE}/${id}`;
-  const names = new Set(readFileSync(`${dir}/names.txt`, "utf8").split("\n").filter(Boolean));
   const extra = optional(`${dir}/extra.json`);
-  return {
+  const got = {
     info: JSON.parse(readFileSync(`${dir}/info.json`, "utf8")) as Record<string, unknown>,
     extra: extra && new TextDecoder().decode(extra),
-    file: (name: string) => optional(`${dir}/files/${name}`),
-    has: (name: string) => names.has(name),
   };
+  if (bare) return got;
+  const names = new Set(readFileSync(`${dir}/names.txt`, "utf8").split("\n").filter(Boolean));
+  return { ...got, file: (name: string) => optional(`${dir}/files/${name}`), has: (name: string) => names.has(name) };
 }
 
 // one f32 step apart: the two ports round some value on either side of a tie
@@ -71,30 +72,33 @@ mkdirSync(OUT, { recursive: true });
 for (let i = from; i < to; i++) {
   const id = picked[i]!;
   const bytes = readFileSync(`${CACHE}/${id}/chart`);
-  let ts: Uint8Array | undefined;
-  let zig: Uint8Array | undefined;
-  let why = "";
-  try {
-    ts = encodePhc(official(bytes, pkg(id)));
-  } catch {}
-  try {
-    zig = convertFan(bytes, pkg(id)).phc;
-  } catch (e) {
-    why = (e as Error).message;
+  for (const bare of [false, true]) {
+    const name = bare ? `${id} without has and file` : id;
+    let ts: Uint8Array | undefined;
+    let zig: Uint8Array | undefined;
+    let why = "";
+    try {
+      ts = encodePhc(official(bytes, pkg(id, bare)));
+    } catch {}
+    try {
+      zig = convertFan(bytes, pkg(id, bare)).phc;
+    } catch (e) {
+      why = (e as Error).message;
+    }
+    if (!ts || !zig) {
+      if (ts) {
+        counts["zig refuses"]++;
+        refused.push(`${name}: ${why}`);
+      } else counts["ts refuses"]++;
+      continue;
+    }
+    const state = { near: false };
+    const found = compare(decodePhc(ts), decodePhc(zig), "", state);
+    if (found) {
+      counts.different++;
+      writeFileSync(`${OUT}/${name.replaceAll(" ", "-")}.txt`, `${found}\n`);
+    } else counts[state.near ? "near" : "same"]++;
   }
-  if (!ts || !zig) {
-    if (ts) {
-      counts["zig refuses"]++;
-      refused.push(`${id}: ${why}`);
-    } else counts["ts refuses"]++;
-    continue;
-  }
-  const state = { near: false };
-  const found = compare(decodePhc(ts), decodePhc(zig), "", state);
-  if (found) {
-    counts.different++;
-    writeFileSync(`${OUT}/${id}.txt`, `${found}\n`);
-  } else counts[state.near ? "near" : "same"]++;
   if ((i - from + 1) % 10 === 0) console.error(`${i - from + 1}/${to - from} ${id}`);
 }
 console.log(Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(", "));

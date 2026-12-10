@@ -1,0 +1,42 @@
+{
+  "phc.decode": {
+    "ms": 33608.846,
+    "bytes": 95559319,
+    "by": "c"
+  },
+  "phc.encode": {
+    "ms": 35962.705,
+    "bytes": 80715834,
+    "by": "c"
+  },
+  "replay.decode": {
+    "ms": 37642.086,
+    "bytes": 25664938,
+    "by": "lua"
+  },
+  "replay.encode": {
+    "ms": 41956.402,
+    "bytes": 995033744,
+    "by": "lua"
+  },
+  "fan.convert": {
+    "ms": 1236933.25,
+    "bytes": 797576236,
+    "by": "lua"
+  },
+  "judge": {
+    "ms": 9684.935,
+    "bytes": 188486509,
+    "by": "ts"
+  },
+  "editor.bake": {
+    "ms": 3451.011,
+    "bytes": 8351711,
+    "by": "lua"
+  },
+  "editor.apply": {
+    "ms": 68670.498,
+    "bytes": 1729040,
+    "by": "lua"
+  }
+}

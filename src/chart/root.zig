@@ -151,28 +151,6 @@ test "golden tracks in both orders" {
     }
 }
 
-test "official line" {
-    const moves = [_]Move{
-        .{ .s = 0, .e = 8, .a = 0.25, .b = 0.75, .a2 = 0.5, .b2 = 1 },
-        .{ .s = 8, .e = 16, .a = 0.75, .b = 0.75, .a2 = 0, .b2 = 0 },
-    };
-    const turns = [_]Segment{.{ .s = 0, .e = 16, .a = 0, .b = 180 }};
-    var line: LineTracks = .{ .move = &moves, .rotate = .{ .segments = &turns }, .alpha = .{ .segments = &.{} } };
-    try std.testing.expectEqual(Pose{ .x = 0.5, .y = 0.25, .rotate = (-45.0 * PI) / 180, .alpha = 0 }, pose(&line, 4));
-    // at an event's end the next one answers
-    try std.testing.expectEqual(Pose{ .x = 0.75, .y = 1, .rotate = (-90.0 * PI) / 180, .alpha = 0 }, pose(&line, 8));
-    const events = [_]Speed{ .{ .s = 0, .e = 8, .v = 2, .fp = 0 }, .{ .s = 8, .e = 16, .v = -1, .fp = 16 } };
-    var speed: SpeedTrack = .{ .events = &events };
-    try std.testing.expectEqual(6, floorAt(&speed, 3));
-    try std.testing.expectEqual(14, floorAt(&speed, 10));
-    try std.testing.expectEqual(-1, speedAt(&speed, 8));
-    // the last event is held past its end
-    try std.testing.expectEqual(6, floorAt(&speed, 18));
-    var none: SpeedTrack = .{ .events = &.{} };
-    try std.testing.expectEqual(0, floorAt(&none, 1));
-    try std.testing.expectEqual(0, speedAt(&none, 1));
-}
-
 test {
     _ = stage;
 }

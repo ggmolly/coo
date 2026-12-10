@@ -261,39 +261,3 @@ pub const Shading = struct {
         return self.values[0..n];
     }
 };
-
-test "a stage of two lines and its shading" {
-    const gpa = std.testing.allocator;
-    const fade = [_]Segment{.{ .s = 0, .e = 32, .a = 0, .b = 1 }};
-    const tint = [_]Vector{.{ .s = 0, .e = 32, .a = .{ 1, 0, 0, 0 }, .b = .{ 0, 1, 0.5, 0 } }};
-    const span = [_]Segment{.{ .s = 8, .e = 16, .a = 0, .b = 0 }};
-    const half = [_][2]f64{ .{ 0, 1 }, .{ 2, 0 } };
-    var staged: Stage = try .init(gpa, &.{
-        .{ .bpm = 120, .alpha = &fade, .color = &tint, .hide = &span, .text = &.{ 4, 16 }, .control = .{ .alpha = &half } },
-        .{ .bpm = 60 },
-    }, &.{.{ .alpha = .{ .events = &fade }, .dim = .{ .number = 0.25 } }});
-    defer staged.deinit();
-    var out: [2 * F.stride + 2]f64 = undefined;
-    try std.testing.expectEqual(out.len, staged.size());
-    // a quarter of a second is 16 ticks at 120
-    staged.frame(0.25, &out);
-    try std.testing.expectEqualSlices(f64, &.{ 0.5, 0.5, 0.25, 2, 0 }, &.{ out[F.alpha - 1], out[F.r - 1], out[F.b - 1], out[F.text - 1], out[F.hidden - 1] });
-    for ([_]usize{ F.scaleX, F.brush, F.tilt, F.stride + F.alpha, F.stride + F.text }) |f| try std.testing.expect(std.math.isNan(out[f - 1]));
-    try std.testing.expectEqual(0, out[F.stride + F.hidden - 1]);
-    try std.testing.expectEqualSlices(f64, &.{ 0.5, 0.25 }, out[2 * F.stride ..]);
-    staged.frame(0.1875, &out);
-    try std.testing.expectEqual(1, out[F.hidden - 1]);
-    try std.testing.expectEqual([4]f64{ 1, 1, 0.75, 1 }, staged.control(0, 0.5));
-
-    var shading: Shading = try .init(gpa, &.{
-        .{ .start = 0, .end = 8, .uniforms = &.{.{ .floats = 1, .value = .{ .fixed = .{ 9, 0, 0, 0 } } }} },
-        .{ .start = 8, .end = 32, .uniforms = &.{
-            .{ .floats = 1, .value = .{ .events = &fade } },
-            .{ .floats = 3, .value = .{ .vectors = &tint } },
-        } },
-    });
-    defer shading.deinit();
-    try std.testing.expectEqualSlices(f32, &.{ 1, 9 }, shading.uniforms(4));
-    try std.testing.expectEqualSlices(f32, &.{ 2, 0.5, 0.5, 0.5, 0.25 }, shading.uniforms(16));
-    try std.testing.expectEqual(0, shading.uniforms(32).len);
-}

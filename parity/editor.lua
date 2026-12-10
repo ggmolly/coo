@@ -364,6 +364,137 @@ local STEPS = {
   end },
 }
 
+-- the gestures of edit.lua against coo's: new ids from one counter on both sides, the ops (and what else a gesture
+-- gives) compared, then previewed. copy and notesIn change nothing and stay out of the fixture
+
+local made = 0
+function model.newId()
+  local n, text = made, ""
+  made = made + 1
+  repeat
+    text = ("0123456789abcdefghijklmnopqrstuvwxyz"):sub(n % 36 + 1, n % 36 + 1) .. text
+    n = n // 36
+  until n == 0
+  return "edit" .. ("0"):rep(4 - #text) .. text
+end
+local edit = require("edit")
+
+-- ids of notes and events mostly, of lines and of nothing sometimes, twice sometimes
+local function selection(held)
+  local ids = {}
+  for i = 1, math.random(0, 6) do
+    local roll = math.random(12)
+    ids[i] = roll == 1 and fresh() or roll == 2 and #held.lines > 0 and pick(held.lines).id
+      or roll == 3 and ids[1] or idOf(held.children, 1)
+  end
+  return ids
+end
+
+-- each draws its arguments from the document: the lua's call, coo's arguments, and how what else they give compares
+local GESTURES = {
+  { "placeNote", function(held)
+    if #held.lines == 0 then return end
+    local line, n = pick(held.lines).id, note(held)
+    local hold = math.random(2) == 1 and math.random(-2, 8) * 315 or nil
+    local id = math.random(4) == 1 and idOf(held.notes, 0.5) or nil
+    return function() return edit.placeNote(doc, line, { type = n.type, beat = n.beat, x = n.x, above = n.above,
+      hold = hold, id = id }) end, table.pack(line, n.type, n.beat, n.x, n.above, hold, id)
+  end },
+  { "setHold", function(held)
+    local id, hold = idOf(held.children, 0.9), math.random(-2, 10) * 315
+    return function() return edit.setHold(doc, id, hold) end, table.pack(id, hold)
+  end },
+  { "move", function(held)
+    local ids = selection(held)
+    local dTick = math.random(2) == 1 and math.random(-64, 64) * 315 or math.random(-20 * TPB, 20 * TPB)
+    local dx = math.random(3) == 1 and 0 or real() / 3
+    return function() return edit.move(doc, ids, dTick, dx) end, table.pack(ids, dTick, dx)
+  end },
+  { "flipSide", function(held)
+    local ids = selection(held)
+    return function() return edit.flipSide(doc, ids) end, table.pack(ids)
+  end },
+  { "mirror", function(held)
+    local ids = selection(held)
+    return function() return edit.mirror(doc, ids) end, table.pack(ids)
+  end },
+  { "setSpeed", function(held)
+    local ids, speed = selection(held), VALUES.speed()
+    return function() return edit.setSpeed(doc, ids, speed) end, table.pack(ids, speed)
+  end },
+  { "setType", function(held)
+    local ids, kind = selection(held), VALUES.type()
+    return function() return edit.setType(doc, ids, kind) end, table.pack(ids, kind)
+  end },
+  { "remove", function(held)
+    local ids = selection(held)
+    return function() return edit.remove(doc, ids) end, table.pack(ids)
+  end },
+  { "paste", function(held)
+    local ids, at, line = selection(held), tick(held), lineOf(held)
+    return function() return edit.paste(doc, edit.copy(doc, ids), at, line) end, table.pack(ids, at, line)
+  end },
+  { "addLine", function()
+    return function() return edit.addLine(doc) end, table.pack()
+  end },
+  { "copy", quiet = true, function(held)
+    local ids = selection(held)
+    local clip = edit.copy(doc, ids)
+    local items = {}
+    for i, item in ipairs(clip.items) do
+      local v = copy(item.v)
+      v.id = nil
+      items[i] = { list = item.list, line = item.line, v = v }
+    end
+    return { origin = clip.origin ~= math.huge and clip.origin or nil, items = items }, table.pack(ids), json.decode
+  end },
+  { "notesIn", quiet = true, function(held)
+    if #held.lines == 0 then return end
+    local line, t0, x0 = pick(held.lines), tick(held), real()
+    local t1, x1 = t0 + math.random(-4, 64) * 315, x0 + math.random() * 2
+    return edit.notesIn(line, t0, t1, x0, x1), table.pack(line.id, t0, t1, x0, x1)
+  end },
+}
+
+-- a gesture previewed on both sides
+local function previewed(name, draw)
+  local lua, extra, args, start, text, count, zextra
+  S.preview(function()
+    start = made
+    local call
+    call, args = draw(objects())
+    if call then lua, extra = call() end
+    lua = json.list(copy(lua or {}))
+    return lua
+  end)
+  Z:preview(function(z)
+    if not args then return "[]" end
+    text, count, zextra = coo.editor_edit(z, start, name, table.unpack(args, 1, args.n))
+    return text
+  end)
+  last["do"], last.ops = "preview", json.encode(lua)
+  if not args then return end
+  local found = count ~= made and ("ids: lua made %d, zig %d"):format(made - start, count - start)
+    or differ(lua, json.decode(text), "ops") or differ(extra or false, zextra or false, "gives")
+  return found and { failed = found }
+end
+
+-- a gesture that changes nothing, on the document as it is
+local function looked(name, draw)
+  local lua, args, read = draw(objects())
+  if not args then return { quiet = true } end
+  local _, _, zextra = coo.editor_edit(Z, made, name, table.unpack(args, 1, args.n))
+  local found = differ(lua, (read or function(x) return x end)(zextra), "gives")
+  return found and { failed = found } or { quiet = true }
+end
+
+for _, g in ipairs(GESTURES) do
+  local name, draw = g[1], g[2]
+  if not (g.quiet and mode == "--fixture") then
+    STEPS[#STEPS + 1] = { 3, name, function() return (g.quiet and looked or previewed)(name, draw) end }
+  end
+end
+
 -- the history only, for the fixture
 if mode == "--fixture" then
   for i = #STEPS, 1, -1 do

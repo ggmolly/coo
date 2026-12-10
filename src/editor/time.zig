@@ -33,13 +33,16 @@ pub fn tempo(gpa: Allocator, bpm: []const Bpm) Allocator.Error![]Mark {
     return marks;
 }
 
-/// marks hold one mark at least, here and in tickOf
+/// the second of tick, NaN for an empty list (the references raise there: a caller that must, refuses first)
 pub fn secOf(marks: []const Mark, tick: f64) f64 {
+    if (marks.len == 0) return std.math.nan(f64);
     const m = markAt(marks, "tick", tick);
     return m.sec + ((tick - m.tick) * 60) / (TPB * m.bpm);
 }
 
+/// the tick of sec, NaN for an empty list as secOf
 pub fn tickOf(marks: []const Mark, sec: f64) f64 {
+    if (marks.len == 0) return std.math.nan(f64);
     const m = markAt(marks, "sec", sec);
     return round(m.tick + ((sec - m.sec) * TPB * m.bpm) / 60);
 }

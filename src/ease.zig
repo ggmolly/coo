@@ -56,8 +56,9 @@ fn in(curve: Curve, t: f64) f64 {
     };
 }
 
-/// easing n (1 to 29) at progress t, 0 to 1, through base.libm only: bake.lua's bits
+/// easing n (1 to 29) at progress t, through base.libm only: bake.lua's bits. NaN for any other n
 pub fn ease(n: u8, t: f64) f64 {
+    if (n < 1 or n > NAMES.len) return std.math.nan(f64);
     const kind, const curve = .{ CURVES[n - 1].kind, CURVES[n - 1].curve };
     if (curve == .linear) return t;
     return switch (kind) {

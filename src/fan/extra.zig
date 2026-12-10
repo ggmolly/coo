@@ -43,9 +43,14 @@ fn shape(v: Value) ?usize {
     return if (list.len == 4) 4 else null;
 }
 
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
-}
+const Var = struct {
+    name: []const u8,
+    value: Value,
+
+    fn lessThan(_: void, a: Var, b: Var) bool {
+        return std.mem.lessThan(u8, a.name, b.name);
+    }
+};
 
 const Extra = struct {
     cx: Ctx,
@@ -259,21 +264,24 @@ fn vars(x: *const Extra, o: *Out, all: Value, s: f64, f: f64) Error!void {
     const from = o.len();
     switch (all) {
         .map => |m| {
-            // the names pairs() gives: each once, none whose value is null
-            var names: std.ArrayList([]const u8) = try .initCapacity(cx.arena, m.keys.len);
-            for (m.keys) |name| {
-                if (m.get(name) == .nil) continue;
-                for (names.items) |seen| {
-                    if (std.mem.eql(u8, seen, name)) break;
-                } else names.appendAssumeCapacity(name);
+            // the names pairs() gives, each with its last value: none whose last value is null
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            try seen.ensureTotalCapacity(cx.arena, std.math.cast(u32, m.keys.len) orelse return error.OutOfMemory);
+            var vars_: std.ArrayList(Var) = try .initCapacity(cx.arena, m.keys.len);
+            var i = m.keys.len;
+            while (i > 0) {
+                i -= 1;
+                if (seen.getOrPutAssumeCapacity(m.keys[i]).found_existing or m.values[i] == .nil) continue;
+                vars_.appendAssumeCapacity(.{ .name = m.keys[i], .value = m.values[i] });
             }
-            std.sort.pdq([]const u8, names.items, {}, lessThan);
-            for (names.items) |name| {
+            // names are unique: a total order
+            std.sort.pdq(Var, vars_.items, {}, Var.lessThan);
+            for (vars_.items) |v| {
                 const at = o.len();
                 try o.comma(from);
-                try o.quote(name);
+                try o.quote(v.name);
                 try o.s(":");
-                if (!try x.variable(o, m.get(name), s, f)) o.cut(at);
+                if (!try x.variable(o, v.value, s, f)) o.cut(at);
             }
         },
         .list => |list| for (list) |v| {

@@ -16,7 +16,6 @@ const Key = curves.Key;
 const Channel = curves.Channel;
 const LINEAR = curves.LINEAR;
 const get = clock.get;
-const idx = clock.idx;
 const max = base.num.max;
 const min = base.num.min;
 
@@ -64,51 +63,55 @@ fn chars(cx: Ctx, s: []const u8, n: f64) Error![]const u8 {
     return if (left == 0) s[0..posi] else s;
 }
 
-fn noMarks(cx: Ctx, s: []const u8) Error![]const u8 {
-    const out = try cx.arena.alloc(u8, s.len);
-    const n = std.mem.replace(u8, s, "%P%", "", out);
-    return out[0 .. s.len - n * 3];
-}
-
 fn text(cx: Ctx, v: Value) Error![]const u8 {
     return if (v == .string) v.string else cx.malformed();
 }
 
+/// what typed() writes into, reused by every step of a text
+pub const Typing = struct {
+    x: std.ArrayList(u8) = .empty,
+    y: std.ArrayList(u8) = .empty,
+    number: Out,
+
+    // s:gsub("%%P%%", ""), s itself when it has none
+    fn noMarks(cx: Ctx, buf: *std.ArrayList(u8), s: []const u8) Error![]const u8 {
+        if (std.mem.indexOf(u8, s, "%P%") == null) return s;
+        buf.clearRetainingCapacity();
+        try buf.resize(cx.arena, s.len);
+        const n = std.mem.replace(u8, s, "%P%", "", buf.items);
+        return buf.items[0 .. s.len - n * 3];
+    }
+};
+
 /// the text between x and y at p (0 to 1) as Phira writes it: numbers marked %P% count, a text grows from or
-/// shrinks to its start, anything else stays x
-pub fn typed(cx: Ctx, x0: []const u8, y0: []const u8, p0: f64) Error![]const u8 {
+/// shrinks to its start, anything else stays x. what it gives lives until the next call
+pub fn typed(cx: Ctx, w: *Typing, x0: []const u8, y0: []const u8, p0: f64) Error![]const u8 {
     var x, var y, var p = .{ x0, y0, p0 };
-    const nx, const ny = .{ try noMarks(cx, x), try noMarks(cx, y) };
+    const nx, const ny = .{ try Typing.noMarks(cx, &w.x, x), try Typing.noMarks(cx, &w.y, y) };
     if (nx.len != x.len and ny.len != y.len) {
         if (p >= 1) return ny;
         if (p <= 0) return nx;
-        const a = json.number(numeral(nx)) orelse 0;
-        const b = json.number(numeral(ny)) orelse 0;
-        var o: Out = .init(cx.arena);
-        try o.fixed(a + p * (b - a), if (base.num.fmod(a, 1) == 0 and base.num.fmod(b, 1) == 0) 0 else 3);
-        return o.since(0);
+        // lua's integers: b - a wraps
+        const a = base.num.tonumber(nx) orelse clock.Number{ .int = 0 };
+        const b = base.num.tonumber(ny) orelse clock.Number{ .int = 0 };
+        const whole = (a == .int or base.num.fmod(a.float, 1) == 0) and (b == .int or base.num.fmod(b.float, 1) == 0);
+        w.number.cut(0);
+        try w.number.fixed(clock.float(a) + p * clock.float(clock.sub(b, a)), if (whole) 0 else 3);
+        return w.number.since(0);
     }
     p = min(1, max(0, p));
     if (y.len == 0) x, y, p = .{ y, nx, 1 - p };
     const lx, const ly = .{ utf8len(x), utf8len(y) };
     if (x.len == 0) return chars(cx, y, @floor(p * (ly orelse return cx.malformed()) + 0.5));
     if (std.mem.startsWith(u8, y, x)) {
-        const a, const b = .{ lx orelse return cx.malformed(), ly orelse return cx.malformed() };
-        return chars(cx, y, a + @floor((b - a) * p));
+        const la, const lb = .{ lx orelse return cx.malformed(), ly orelse return cx.malformed() };
+        return chars(cx, y, la + @floor((lb - la) * p));
     }
     if (std.mem.startsWith(u8, x, y)) {
-        const a, const b = .{ lx orelse return cx.malformed(), ly orelse return cx.malformed() };
-        return chars(cx, x, b + @floor((a - b) * (1 - p) + 0.5));
+        const la, const lb = .{ lx orelse return cx.malformed(), ly orelse return cx.malformed() };
+        return chars(cx, x, lb + @floor((la - lb) * (1 - p) + 0.5));
     }
     return nx;
-}
-
-fn numeral(s: []const u8) Value {
-    const n = base.num.tonumber(s) orelse return .nil;
-    return switch (n) {
-        .int => |i| .{ .int = i },
-        .float => |f| .{ .float = f },
-    };
 }
 
 fn same(a: Value, b: Value) bool {
@@ -124,7 +127,8 @@ pub fn says(cx: Ctx, o: *Out, events: []const Value, clk: Clock, tick: f64, all:
     var ev = try curves.channel(Value, cx, events, clk, 1, all, .{ .string = "" }, null);
     const keys = ev.keys;
     const from = o.len();
-    var last: []const u8 = "";
+    var last: std.ArrayList(u8) = .empty;
+    var typing: Typing = .{ .number = .init(cx.arena) };
     const times = try cx.arena.alloc(f64, keys.len);
     for (keys, times) |k, *t| t.* = k.t;
     // numbers only: a total order but for NaN
@@ -133,7 +137,7 @@ pub fn says(cx: Ctx, o: *Out, events: []const Value, clk: Clock, tick: f64, all:
             return a < b;
         }
     }.lt);
-    var budget: f64 = @floatFromInt(curves.SPLITS * times.len);
+    var budget = curves.SPLITS * @as(f64, @floatFromInt(times.len));
     for (times, 0..) |a, j| {
         const i = curves.cursor(&ev, a, false);
         const gap = (if (j + 1 < times.len) times[j + 1] else a) - a;
@@ -150,23 +154,24 @@ pub fn says(cx: Ctx, o: *Out, events: []const Value, clk: Clock, tick: f64, all:
             const said = if (at + 1 < keys.len) said: {
                 const next = keys[at + 1];
                 const p = if (key.y != null and next.t != key.t) key.y.?.eval((t - key.t) / (next.t - key.t)) else 0;
-                break :said try typed(cx, try text(cx, key.v), try text(cx, next.v), p);
+                break :said try typed(cx, &typing, try text(cx, key.v), try text(cx, next.v), p);
             } else try text(cx, key.v);
-            if (!std.mem.eql(u8, said, last)) {
+            if (!std.mem.eql(u8, said, last.items)) {
                 try o.comma(from);
                 try o.s("{\"time\":");
                 try o.g9(t / tick);
                 try o.s(",\"text\":");
                 try o.quote(said);
                 try o.s("}");
-                last = said;
+                last.clearRetainingCapacity();
+                try last.appendSlice(cx.arena, said);
             }
         }
     }
 }
 
 /// a GIF's length in ms, the sum of its frames' delays (hundredths of a second), read without its pixels
-pub fn length(gif: []const u8) f64 {
+pub fn length(gif: []const u8) i64 {
     const G = struct {
         gif: []const u8,
 
@@ -197,43 +202,59 @@ pub fn length(gif: []const u8) f64 {
             sum, delay = .{ sum + delay, 0 };
             i = g.blocks(i + 11 + G.colors(g.byte(i + 9)));
         } else {
-            return @floatFromInt(sum);
+            return @intCast(sum);
         }
     }
 }
 
-/// how many times a GIF `long` ms long has played, as keys (parse_gif_events): from 0 it plays on, an event sets
-/// where it is and from its end it plays on from there. Phira wraps it to 0 at each loop's end, these count on (the
-/// same frame), and it holds after its loops up to 2000 s
-pub fn played(cx: Ctx, events: []const Value, clk: Clock, all: *const curves.Curves, long: f64) Error!Channel {
-    var ev: std.ArrayList(Key) = try .initCapacity(cx.arena, events.len * 4 + 3);
+/// how many times a GIF `long` ms long has played as keys (parse_gif_events): an event sets where it is, it plays
+/// on from 0 and from each event's end, counting on where Phira wraps to 0 (the same frame), held after 2000 s
+pub fn played(cx: Ctx, events: []const Value, clk: Clock, all: *const curves.Curves, long: i64) Error!Channel {
+    const N = clock.Number;
+    var ev: std.ArrayList(Key) = try .initCapacity(cx.arena, try clock.count(events.len, 4, 3));
     ev.appendAssumeCapacity(.{ .t = 0, .v = 0, .y = LINEAR });
-    var rep: f64 = 0;
+    var rep: N = .{ .int = 0 };
+    const length_: f64 = @floatFromInt(long);
+    // lua's numbers: where its integer count would overflow or its float count can't step, lua wraps or never
+    // ends, and the chart is refused
     const Loops = struct {
-        // the loops ending before t from rep on: a key where the first ends, rep past them, and how many. the
+        fn total(c: Ctx, at: N, n: N, len: i64) Error!N {
+            if (at != .int or n != .int) return .{ .float = clock.float(at) + clock.float(n) * @as(f64, @floatFromInt(len)) };
+            const product = std.math.mul(i64, n.int, len) catch return c.malformed();
+            return .{ .int = std.math.add(i64, at.int, product) catch return c.malformed() };
+        }
+
+        fn step(c: Ctx, n: N, d: i64) Error!N {
+            if (n == .int) return .{ .int = std.math.add(i64, n.int, d) catch return c.malformed() };
+            const next = n.float + @as(f64, @floatFromInt(d));
+            return if (next == n.float) c.malformed() else .{ .float = next };
+        }
+
+        // the loops ending before t from at on: a key where the first ends, at past them, and how many. the
         // count is guessed then set to what testing one loop at a time gives
-        fn loops(c: Ctx, keys: *std.ArrayList(Key), at: *f64, len: f64, t: f64) Error!f64 {
-            var n = max(0, @ceil((t * 1000 - at.*) / len));
-            while (n > 0 and t <= (at.* + (n - 1) * len) / 1000) n = n - 1;
-            while (t > (at.* + n * len) / 1000) n = n + 1;
-            if (n > 0) try keys.append(c.arena, .{ .t = at.* / 1000, .v = 1, .y = LINEAR });
-            at.* = at.* + n * len;
+        fn loops(c: Ctx, keys: *std.ArrayList(Key), at: *N, len: i64, t: f64) Error!N {
+            var n = clock.ceil((t * 1000 - clock.float(at.*)) / @as(f64, @floatFromInt(len)));
+            if (!(clock.float(n) > 0)) n = .{ .int = 0 };
+            while (clock.float(n) > 0 and t <= clock.float(try total(c, at.*, try step(c, n, -1), len)) / 1000) n = try step(c, n, -1);
+            while (t > clock.float(try total(c, at.*, n, len)) / 1000) n = try step(c, n, 1);
+            if (clock.float(n) > 0) try keys.append(c.arena, .{ .t = clock.float(at.*) / 1000, .v = 1, .y = LINEAR });
+            at.* = try total(c, at.*, n, len);
             return n;
         }
     };
     for (events) |e| {
         const s, const f = .{ try clk.sec(get(e, "startTime"), cx.diag), try clk.sec(get(e, "endTime"), cx.diag) };
         const n = try Loops.loops(cx, &ev, &rep, long, s);
-        const end = try cx.num(get(e, "end"));
-        try ev.append(cx.arena, .{ .t = s, .v = 1 - (rep - s * 1000) / long + n });
+        try ev.append(cx.arena, .{ .t = s, .v = 1 - (clock.float(rep) - s * 1000) / length_ + clock.float(n) });
         try ev.append(cx.arena, .{ .t = s, .v = try cx.num(get(e, "start")), .y = (try curves.tween(cx, e, all)).y });
+        const end = try cx.num(get(e, "end"));
         try ev.append(cx.arena, .{ .t = f, .v = end, .y = LINEAR });
         // Phira's next loop in whole ms, 0 when before it (an unsigned cast)
-        const x = f * 1000 + long * (1 - end);
-        rep = if (x > 0) @floor(x + 0.5) else 0;
+        const x = f * 1000 + length_ * (1 - end);
+        rep = if (x > 0) clock.floor(x + 0.5) else .{ .int = 0 };
     }
     const n = try Loops.loops(cx, &ev, &rep, long, 2000);
-    if (n > 1) try ev.append(cx.arena, .{ .t = (rep - long) / 1000, .v = n });
+    if (clock.float(n) > 1) try ev.append(cx.arena, .{ .t = clock.float(clock.sub(rep, .{ .int = long })) / 1000, .v = clock.float(n) });
     curves.tops(ev.items);
     return .{ .keys = ev.items };
 }
@@ -241,14 +262,15 @@ pub fn played(cx: Ctx, events: []const Value, clk: Clock, all: *const curves.Cur
 /// a control list (posControl...) as points [distance, value] in floor units, false at Phira's default: each point
 /// eases to the next by the next one's easing (parse_ctrl_events), the first run back 2 floor units before it
 pub fn control(cx: Ctx, o: *Out, list: Value, comptime key: []const u8, tol: f64, relative: bool) Error!bool {
-    if (!clock.truthy(list) or !clock.truthy(idx(list, 1))) return false;
-    const first = idx(list, 1);
-    if (list == .list and list.list.len == 2 and clock.is(get(first, "easing"), 1) and @abs(try cx.num(get(first, key)) - 1) < 1e-4) return false;
+    if (!clock.truthy(list)) return false;
+    const first = try clock.index(cx, list, 1);
+    if (!clock.truthy(first)) return false;
     const items = json.items(list);
+    if (items.len == 2 and clock.is(try clock.field(cx, first, "easing"), 1) and @abs(try cx.num(get(first, key)) - 1) < 1e-4) return false;
     const keys = try cx.arena.alloc(Key, items.len);
     for (items, keys, 0..) |e, *k, i| {
-        const y = if (i + 1 < items.len) curves.curve(try clock.easing(cx, get(items[i + 1], "easing"))) else null;
-        k.* = .{ .t = try cx.num(get(e, "x")) / 540, .v = try cx.num(get(e, key)), .y = y };
+        const y = if (i + 1 < items.len) curves.curve(try clock.easing(cx, try clock.field(cx, items[i + 1], "easing"))) else null;
+        k.* = .{ .t = try cx.num(try clock.field(cx, e, "x")) / 540, .v = try cx.num(get(e, key)), .y = y };
     }
     curves.tops(keys);
     var ev: Channel = .{ .keys = keys };

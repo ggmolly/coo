@@ -1,6 +1,5 @@
 //! rpe.lua's beziers and tweens, and the keys of a line's events as Phira plays them
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const base = @import("base");
 const json = base.json;
 const Value = json.Value;
@@ -165,29 +164,40 @@ pub const Line = struct {
     ext: Layer,
 };
 
-/// a line's event layers in order, a null one left out
+/// a line's event layers in order, a null one left out. pairs() takes a table only, and math.max a key that is
+/// a number only
 pub fn layersOf(cx: Ctx, l: Value) Error![]const Value {
-    const layers = get(l, "eventLayers");
-    if (layers == .map and layers.map.keys.len > 0) return cx.malformed();
-    if (layers != .list) return &.{};
-    const out = try cx.arena.alloc(Value, layers.list.len);
-    var n: usize = 0;
-    for (layers.list) |layer| {
-        if (layer == .nil) continue;
-        out[n] = layer;
-        n += 1;
+    const layers = clock.either(try clock.field(cx, l, "eventLayers"), .nil);
+    switch (layers) {
+        .nil => return &.{},
+        .map => |m| {
+            for (m.values) |v| if (v != .nil) return cx.malformed();
+            return &.{};
+        },
+        .list => |list| {
+            const out = try cx.arena.alloc(Value, list.len);
+            var n: usize = 0;
+            for (list) |layer| {
+                if (layer == .nil) continue;
+                out[n] = layer;
+                n += 1;
+            }
+            return out[0..n];
+        },
+        .bool, .int, .float, .string => return cx.malformed(),
     }
-    return out[0..n];
 }
 
 /// a time of no beat (n / 0) is NaN or never to Phira, so what is at one is left out
 pub fn timed(cx: Ctx, list: Value) Error![]const Value {
-    const all = json.items(list);
+    const all = try clock.ipairs(cx, list);
     const out = try cx.arena.alloc(Value, all.len);
     var n: usize = 0;
     for (all) |e| {
-        const start = get(e, "startTime");
-        if (clock.is(idx(start, 3), 0) or clock.is(idx(clock.either(get(e, "endTime"), start), 3), 0)) continue;
+        const start = try clock.field(cx, e, "startTime");
+        if (clock.is(try clock.index(cx, start, 3), 0)) continue;
+        const end = clock.either(try clock.field(cx, e, "endTime"), start);
+        if (clock.is(try clock.index(cx, end, 3), 0)) continue;
         out[n] = e;
         n += 1;
     }
@@ -241,8 +251,9 @@ pub fn tween(cx: Ctx, e: Value, curves: *const Curves) Error!Picked {
         return .{ .y = .{ .bezier = curves.get(try bezierKey(cx, p)) orelse try bezier(cx, p) } };
     }
     const n = try clock.easing(cx, get(e, "easingType"));
-    const l = min(1, max(0, try cx.num(clock.either(get(e, "easingLeft"), .{ .int = 0 }))));
-    const r = min(1, max(0, try cx.num(clock.either(get(e, "easingRight"), .{ .int = 1 }))));
+    // math.max compares: a number only
+    const l = min(1, max(0, json.number(clock.either(get(e, "easingLeft"), .{ .int = 0 })) orelse return cx.malformed()));
+    const r = min(1, max(0, json.number(clock.either(get(e, "easingRight"), .{ .int = 1 })) orelse return cx.malformed()));
     if (n == 1 or l < EPS and @abs(r - 1) < EPS or l >= r) return .{ .y = curve(n), .n = n };
     return .{ .y = slice(try easeOf(cx, n), l, r), .n = n, .l = l, .r = r };
 }
@@ -287,13 +298,12 @@ pub fn tops(keys: anytype) void {
     }
 }
 
-/// an event list as Phira keys it (parse_events): each event's start then its end, in the chart's order, after
-/// `lead` held from 0 when the first starts later. f64 keys are its values scaled (part c of a list value when
-/// given), Value keys its texts as written
+/// an event list as Phira keys it (parse_events): each event's start then its end, after `lead` held from 0 when
+/// the first starts later. f64 keys: values scaled (part c of a list when given), Value keys: texts as written
 pub fn channel(comptime V: type, cx: Ctx, events: []const Value, clk: Clock, scale: f64, curves: *const Curves, lead: ?V, part: ?usize) Error!ChannelOf(V) {
     if (lead != null and events.len == 0) return cx.malformed();
     const first = lead != null and try clock.beat(get(events[0], "startTime"), cx.diag) > 0;
-    const keys = try cx.arena.alloc(KeyOf(V), events.len * 2 + @intFromBool(first));
+    const keys = try cx.arena.alloc(KeyOf(V), try clock.count(events.len, 2, @intFromBool(first)));
     var n: usize = 0;
     if (first) {
         keys[0] = .{ .t = 0, .v = lead.? };
@@ -317,7 +327,7 @@ fn value(comptime V: type, cx: Ctx, v: Value, scale: f64, part: ?usize) Error!V 
 /// easingRight aren't clamped, and `lead` is held from 0 when the first starts at another beat
 pub fn extraChannel(cx: Ctx, events: []const Value, clk: Clock, c: ?usize, lead: ?f64) Error!Channel {
     const first = lead != null and try clock.beat(get(events[0], "startTime"), cx.diag) != 0;
-    const keys = try cx.arena.alloc(Key, events.len * 2 + @intFromBool(first));
+    const keys = try cx.arena.alloc(Key, try clock.count(events.len, 2, @intFromBool(first)));
     var n: usize = 0;
     if (first) {
         keys[0] = .{ .t = 0, .v = lead.? };

@@ -35,6 +35,32 @@ pub fn idx(t: Value, i: usize) Value {
     return if (t == .list and i >= 1 and i <= t.list.len) t.list[i - 1] else .nil;
 }
 
+/// what lua can index: a table, or a string (whose fields the chart names are nil)
+fn indexable(t: Value) bool {
+    return t == .map or t == .list or t == .string;
+}
+
+/// t.key as lua reads it: "malformed" where it raises
+pub fn field(cx: Ctx, t: Value, key: []const u8) Error!Value {
+    return if (indexable(t)) get(t, key) else cx.malformed();
+}
+
+/// t[i] as lua reads it: "malformed" where it raises
+pub fn index(cx: Ctx, t: Value, i: usize) Error!Value {
+    return if (indexable(t)) idx(t, i) else cx.malformed();
+}
+
+/// ipairs(v): "malformed" where lua_geti raises
+pub fn ipairs(cx: Ctx, v: Value) Error![]const Value {
+    return if (indexable(v)) json.items(v) else cx.malformed();
+}
+
+/// n * k + more items, checked: usize is 32 bits on wasm32
+pub fn count(n: usize, k: usize, more: usize) Error!usize {
+    const product = std.math.mul(usize, n, k) catch return error.OutOfMemory;
+    return std.math.add(usize, product, more) catch error.OutOfMemory;
+}
+
 /// neither nil nor false
 pub fn truthy(v: Value) bool {
     return switch (v) {
@@ -54,11 +80,50 @@ pub fn either(v: Value, or_: Value) Value {
     return if (truthy(v)) v else or_;
 }
 
+/// a number of lua, whose integers wrap
+pub const Number = base.num.Number;
+
+pub fn float(n: Number) f64 {
+    return switch (n) {
+        .int => |i| @floatFromInt(i),
+        .float => |f| f,
+    };
+}
+
+// math.floor's result: an integer when it fits
+fn fit(f: f64) Number {
+    return if (f >= -0x1p63 and f < 0x1p63) .{ .int = @intFromFloat(f) } else .{ .float = f };
+}
+
+pub fn floor(x: f64) Number {
+    return fit(@floor(x));
+}
+
+pub fn ceil(x: f64) Number {
+    return fit(@ceil(x));
+}
+
+pub fn add(a: Number, b: Number) Number {
+    if (a == .int and b == .int) return .{ .int = a.int +% b.int };
+    return .{ .float = float(a) + float(b) };
+}
+
+pub fn sub(a: Number, b: Number) Number {
+    if (a == .int and b == .int) return .{ .int = a.int -% b.int };
+    return .{ .float = float(a) - float(b) };
+}
+
+pub fn mul(a: Number, b: Number) Number {
+    if (a == .int and b == .int) return .{ .int = a.int *% b.int };
+    return .{ .float = float(a) * float(b) };
+}
+
 /// to the nearest integer, a half to the even one as Python does
-pub fn round(x: f64) f64 {
-    const f = @floor(x);
-    const d = x - f;
-    return if (d > 0.5 or d == 0.5 and base.num.fmod(f, 2) == 1) f + 1 else f;
+pub fn round(x: f64) Number {
+    const f = floor(x);
+    const d = x - float(f);
+    const odd = if (f == .int) @mod(f.int, 2) == 1 else base.num.fmod(f.float, 2) == 1;
+    return if (d > 0.5 or d == 0.5 and odd) add(f, .{ .int = 1 }) else f;
 }
 
 /// a beat [bar, num, den] as one number

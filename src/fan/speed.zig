@@ -173,9 +173,8 @@ fn integral(f: Area, k: f64, c: f64) ?Integral {
 
 pub const Eased = struct { h: ?Tween, mean: f64 };
 
-/// the height an eased speed event adds and its mean speed (speed_segment_tween), from its speeds a to b and its
-/// tween(). from RPE 1.7 (`modern`) the speed eases, before it the height does, scaled to the speeds at both ends.
-/// `slot` keeps the integral the tween points to
+/// the height an eased speed event adds and its mean speed (speed_segment_tween), its integral kept in `slot`.
+/// from RPE 1.7 (`modern`) the speed eases, before it the height does, scaled to the speeds at both ends
 fn eased(a: f64, b: f64, modern: bool, p: curves.Picked, slot: *Integral) Eased {
     var found: ?Integral = null;
     if (p.y) |y| {
@@ -232,18 +231,17 @@ fn sorted(pts: *std.ArrayList(f64)) void {
     pts.shrinkRetainingCapacity(n);
 }
 
-/// how far a line's notes have scrolled, as Phira makes it for most charts (parse_speed_events_legacy): each
-/// event's speed runs straight from start to end, the layers summed, sampled at every key and where the speed turns
-/// back
+/// how far a line's notes have scrolled as Phira makes it for most charts (parse_speed_events_legacy): speeds
+/// run straight, the layers summed, sampled at every key and where the speed turns back
 pub fn legacyHeights(cx: Ctx, layers: []const []const Value, clk: Clock, maxTime: f64) Error![]Channel {
     if (layers.len == 0) return &.{};
     const anims = try cx.arena.alloc(Anim, layers.len);
     var count: usize = 1;
-    for (layers) |events| count += events.len * 2;
-    var pts: std.ArrayList(f64) = try .initCapacity(cx.arena, count * 2);
+    for (layers) |events| count = try clock.count(events.len, 2, count);
+    var pts: std.ArrayList(f64) = try .initCapacity(cx.arena, try clock.count(count, 2, 0));
     pts.appendAssumeCapacity(maxTime);
     for (layers, anims) |events, *a| {
-        const keys = try cx.arena.alloc(Key, events.len * 2);
+        const keys = try cx.arena.alloc(Key, try clock.count(events.len, 2, 0));
         for (events, 0..) |e, j| {
             keys[2 * j] = .{ .t = try clk.sec(get(e, "startTime"), cx.diag), .v = curves.limited(try cx.num(get(e, "start")) * SPEED), .y = LINEAR };
             keys[2 * j + 1] = .{ .t = try clk.sec(get(e, "endTime"), cx.diag), .v = curves.limited(try cx.num(get(e, "end")) * SPEED) };
@@ -300,7 +298,7 @@ pub fn easedHeights(cx: Ctx, layers: []const []const Value, clk: Clock, maxTime:
         // (at, k) is a total order
         std.sort.pdq(Order, order, {}, earlier);
         const slots = try cx.arena.alloc(Integral, events.len);
-        var line: Heights = .{ .keys = try .initCapacity(cx.arena, events.len * 3 + 2) };
+        var line: Heights = .{ .keys = try .initCapacity(cx.arena, try clock.count(events.len, 3, 2)) };
         line.keys.appendAssumeCapacity(.{ .t = 0, .v = 0, .y = LINEAR });
         var from: f64 = 0;
         var last: f64 = 0;

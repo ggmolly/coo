@@ -141,7 +141,7 @@ pub fn bake(cx: Ctx, f: anytype, n: usize, times: []f64, tol: [4]f64, relative: 
     };
     // numbers only: a total order but for NaN
     std.sort.pdq(f64, times, {}, lessThan);
-    var b: Bake = .{ .cx = cx, .f = f, .n = n, .tol = tol, .relative = relative, .budget = @floatFromInt(curves.SPLITS * times.len) };
+    var b: Bake = .{ .cx = cx, .f = f, .n = n, .tol = tol, .relative = relative, .budget = curves.SPLITS * @as(f64, @floatFromInt(times.len)) };
     for (1..times.len) |i| {
         const a, const bb = .{ times[i - 1], times[i] };
         if (a < bb) try b.split(a, (a + bb) / 2, bb, f.at(a, false), f.at((a + bb) / 2, false), f.at(bb, true));
@@ -260,25 +260,25 @@ pub fn officialEvents(t: *Text, segs: Segs, tick: f64, comptime form: Form) Erro
         if (i > 0) t.lit(",");
         e.* = std.mem.zeroes(phc.Event);
         t.lit("{\"startTime\":");
-        e.start = try t.float(if (i == 0) FIRST else g.a / tick);
+        e.start = t.float(if (i == 0) FIRST else g.a / tick);
         t.lit(",\"endTime\":");
-        e.end = try t.float(if (i == n - 1) LAST else g.b / tick);
+        e.end = t.float(if (i == n - 1) LAST else g.b / tick);
         t.lit(",\"start\":");
         switch (form) {
             .move => {
-                e.a = try t.float(g.va[0] / W + 0.5);
+                e.a = t.float(g.va[0] / W + 0.5);
                 t.lit(",\"end\":");
-                e.b = try t.float(g.vb[0] / W + 0.5);
+                e.b = t.float(g.vb[0] / W + 0.5);
                 t.lit(",\"start2\":");
-                e.a2 = try t.float(g.va[1] / H + 0.5);
+                e.a2 = t.float(g.va[1] / H + 0.5);
                 t.lit(",\"end2\":");
-                e.b2 = try t.float(g.vb[1] / H + 0.5);
+                e.b2 = t.float(g.vb[1] / H + 0.5);
                 e.shape = 1;
             },
             .segment => {
-                e.a = try t.float(g.va[0]);
+                e.a = t.float(g.va[0]);
                 t.lit(",\"end\":");
-                e.b = try t.float(g.vb[0]);
+                e.b = t.float(g.vb[0]);
             },
             else => comptime unreachable,
         }
@@ -362,7 +362,8 @@ pub const Step = struct { a: f64, b: f64, v: f64, fp: f64 = 0 };
 
 const ZERO = [_]Seg{.{ .a = 0, .b = 1, .va = @splat(0), .vb = @splat(0) }};
 
-/// convert's lines with their moves and turns, as its turn(), place() and lineage() read them
+/// convert's lines with their moves and turns, as its turn(), place() and lineage() read them. those recurse up a
+/// line's parents: here a line's chain (it, its parent... its root) is folded from the root in the same order
 const Family = struct {
     lines: []const Line,
     xs: [][]Channel,
@@ -370,54 +371,87 @@ const Family = struct {
     rot: [][]Channel,
     fathers: []?usize,
 
-    // a line's angle, its parent's added when it turns with it
-    fn turn(f: *const Family, i: usize, t: f64, left: bool) f64 {
-        const own = curves.total(f.rot[i], t, left);
-        if (truthy(get(f.lines[i].v, "rotateWithFather"))) {
-            if (f.fathers[i]) |father| return own + f.turn(father, t, left);
+    /// the line and the lines above it, the root last
+    fn chain(f: *const Family, cx: Ctx, i: usize) Error![]usize {
+        var n: usize = 1;
+        var at = i;
+        while (f.fathers[at]) |father| : (at = father) n += 1;
+        const out = try cx.arena.alloc(usize, n);
+        at = i;
+        for (out) |*c| {
+            c.* = at;
+            at = f.fathers[at] orelse break;
         }
+        return out;
+    }
+
+    // a line's angle as turn() makes it, its parent's added when it turns with it
+    fn turnOf(f: *const Family, j: usize, above: ?f64, t: f64, left: bool) f64 {
+        const own = curves.total(f.rot[j], t, left);
+        if (above) |father| if (truthy(get(f.lines[j].v, "rotateWithFather"))) return own + father;
         return own;
     }
 
-    // a line's place in RPE pixels: a child moves in its parent's rotated frame
-    fn place(f: *const Family, i: usize, t: f64, left: bool) [2]f64 {
-        const x, const y = .{ curves.total(f.xs[i], t, left), curves.total(f.ys[i], t, left) };
-        const father = f.fathers[i] orelse return .{ x, y };
-        const fx, const fy = f.place(father, t, left);
-        const r = f.turn(father, t, left) * (@as(f64, std.math.pi) / 180.0);
-        const cos, const sin = .{ base.libm.cos(r), base.libm.sin(r) };
-        return .{ fx + x * cos - y * sin, fy + x * sin + y * cos };
+    fn turn(f: *const Family, line: []const usize, t: f64, left: bool) f64 {
+        var k = line.len - 1;
+        var angle = f.turnOf(line[k], null, t, left);
+        while (k > 0) {
+            k -= 1;
+            angle = f.turnOf(line[k], angle, t, left);
+        }
+        return angle;
+    }
+
+    // a line's place in RPE pixels as place() makes it: a child moves in its parent's rotated frame
+    fn place(f: *const Family, line: []const usize, t: f64, left: bool) [2]f64 {
+        var k = line.len - 1;
+        var x = curves.total(f.xs[line[k]], t, left);
+        var y = curves.total(f.ys[line[k]], t, left);
+        var angle = f.turnOf(line[k], null, t, left);
+        while (k > 0) {
+            k -= 1;
+            const j = line[k];
+            const cx, const cy = .{ curves.total(f.xs[j], t, left), curves.total(f.ys[j], t, left) };
+            const r = angle * (@as(f64, std.math.pi) / 180.0);
+            const cos, const sin = .{ base.libm.cos(r), base.libm.sin(r) };
+            x, y = .{ x + cx * cos - cy * sin, y + cx * sin + cy * cos };
+            if (k > 0) angle = f.turnOf(j, angle, t, left);
+        }
+        return .{ x, y };
     }
 
     // when a line or one above it starts or ends a move or a turn
-    fn lineage(f: *const Family, cx: Ctx, i: usize, times: *std.ArrayList(f64)) Error!void {
-        try curves.stamps(cx, f.rot[i], times);
-        try curves.stamps(cx, f.ys[i], times);
-        try curves.stamps(cx, f.xs[i], times);
-        if (f.fathers[i]) |father| try f.lineage(cx, father, times);
+    fn lineage(f: *const Family, cx: Ctx, line: []const usize, times: *std.ArrayList(f64)) Error!void {
+        for (line) |j| {
+            try curves.stamps(cx, f.rot[j], times);
+            try curves.stamps(cx, f.ys[j], times);
+            try curves.stamps(cx, f.xs[j], times);
+        }
     }
 };
 
 const Move = struct {
     family: *const Family,
-    i: usize,
+    line: []const usize,
 
     pub fn at(s: Move, t: f64, left: bool) [4]f64 {
-        const p = s.family.place(s.i, t, left);
+        const p = s.family.place(s.line, t, left);
         return .{ p[0], p[1], 0, 0 };
     }
 };
 
 const Turn = struct {
     family: *const Family,
-    i: usize,
+    line: []const usize,
 
     pub fn at(s: Turn, t: f64, left: bool) [4]f64 {
-        return .{ s.family.turn(s.i, t, left), 0, 0, 0 };
+        return .{ s.family.turn(s.line, t, left), 0, 0, 0 };
     }
 };
 
+// a holder of event lists, which the lua writes the timed lists back into: a table
 fn layer(cx: Ctx, holder: Value) Error!Layer {
+    if (holder != .map and holder != .list) return cx.malformed();
     var out: Layer = .{};
     inline for (curves.TIMED, 0..) |key, i| {
         const list = get(holder, key);
@@ -426,20 +460,23 @@ fn layer(cx: Ctx, holder: Value) Error!Layer {
     return out;
 }
 
-/// rpe.lua's M.convert: the chart (RPE json, decoded) as the official chart, its extras' json in `extras` (null
-/// without any). `pkg` is the .pez it came in, none when its `info` is nil: `info` its manifest, `extra` its
-/// extra.json, `files` its files, `pec` for a PEC chart, `offset` added to the chart's
+/// rpe.lua's M.convert: the chart (RPE json, decoded) as the official chart with its extras' json, null for none.
+/// `pkg` is the .pez it came in (none when its `info` is nil), its `offset` added to the chart's
 pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *base.Diagnostic) base.Error!phc.Chart {
     const cx: Ctx = .{ .arena = arena, .diag = diag };
-    const bpmList = try curves.timed(cx, get(chart, "BPMList"));
-    const all = json.items(get(chart, "judgeLineList"));
+    const bpmList = try curves.timed(cx, try clock.field(cx, chart, "BPMList"));
+    const all = try clock.ipairs(cx, get(chart, "judgeLineList"));
     const lines = try arena.alloc(Line, all.len);
     for (all, lines) |l, *line| {
+        // the lua writes the timed notes back into the line
+        if (l != .map and l != .list) return cx.malformed();
         const own = get(l, "notes");
+        const timedNotes = if (truthy(own)) try curves.timed(cx, own) else &.{};
         const holders = try curves.layersOf(cx, l);
         const layers = try arena.alloc(Layer, holders.len);
         for (holders, layers) |h, *out| out.* = try layer(cx, h);
-        line.* = .{ .v = l, .notes = if (truthy(own)) try curves.timed(cx, own) else &.{}, .layers = layers, .ext = try layer(cx, get(l, "extended")) };
+        const ext = get(l, "extended");
+        line.* = .{ .v = l, .notes = timedNotes, .layers = layers, .ext = try layer(cx, if (truthy(ext)) ext else .{ .list = &.{} }) };
     }
     const clk = try clock.newClock(arena, .{ .list = bpmList }, diag);
     const marks = clk.marks;
@@ -496,9 +533,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     var top: Out = .init(arena);
     var effects: extra.Keys = .{};
     if (own) if (pkg.extra) |source| {
-        var keys_arena: std.heap.ArenaAllocator = .init(arena);
-        const keys = try extra.extraKeys(.{ .arena = keys_arena.allocator(), .diag = diag }, source, tick, has, maxTime);
-        effects = .{ .effects = try arena.dupe(u8, keys.effects), .videos = try arena.dupe(u8, keys.videos) };
+        effects = try extra.extraKeys(cx, source, tick, has, maxTime);
     };
 
     var cv: Convert = .{ .cx = cx, .clk = clk, .curves = &bez, .tick = tick, .maxTime = maxTime };
@@ -540,17 +575,8 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     var seen: Out = .init(arena);
     var any = false;
     var ui = false;
+    // the lines' text, counted from where it starts: the offset before it is read last, as the lua does
     var t: Text = .{ .cx = cx };
-    t.lit("{\"formatVersion\":3,\"offset\":");
-    var offset = try cx.num(get(meta, "offset")) / 1000;
-    if (pkg.offset) |shift| {
-        // library.lua adds it to the number its text gives, which "-inf" and "-nan" have none of
-        if (std.math.isFinite(offset)) {
-            offset = base.fmt.g9(offset) + shift;
-        } else if (std.math.signbit(offset)) return cx.malformed();
-    }
-    const chartOffset = try t.float(offset);
-    t.lit(",\"judgeLineList\":[");
     var out: std.ArrayList(phc.Line) = .empty;
     // what a line is made of dies with it: its memory is taken again by the next line
     var line_arena: std.heap.ArenaAllocator = .init(arena);
@@ -587,10 +613,10 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
             tall = try cv.extended(ext.list("scaleYEvents"), TOL.s, 1, null);
         }
         // a GIF's frames are read where it is drawn, its length here
-        var gif: ?f64 = null;
-        if (texture != null and ext.list("gifEvents") != null and own) if (pkg.files) |files| {
+        var gif: ?i64 = null;
+        if (texture != null and ext.list("gifEvents") != null and own) if (pkg.files) |files| if (files.read) |read| {
             if (texture.? != .string) return lc.malformed();
-            gif = text.length(files.read(files.ctx, texture.?.string, scratch) orelse return lc.malformed());
+            gif = text.length(read(files.ctx, texture.?.string, scratch) orelse return lc.malformed());
         };
         const attach = get(l.v, "attachUI");
         // the game can only draw a plain line, so such a line is hidden there and the extras say how it shows
@@ -643,9 +669,11 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
         if (!(any_notes or shown or truthy(attach))) continue;
         var times: std.ArrayList(f64) = .empty;
         try times.append(scratch, 0);
-        try family.lineage(lc, i, &times);
-        const moves = try bake(lc, Move{ .family = &family, .i = i }, 2, try scratch.dupe(f64, times.items), .{ TOL.x, TOL.y, 0, 0 }, false);
-        const turns = try bake(lc, Turn{ .family = &family, .i = i }, 1, times.items, .{ TOL.r, 0, 0, 0 }, false);
+        const chain = try family.chain(lc, i);
+        try family.lineage(lc, chain, &times);
+        // both bake the list the lua sorts once, in place
+        const moves = try bake(lc, Move{ .family = &family, .line = chain }, 2, times.items, .{ TOL.x, TOL.y, 0, 0 }, false);
+        const turns = try bake(lc, Turn{ .family = &family, .line = chain }, 1, times.items, .{ TOL.r, 0, 0, 0 }, false);
         const incline = try cv.extended(ext.list("inclineEvents"), TOL.r, 0, 0);
         if (out.items.len > 0) try ex.s(",");
         try ex.s("{");
@@ -743,9 +771,22 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
         try out.append(arena, try cv.line(&t, bpm, above.items, below.items, sp, stepTimes, moves, turns, if (drawn or blank) .{ .list = @constCast(&ZERO), .n = 1 } else fades));
     }
     t.lit("]}");
+    var offset = try cx.num(get(meta, "offset")) / 1000;
+    if (pkg.offset) |shift| {
+        // library.lua adds it to the number its text gives, which "-inf" and "-nan" have none of
+        if (std.math.isFinite(offset)) {
+            offset = base.fmt.g9(offset) + shift;
+        } else if (std.math.signbit(offset)) return cx.malformed();
+    }
+    var head: Text = .{ .cx = cx };
+    head.lit("{\"formatVersion\":3,\"offset\":");
+    const chartOffset = head.float(offset);
+    head.lit(",\"judgeLineList\":[");
+    if (head.bad) |at| return Text.refuse(cx, at);
+    if (t.bad) |at| return Text.refuse(cx, head.pos + at);
     var items: u64 = out.items.len;
     for (out.items) |ln| items += ln.speed.len + ln.above.len + ln.below.len + ln.move.len + ln.rotate.len + ln.alpha.len;
-    if (items > phc.MAX_COUNT) return diag.refusef(arena, "bad chart json at byte {d}", .{t.pos});
+    if (items > phc.MAX_COUNT) return Text.refuse(cx, head.pos + t.pos);
 
     // the chart's own keys: its extra.json's, then its manifest's when they aren't Phira's defaults
     if (effects.effects.len > 0) {
@@ -826,7 +867,7 @@ fn steps(cx: Ctx, heights: []Channel, maxTime: f64) Error![]Step {
         }
     };
     const b_ = bounds.items;
-    var budget: f64 = @floatFromInt(curves.SPLITS * b_.len);
+    var budget = curves.SPLITS * @as(f64, @floatFromInt(b_.len));
     for (1..b_.len) |k| {
         const a, const b = .{ b_[k - 1], b_[k] };
         var steady = true;
@@ -900,7 +941,7 @@ const Convert = struct {
     fn line(cv: *Convert, t: *Text, bpm: f64, above: []const notes.Note, below: []const notes.Note, sp: []const Step, at: []const [2]f64, moves: Segs, turns: Segs, alpha: Segs) Error!phc.Line {
         var l: phc.Line = .{ .bpm = 0, .counted = false, .counts = .{ 0, 0, 0 }, .speed = &.{}, .above = &.{}, .below = &.{}, .move = &.{}, .rotate = &.{}, .alpha = &.{} };
         t.lit("{\"bpm\":");
-        l.bpm = try t.float(bpm);
+        l.bpm = t.float(bpm);
         t.lit(",\"notesAbove\":[");
         l.above = try notes.emit(t, above);
         t.lit("],\"notesBelow\":[");
@@ -911,11 +952,11 @@ const Convert = struct {
             if (k > 0) t.lit(",");
             e.* = std.mem.zeroes(phc.Event);
             t.lit("{\"startTime\":");
-            e.start = try t.float(se[0]);
+            e.start = t.float(se[0]);
             t.lit(",\"endTime\":");
-            e.end = try t.float(if (k == sp.len - 1) LAST else se[1]);
+            e.end = t.float(if (k == sp.len - 1) LAST else se[1]);
             t.lit(",\"value\":");
-            e.a = try t.float(g.v);
+            e.a = t.float(g.v);
             t.lit("}");
         }
         l.speed = speeds;

@@ -74,7 +74,7 @@ pub fn numbers(o: *Out, v: []const f64, d: f64) Error!void {
 /// numbers() of a list of the chart, ipairs and lua's arithmetic
 pub fn numbersOf(cx: Ctx, o: *Out, v: Value, d: f64) Error!void {
     try o.s("[");
-    for (json.items(v), 0..) |x, i| {
+    for (try clock.ipairs(cx, v), 0..) |x, i| {
         if (i > 0) try o.s(",");
         try o.g9(try cx.num(x) / d);
     }
@@ -96,37 +96,49 @@ fn quoted(o: *Out, text: []const u8) Error!void {
 }
 
 /// %d of string.format: the integer a number is, else lua's error naming its argument
-pub fn integer(cx: Ctx, x: f64, arg: u8) Error!i64 {
+pub fn integer(cx: Ctx, n: clock.Number, arg: u8) Error!i64 {
+    if (n == .int) return n.int;
+    const x = n.float;
     const two63: f64 = 9223372036854775808;
     if (x == @floor(x) and x >= -two63 and x < two63) return @intFromFloat(x);
     return cx.diag.refusef(cx.arena, "bad argument #{d} to 'format' (number has no integer representation)", .{arg});
 }
 
 /// the chart's text as rpe.lua writes it, counted but not kept: each number is read back as tophc reads it, and
-/// the first one it refuses refuses the chart with tophc's message and that number's place in the text
+/// `bad` is where tophc stops at the first one it refuses
 pub const Text = struct {
     cx: Ctx,
     pos: u64 = 0,
+    bad: ?u64 = null,
 
     pub fn lit(t: *Text, comptime text: []const u8) void {
         t.pos += text.len;
     }
 
-    fn refuse(t: *Text, at: u64) Error {
-        return t.cx.diag.refusef(t.cx.arena, "bad chart json at byte {d}", .{at});
+    fn mark(t: *Text, at: u64) void {
+        if (t.bad == null) t.bad = at;
+    }
+
+    /// tophc's refusal at a place of the text
+    pub fn refuse(cx: Ctx, at: u64) Error {
+        return cx.diag.refusef(cx.arena, "bad chart json at byte {d}", .{at});
     }
 
     /// %.9g, read back as a float
-    pub fn float(t: *Text, x: f64) Error!f32 {
+    pub fn float(t: *Text, x: f64) f32 {
         var buf: [32]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         fmt.g(&w, x, 9) catch unreachable;
         const text = w.buffered();
         // "inf" and "nan" stop the reader where they start, "-inf" and "-nan" where they end
-        if (!std.math.isFinite(x)) return t.refuse(if (text[0] == '-') t.pos + text.len else t.pos);
+        if (!std.math.isFinite(x)) {
+            t.mark(if (text[0] == '-') t.pos + text.len else t.pos);
+            t.pos += text.len;
+            return 0;
+        }
         const f: f32 = @floatCast(std.fmt.parseFloat(f64, text) catch unreachable);
         t.pos += text.len;
-        if (!std.math.isFinite(f)) return t.refuse(t.pos);
+        if (!std.math.isFinite(f)) t.mark(t.pos);
         return f;
     }
 
@@ -138,10 +150,10 @@ pub const Text = struct {
     }
 
     /// %d, read back as an integer: at most 2^53 once a double
-    pub fn int(t: *Text, v: i64) Error!i64 {
+    pub fn int(t: *Text, v: i64) i64 {
         t.pos += digits(v);
         const x: f64 = @floatFromInt(v);
-        if (@abs(x) > 9007199254740992.0) return t.refuse(t.pos);
+        if (@abs(x) > 9007199254740992.0) t.mark(t.pos);
         return @intFromFloat(x);
     }
 

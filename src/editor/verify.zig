@@ -36,7 +36,7 @@ pub const Issue = struct { kind: Kind, line: ?Id, ids: []const Id, tick: ?f64 };
 
 const GRIDS = [_]f64{ 1, 2, 3, 4, 6, 8, 12, 16, 24, 32 };
 const MAX_LINES = 100;
-/// what the bake may move a note by, in seconds: it rounds to 1/32 beat, 5 ms at most at 180 BPM
+/// what the bake may move a note by, in seconds: it rounds to 1/32 beat, 5 ms at most at 180 bpm
 const DRIFT = 0.01;
 
 // a note or an event at fault: its id and startOf

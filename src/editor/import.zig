@@ -127,18 +127,33 @@ fn frounded(w: *Writer, v: json.Value) Writer.Error!void {
     }
 }
 
-/// mode 5's tail `,"blockAreaList":[…]}` as the project's blocks, null when it is no json list
-fn blocksOf(gpa: Allocator, tail: []const u8) Allocator.Error!?[]const u8 {
+/// the project's blocks from mode 5's tail `,"blockAreaList":[…]}`, as phc.ts spreads it over the chart and
+/// import.ts keeps a truthy blockAreaList. `inner` is the chart's own, `[]` for shape 2
+fn blocksOf(gpa: Allocator, tail: []const u8, inner: ?[]const u8) error{ Malformed, OutOfMemory }!?[]const u8 {
+    if (tail.len == 0) return error.Malformed;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const text = try std.mem.concat(arena.allocator(), u8, &.{ "{", tail[1..] });
     const root = json.parse(arena.allocator(), text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Json => return null,
+        error.Json => return error.Malformed,
     };
-    if (root != .map) return null;
+    if (root != .map) return error.Malformed;
+    for (root.map.keys) |key| {
+        if (std.mem.eql(u8, key, "blockAreaList")) break;
+    } else return if (inner) |list| try gpa.dupe(u8, list) else null;
     const list = root.map.get("blockAreaList");
-    if (list != .list) return null;
+    const falsy = switch (list) {
+        .nil => true,
+        .bool => |b| !b,
+        .int => |i| i == 0,
+        .float => |f| f == 0 or std.math.isNan(f),
+        .string => |s| s.len == 0,
+        .list, .map => false,
+    };
+    if (falsy) return null;
+    // a truthy value of no list is refused (parity/DISAGREEMENTS.md)
+    if (list != .list) return error.Malformed;
     var out: Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     frounded(&out.writer, list) catch return error.OutOfMemory;
@@ -146,7 +161,7 @@ fn blocksOf(gpa: Allocator, tail: []const u8) Allocator.Error!?[]const u8 {
 }
 
 /// import.ts's importChart: at the bpm of the chart's line with the most notes, every id from ids.
-/// a chart of no lines is refused, import.ts raising there
+/// a chart of no lines, a level not of LEVELS or a broken block tail is refused, import.ts raising there
 pub fn import(gpa: Allocator, chart: *const phc.Chart, meta: *const doc_zig.Meta, ids: *Ids, diag: *base.Diagnostic) base.Error!Doc {
     if (chart.lines.len == 0) return diag.refuse("malformed");
     var top = &chart.lines[0];
@@ -193,7 +208,10 @@ pub fn import(gpa: Allocator, chart: *const phc.Chart, meta: *const doc_zig.Meta
     _ = try doc.addBpm(.{ .id = try doc.intern(ids.next(&buf)), .beat = 0, .bpm = bpm });
 
     doc.offset = chart.offset;
-    doc.meta = .{ .level = meta.level, .difficulty = meta.difficulty, .bar = meta.bar };
+    const level = for (doc_zig.LEVELS) |known| {
+        if (std.mem.eql(u8, known, meta.level)) break known;
+    } else return diag.refuse("malformed");
+    doc.meta = .{ .level = level, .difficulty = meta.difficulty, .bar = meta.bar };
     doc.meta.title = try gpa.dupe(u8, meta.title);
     doc.meta.composer = try gpa.dupe(u8, meta.composer);
     doc.meta.charter = try gpa.dupe(u8, meta.charter);
@@ -204,9 +222,11 @@ pub fn import(gpa: Allocator, chart: *const phc.Chart, meta: *const doc_zig.Meta
         errdefer gpa.free(hash);
         doc.meta.audio = .{ .hash = hash, .size = audio.size, .type = try gpa.dupe(u8, audio.type) };
     }
-    if (chart.blocks) |tail| {
-        doc.blocks = try blocksOf(gpa, tail) orelse return diag.refuse("malformed");
-    } else if (chart.shape == 2) doc.blocks = try gpa.dupe(u8, "[]");
+    const inner: ?[]const u8 = if (chart.shape == 2) "[]" else null;
+    doc.blocks = if (chart.blocks) |tail| blocksOf(gpa, tail, inner) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Malformed => return diag.refuse("malformed"),
+    } else if (inner) |list| try gpa.dupe(u8, list) else null;
     return doc;
 }
 

@@ -6,6 +6,7 @@ const base = @import("base");
 const json = base.json;
 const fmt = base.fmt;
 const doc_zig = @import("doc.zig");
+const project = @import("json.zig");
 const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
 const List = doc_zig.List;
@@ -56,9 +57,8 @@ pub const Op = union(enum) {
 /// an object of a list and where it is (or was) at that moment
 pub const Placed = struct { at: Where, id: Id };
 
-/// a move (a put over an object the document holds, a set of a z, beat or start that changes its index) is a
-/// remove then an insert of the same id, next to each other: a moved line keeps its notes and events. a deleted
-/// line has them removed first, last first, then itself
+/// a move (a put over a held object, a set that changes its index) is a remove then an insert of the same id,
+/// next to each other. a deleted line has its notes and events removed first, last first
 pub const Change = union(enum) { insert: Placed, remove: Placed, set: struct { at: Where, id: Id, k: Key }, meta: Key, root: Key, reset };
 
 /// the ids of the lines whose content changed, in the order model.apply first touches them
@@ -80,12 +80,12 @@ fn owns(list: List, k: Key) bool {
     };
 }
 
-// the key a list is sorted by
+// the key a list is sorted by. no else prong: zig 0.17 .fast gave .type for it (a lookup table bug)
 fn rankKey(list: List) Key {
     return switch (list) {
         .bpm, .notes => .beat,
         .lines => .z,
-        else => .start,
+        .x, .y, .rotate, .alpha, .speed => .start,
     };
 }
 
@@ -182,6 +182,8 @@ fn same(a: anytype, b: @TypeOf(a)) bool {
 
 const Run = struct {
     doc: *Doc,
+    /// where the inverse ops' strings, lists and maps go
+    values: Allocator,
     /// null while taking ops back
     inv: ?*std.ArrayList(Op),
     dirty: ?*Dirty,
@@ -353,10 +355,10 @@ const Run = struct {
     }
 
     fn keep(self: *Run, text: []const u8) Allocator.Error![]const u8 {
-        return self.doc.texts.allocator().dupe(u8, text);
+        return self.values.dupe(u8, text);
     }
 
-    // a meta key's value as an op carries it, its strings kept by the document
+    // a meta key's value as an op carries it, its strings copied
     fn metaValue(self: *Run, k: Key) Allocator.Error!json.Value {
         const meta = &self.doc.meta;
         return switch (k) {
@@ -364,9 +366,8 @@ const Run = struct {
             .difficulty => .{ .float = meta.difficulty },
             .bar => .{ .float = meta.bar },
             .audio => if (meta.audio) |audio| map: {
-                const arena = self.doc.texts.allocator();
-                const keys = try arena.dupe([]const u8, &.{ "hash", "size", "type" });
-                const values = try arena.dupe(json.Value, &.{ .{ .string = try self.keep(audio.hash) }, .{ .float = audio.size }, .{ .string = try self.keep(audio.type) } });
+                const keys = try self.values.dupe([]const u8, &.{ "hash", "size", "type" });
+                const values = try self.values.dupe(json.Value, &.{ .{ .string = try self.keep(audio.hash) }, .{ .float = audio.size }, .{ .string = try self.keep(audio.type) } });
                 break :map .{ .map = .{ .keys = keys, .values = values } };
             } else .nil,
             .cover => if (meta.cover) |cover| .{ .string = try self.keep(cover) } else .nil,
@@ -415,7 +416,7 @@ const Run = struct {
 
     fn setRoot(self: *Run, k: Key, v: json.Value) Allocator.Error!void {
         const doc = self.doc;
-        const arena = doc.texts.allocator();
+        const arena = self.values;
         switch (k) {
             .offset => {
                 try self.give(.{ .set = .{ .id = .root, .k = k, .v = .{ .float = doc.offset } } });
@@ -432,7 +433,7 @@ const Run = struct {
                 if (v == .list) {
                     var out: Writer.Allocating = .init(doc.gpa);
                     errdefer out.deinit();
-                    value(&out.writer, v) catch return error.OutOfMemory;
+                    project.value(&out.writer, v) catch return error.OutOfMemory;
                     blocks = try out.toOwnedSlice();
                 }
                 if (doc.blocks) |text| doc.gpa.free(text);
@@ -461,16 +462,16 @@ const Run = struct {
 /// each had at that moment. an op naming an unknown list or key, a value of the wrong type, a line put over
 /// another object's id or the reverse, refuses the whole batch and nothing changes. an op naming an id the
 /// document does not hold does nothing, as in model.lua. inv, dirty and log grow with the document's allocator,
-/// the values of inv live as long as the document
-pub fn apply(doc: *Doc, ops: []const Op, inv: *std.ArrayList(Op), dirty: *Dirty, log: ?*std.ArrayList(Change)) base.Error!void {
+/// the strings, lists and maps of inv's values with `values`
+pub fn apply(doc: *Doc, values: Allocator, ops: []const Op, inv: *std.ArrayList(Op), dirty: *Dirty, log: ?*std.ArrayList(Change)) base.Error!void {
     for (ops) |op| if (!shape(op)) return error.Refused;
     const first = inv.items.len;
     const logged = if (log) |l| l.items.len else 0;
     const touched = dirty.count();
-    var run: Run = .{ .doc = doc, .inv = inv, .dirty = dirty, .log = log };
+    var run: Run = .{ .doc = doc, .values = values, .inv = inv, .dirty = dirty, .log = log };
     for (ops) |op| run.one(op) catch |err| {
         // the inverse ops given so far, last first, take back what the ops before this one did
-        var back: Run = .{ .doc = doc, .inv = null, .dirty = null, .log = null };
+        var back: Run = .{ .doc = doc, .values = values, .inv = null, .dirty = null, .log = null };
         var i = inv.items.len;
         while (i > first) {
             i -= 1;
@@ -482,6 +483,35 @@ pub fn apply(doc: *Doc, ops: []const Op, inv: *std.ArrayList(Op), dirty: *Dirty,
         return err;
     };
     std.mem.reverse(Op, inv.items[first..]);
+}
+
+// a set's value copied into the arena
+fn own(arena: Allocator, v: json.Value) Allocator.Error!json.Value {
+    return switch (v) {
+        .nil, .bool, .int, .float => v,
+        .string => |text| .{ .string = try arena.dupe(u8, text) },
+        .list => |items| list: {
+            const out = try arena.alloc(json.Value, items.len);
+            for (items, out) |item, *slot| slot.* = try own(arena, item);
+            break :list .{ .list = out };
+        },
+        .map => |m| map: {
+            const keys = try arena.alloc([]const u8, m.keys.len);
+            const out = try arena.alloc(json.Value, m.values.len);
+            for (m.keys, keys) |key, *slot| slot.* = try arena.dupe(u8, key);
+            for (m.values, out) |item, *slot| slot.* = try own(arena, item);
+            break :map .{ .map = .{ .keys = keys, .values = out } };
+        },
+    };
+}
+
+/// ops and the strings, lists and maps of their values copied into the arena
+pub fn copy(arena: Allocator, ops: []const Op) Allocator.Error![]Op {
+    const out = try arena.dupe(Op, ops);
+    for (out) |*op| if (op.* == .set) {
+        op.set.v = try own(arena, op.set.v);
+    };
+    return out;
 }
 
 // what readOps calls malformed
@@ -565,38 +595,6 @@ pub fn readOps(arena: std.mem.Allocator, doc: *Doc, text: []const u8, diag: *bas
     return ops;
 }
 
-// a tree of base.json as json text, a nil of a map left out
-fn value(w: *Writer, v: json.Value) Writer.Error!void {
-    switch (v) {
-        .nil => try w.writeAll("null"),
-        .bool => |b| try w.writeAll(if (b) "true" else "false"),
-        .int => |i| try fmt.int(w, i),
-        .float => |f| try fmt.shortest(w, f),
-        .string => |text| try json.string(w, text),
-        .list => |items| {
-            try w.writeByte('[');
-            for (items, 0..) |item, i| {
-                if (i > 0) try w.writeByte(',');
-                try value(w, item);
-            }
-            try w.writeByte(']');
-        },
-        .map => |m| {
-            try w.writeByte('{');
-            var first = true;
-            for (m.keys, m.values) |key, item| {
-                if (item == .nil) continue;
-                if (!first) try w.writeByte(',');
-                first = false;
-                try json.string(w, key);
-                try w.writeByte(':');
-                try value(w, item);
-            }
-            try w.writeByte('}');
-        },
-    }
-}
-
 fn field(w: *Writer, comptime key: []const u8, x: f64) Writer.Error!void {
     try w.writeAll("," ++ key ++ ":");
     try fmt.shortest(w, x);
@@ -655,7 +653,7 @@ pub fn writeOp(doc: *const Doc, op: Op, w: *Writer) Writer.Error!void {
             try w.writeByte('"');
             if (s.v != .nil) {
                 try w.writeAll(",\"v\":");
-                try value(w, s.v);
+                try project.value(w, s.v);
             }
         },
     }

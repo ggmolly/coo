@@ -107,8 +107,8 @@ fn fill(doc: *Doc, arena: Allocator, root: json.Value) (Malformed || Allocator.E
     }
 }
 
-// a tree of base.json as json text, a number of no json as null
-fn value(w: *Writer, v: json.Value) Writer.Error!void {
+/// a tree of base.json as json text, a number of no json as null
+pub fn value(w: *Writer, v: json.Value) Writer.Error!void {
     switch (v) {
         .nil => try w.writeAll("null"),
         .bool => |b| try w.writeAll(if (b) "true" else "false"),

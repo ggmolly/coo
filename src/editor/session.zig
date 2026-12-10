@@ -1,6 +1,7 @@
 //! an open project and its history: a gesture previews its ops, each preview replacing the last, then commits
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = std.heap.ArenaAllocator;
 const base = @import("base");
 const json = base.json;
 const doc_zig = @import("doc.zig");
@@ -12,28 +13,14 @@ const Change = apply_zig.Change;
 
 const Error = base.Error;
 
-// a copy of a set's value in the arena
-fn own(arena: Allocator, v: json.Value) Allocator.Error!json.Value {
-    return switch (v) {
-        .nil, .bool, .int, .float => v,
-        .string => |text| .{ .string = try arena.dupe(u8, text) },
-        .list => |items| list: {
-            const copy = try arena.alloc(json.Value, items.len);
-            for (items, copy) |item, *slot| slot.* = try own(arena, item);
-            break :list .{ .list = copy };
-        },
-        .map => |m| map: {
-            const keys = try arena.alloc([]const u8, m.keys.len);
-            const values = try arena.alloc(json.Value, m.values.len);
-            for (m.keys, keys) |key, *slot| slot.* = try arena.dupe(u8, key);
-            for (m.values, values) |item, *slot| slot.* = try own(arena, item);
-            break :map .{ .map = .{ .keys = keys, .values = values } };
-        },
-    };
-}
+/// ops of the history with their values, all in one arena
+const Step = struct {
+    ops: []const Op,
+    arena: Arena,
+};
 
 /// session.lua. the document's allocator is gpa. every op given is copied: the history holds ops, never copies
-/// of the document. what a call changed (changes, dirty, heard, tells) is read before the next call
+/// of the document. what a call reports (changes, dirty, heard, tells) is read before the next call
 pub const Session = struct {
     gpa: Allocator,
     doc: Doc,
@@ -42,28 +29,35 @@ pub const Session = struct {
     /// the line being edited
     line: ?Id,
     active: bool = false,
-    /// the running gesture's ops (their values in `values`) and what takes them back
-    held: std.ArrayList(Op) = .empty,
-    values: std.heap.ArenaAllocator,
+    /// the running gesture's ops, and what takes them back, each with its values
+    held: []const Op = &.{},
+    held_values: Arena,
     back: std.ArrayList(Op) = .empty,
+    back_values: Arena,
     /// the inverse ops no one keeps
     spare: std.ArrayList(Op) = .empty,
-    undone: std.ArrayList([]const Op) = .empty,
-    redone: std.ArrayList([]const Op) = .empty,
+    spare_values: Arena,
+    undone: std.ArrayList(Step) = .empty,
+    redone: std.ArrayList(Step) = .empty,
     log: std.ArrayList(Change) = .empty,
     touched: apply_zig.Dirty = .empty,
     told: ?[]const Op = null,
     /// a step taken from a pile, kept while it is told
-    spent: []const Op = &.{},
+    spent: ?Step = null,
     called: bool = false,
     loaded: bool = false,
-    /// the next preview adds to the dirty lines of the rewind before it
-    rewound: bool = false,
     sorted: std.ArrayList(Id) = .empty,
 
     /// owns the document from here, its first line the one edited
     pub fn init(gpa: Allocator, doc: Doc) Session {
-        return .{ .gpa = gpa, .doc = doc, .line = first(&doc), .values = .init(gpa) };
+        return .{
+            .gpa = gpa,
+            .doc = doc,
+            .line = first(&doc),
+            .held_values = .init(gpa),
+            .back_values = .init(gpa),
+            .spare_values = .init(gpa),
+        };
     }
 
     fn first(doc: *const Doc) ?Id {
@@ -71,8 +65,8 @@ pub const Session = struct {
     }
 
     fn forget(self: *Session) void {
-        for (self.undone.items) |done| self.gpa.free(done);
-        for (self.redone.items) |done| self.gpa.free(done);
+        for (self.undone.items) |*s| s.arena.deinit();
+        for (self.redone.items) |*s| s.arena.deinit();
         self.undone.clearRetainingCapacity();
         self.redone.clearRetainingCapacity();
     }
@@ -80,14 +74,15 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         const gpa = self.gpa;
         self.forget();
-        gpa.free(self.spent);
+        if (self.spent) |*s| s.arena.deinit();
         self.undone.deinit(gpa);
         self.redone.deinit(gpa);
         self.selection.deinit(gpa);
-        self.held.deinit(gpa);
-        self.values.deinit();
+        self.held_values.deinit();
         self.back.deinit(gpa);
+        self.back_values.deinit();
         self.spare.deinit(gpa);
+        self.spare_values.deinit();
         self.log.deinit(gpa);
         self.touched.deinit(gpa);
         self.sorted.deinit(gpa);
@@ -95,18 +90,15 @@ pub const Session = struct {
         self.* = undefined;
     }
 
-    // what the last call said is forgotten
+    // every call reports only what it did
     fn begin(self: *Session) void {
-        if (!self.rewound) {
-            self.log.clearRetainingCapacity();
-            self.touched.clearRetainingCapacity();
-        }
-        self.rewound = false;
+        self.log.clearRetainingCapacity();
+        self.touched.clearRetainingCapacity();
         self.called = false;
         self.loaded = false;
         self.told = null;
-        self.gpa.free(self.spent);
-        self.spent = &.{};
+        if (self.spent) |*s| s.arena.deinit();
+        self.spent = null;
     }
 
     fn place(self: *const Session) ?u32 {
@@ -115,9 +107,9 @@ pub const Session = struct {
     }
 
     // the line edited, gone with the ops (undone, or deleted in the browser), passes to the one at its place or the last
-    fn run(self: *Session, ops: []const Op, inv: *std.ArrayList(Op)) Error!void {
+    fn run(self: *Session, ops: []const Op, values: Allocator, inv: *std.ArrayList(Op)) Error!void {
         const at = self.place() orelse 0;
-        try apply_zig.apply(&self.doc, ops, inv, &self.touched, &self.log);
+        try apply_zig.apply(&self.doc, values, ops, inv, &self.touched, &self.log);
         if (self.place() == null) {
             const lines = self.doc.lines.items;
             self.line = if (lines.len == 0) null else lines[@min(at, lines.len - 1)].id;
@@ -126,14 +118,28 @@ pub const Session = struct {
 
     // applies ops whose inverse no one keeps
     fn drop(self: *Session, ops: []const Op) Error!void {
-        defer self.spare.clearRetainingCapacity();
-        try self.run(ops, &self.spare);
+        defer {
+            self.spare.clearRetainingCapacity();
+            _ = self.spare_values.reset(.retain_capacity);
+        }
+        try self.run(ops, self.spare_values.allocator(), &self.spare);
     }
 
     // takes the running gesture's preview back
     fn unwind(self: *Session) Error!void {
-        defer self.back.clearRetainingCapacity();
+        defer {
+            self.back.clearRetainingCapacity();
+            _ = self.back_values.reset(.retain_capacity);
+        }
         try self.drop(self.back.items);
+    }
+
+    // previews the held ops again
+    fn again(self: *Session) Error!void {
+        self.run(self.held, self.back_values.allocator(), &self.back) catch |err| {
+            self.held = &.{};
+            return err;
+        };
     }
 
     /// the ops over the document as it was before the gesture. a refused preview leaves the gesture running with
@@ -142,26 +148,16 @@ pub const Session = struct {
         self.begin();
         self.called = true;
         if (self.active) try self.unwind();
-        self.held.clearRetainingCapacity();
-        _ = self.values.reset(.retain_capacity);
-        try self.held.ensureTotalCapacity(self.gpa, ops.len);
-        for (ops) |op| {
-            var copy = op;
-            if (copy == .set) copy.set.v = try own(self.values.allocator(), op.set.v);
-            self.held.appendAssumeCapacity(copy);
-        }
+        self.held = &.{};
+        _ = self.held_values.reset(.retain_capacity);
+        self.held = try apply_zig.copy(self.held_values.allocator(), ops);
         self.active = true;
-        self.run(self.held.items, &self.back) catch |err| {
-            self.held.clearRetainingCapacity();
-            return err;
-        };
+        try self.again();
     }
 
-    /// takes the preview back, the gesture still running: what session.lua's preview(fn) does before calling fn.
-    /// the preview that follows tells the dirty lines and changes of both
+    /// takes the preview back, the gesture still running: what session.lua's preview(fn) does before calling fn
     pub fn rewind(self: *Session) Error!void {
         self.begin();
-        self.rewound = true;
         if (self.active) try self.unwind();
     }
 
@@ -182,28 +178,40 @@ pub const Session = struct {
         if (ops) |given| try self.preview(given) else self.begin();
         if (!self.active) return;
         self.active = false;
-        if (self.held.items.len == 0) return;
+        if (self.held.len == 0) return;
         try self.undone.ensureUnusedCapacity(self.gpa, 1);
-        self.undone.appendAssumeCapacity(try self.back.toOwnedSlice(self.gpa));
-        for (self.redone.items) |done| self.gpa.free(done);
+        // the step's arena is the one of the inverse's values
+        var step_arena = self.back_values;
+        const back = step_arena.allocator().dupe(Op, self.back.items) catch |err| {
+            self.back_values = step_arena;
+            return err;
+        };
+        self.back_values = .init(self.gpa);
+        self.back.clearRetainingCapacity();
+        self.undone.appendAssumeCapacity(.{ .ops = back, .arena = step_arena });
+        for (self.redone.items) |*s| s.arena.deinit();
         self.redone.clearRetainingCapacity();
-        self.told = self.held.items;
+        self.told = self.held;
     }
 
     // a step of history: its ops are applied and what takes them back joins the other pile
-    fn step(self: *Session, from: *std.ArrayList([]const Op), to: *std.ArrayList([]const Op)) Error!void {
+    fn step(self: *Session, from: *std.ArrayList(Step), to: *std.ArrayList(Step)) Error!void {
         self.begin();
         try self.stop();
         try to.ensureUnusedCapacity(self.gpa, 1);
-        const ops = from.pop() orelse return;
+        const taken = from.pop() orelse return;
         self.called = true;
-        self.run(ops, &self.spare) catch |err| {
-            from.appendAssumeCapacity(ops);
-            return err;
-        };
-        self.spent = ops;
-        self.told = ops;
-        to.appendAssumeCapacity(try self.spare.toOwnedSlice(self.gpa));
+        var arena: Arena = .init(self.gpa);
+        errdefer {
+            arena.deinit();
+            from.appendAssumeCapacity(taken);
+        }
+        defer self.spare.clearRetainingCapacity();
+        try self.run(taken.ops, arena.allocator(), &self.spare);
+        const back = try arena.allocator().dupe(Op, self.spare.items);
+        to.appendAssumeCapacity(.{ .ops = back, .arena = arena });
+        self.spent = taken;
+        self.told = taken.ops;
     }
 
     pub fn undo(self: *Session) Error!void {
@@ -229,10 +237,7 @@ pub const Session = struct {
         self.called = true;
         if (self.active) try self.unwind();
         const done = self.drop(ops);
-        if (self.active) self.run(self.held.items, &self.back) catch |err| {
-            self.held.clearRetainingCapacity();
-            return err;
-        };
+        if (self.active) try self.again();
         return done;
     }
 
@@ -263,9 +268,10 @@ pub const Session = struct {
         self.begin();
         self.forget();
         self.active = false;
-        self.held.clearRetainingCapacity();
+        self.held = &.{};
+        _ = self.held_values.reset(.retain_capacity);
         self.back.clearRetainingCapacity();
-        _ = self.values.reset(.retain_capacity);
+        _ = self.back_values.reset(.retain_capacity);
         self.selection.clearRetainingCapacity();
         self.doc.deinit();
         self.doc = doc;
@@ -278,12 +284,14 @@ pub const Session = struct {
         return self.active;
     }
 
-    /// what the last call changed, in order
+    /// what the last call alone changed, in order, rewind included: a host replays it after every call.
+    /// a load gives a single reset
     pub fn changes(self: *const Session) []const Change {
         return if (self.loaded) &[_]Change{.reset} else self.log.items;
     }
 
-    /// the lines to bake again after the last call, what session.lua gives `changed`
+    /// the lines the last call alone changed, rewind included, none after a load. session.lua's `changed` is
+    /// given the union of a rewind's and the preview's that follows
     pub fn dirty(self: *const Session) []const Id {
         return self.touched.keys();
     }

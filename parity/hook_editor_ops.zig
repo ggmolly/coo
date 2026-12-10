@@ -1,5 +1,6 @@
 //! the hooks of unit E2's parity script, added to `coo` in plua: `editor_session(text)` a session of the project,
-//! its methods the session's, each op batch as json text, and `report()` what the last call said
+//! its methods the session's, each op batch as json text, and `report()` what the last call said (with the
+//! rewind's of a preview(fn), kept in the registry by the session's address)
 const std = @import("std");
 const base = @import("base");
 const editor = @import("editor");
@@ -11,6 +12,29 @@ const NAME = "coo.editor_session";
 
 fn self(L: ?*c.lua_State) *editor.Session {
     return &(api.check(L, 1, Session, NAME).*.?);
+}
+
+// the session of a call that changes it: a rewind's report is forgotten
+fn fresh(L: ?*c.lua_State) *editor.Session {
+    const s = self(L);
+    c.lua_pushnil(L);
+    c.lua_rawsetp(L, c.LUA_REGISTRYINDEX, s);
+    return s;
+}
+
+// the list on top with the items of field i of the table at `saved` (nil for none) put before its own
+fn prepend(L: ?*c.lua_State, saved: c_int, i: c_int) void {
+    if (c.lua_type(L, saved) != c.LUA_TTABLE) return;
+    _ = c.lua_rawgeti(L, saved, i);
+    const before: c_int = @intCast(c.lua_rawlen(L, -1));
+    const after: c_int = @intCast(c.lua_rawlen(L, -2));
+    var j: c_int = 1;
+    while (j <= after) : (j += 1) {
+        _ = c.lua_rawgeti(L, -2, j);
+        c.lua_rawseti(L, -2, before + j);
+    }
+    c.lua_rotate(L, -2, 1);
+    c.lua_settop(L, -2);
 }
 
 fn raised(L: ?*c.lua_State, err: base.Error) c_int {
@@ -94,13 +118,19 @@ fn json(L: ?*c.lua_State) callconv(.c) c_int {
 
 // preview(text or fn): fn(session) gives the ops' text once the preview before is taken back
 fn preview(L: ?*c.lua_State) callconv(.c) c_int {
-    const s = self(L);
+    const s = fresh(L);
     const given = c.lua_type(L, 2) == c.LUA_TFUNCTION;
     const text = if (given) "" else api.bytes(L, 2);
     const scope = api.scope(L);
     var list: []editor.Op = &.{};
     if (given) {
         s.rewind() catch |err| return raised(L, err);
+        c.lua_createtable(L, 2, 0);
+        pushIds(L, s, s.dirty());
+        c.lua_rawseti(L, -2, 1);
+        pushChanges(L, s, s.changes());
+        c.lua_rawseti(L, -2, 2);
+        c.lua_rawsetp(L, c.LUA_REGISTRYINDEX, s);
         c.lua_pushvalue(L, 2);
         c.lua_pushvalue(L, 1);
         api.call(L, 1, 1) catch return api.rethrow(L);
@@ -111,7 +141,7 @@ fn preview(L: ?*c.lua_State) callconv(.c) c_int {
 }
 
 fn commit(L: ?*c.lua_State) callconv(.c) c_int {
-    const s = self(L);
+    const s = fresh(L);
     const text = api.optBytes(L, 2);
     const scope = api.scope(L);
     const list = if (text) |t| ops(L, s, scope, t) orelse return 0 else null;
@@ -120,7 +150,7 @@ fn commit(L: ?*c.lua_State) callconv(.c) c_int {
 }
 
 fn remote(L: ?*c.lua_State) callconv(.c) c_int {
-    const s = self(L);
+    const s = fresh(L);
     const text = api.bytes(L, 2);
     const scope = api.scope(L);
     const list = ops(L, s, scope, text) orelse return 0;
@@ -131,7 +161,7 @@ fn remote(L: ?*c.lua_State) callconv(.c) c_int {
 fn plain(comptime method: fn (*editor.Session) base.Error!void) api.Function {
     return struct {
         fn call(L: ?*c.lua_State) callconv(.c) c_int {
-            method(self(L)) catch |err| return raised(L, err);
+            method(fresh(L)) catch |err| return raised(L, err);
             return 0;
         }
     }.call;
@@ -148,7 +178,7 @@ fn asked(comptime method: fn (*const editor.Session) bool) api.Function {
 
 // select(ids, line)
 fn select(L: ?*c.lua_State) callconv(.c) c_int {
-    const s = self(L);
+    const s = fresh(L);
     c.luaL_checktype(L, 2, c.LUA_TTABLE);
     const line_text = api.optBytes(L, 3);
     const count: usize = @intCast(c.lua_rawlen(L, 2));
@@ -180,16 +210,20 @@ fn line(L: ?*c.lua_State) callconv(.c) c_int {
 fn report(L: ?*c.lua_State) callconv(.c) c_int {
     const s = self(L);
     const scope = api.scope(L);
+    _ = c.lua_rawgetp(L, c.LUA_REGISTRYINDEX, s);
+    const saved = c.lua_gettop(L);
     c.lua_pushboolean(L, @intFromBool(s.tells()));
     pushIds(L, s, s.dirty());
+    prepend(L, saved, 1);
     if (s.heard()) |heard| pushOps(L, s, scope, heard) else c.lua_pushnil(L);
     pushChanges(L, s, s.changes());
+    prepend(L, saved, 2);
     return 4;
 }
 
 // apply(text) on the document outside the session: inverse ops' text, dirty ids, changes
 fn apply(L: ?*c.lua_State) callconv(.c) c_int {
-    const s = self(L);
+    const s = fresh(L);
     const text = api.bytes(L, 2);
     const scope = api.scope(L);
     const list = ops(L, s, scope, text) orelse return 0;
@@ -198,7 +232,7 @@ fn apply(L: ?*c.lua_State) callconv(.c) c_int {
     var inv: std.ArrayList(editor.Op) = .empty;
     var dirty: editor.Dirty = .empty;
     var log: std.ArrayList(editor.Change) = .empty;
-    const done = editor.apply(&s.doc, list, &inv, &dirty, &log);
+    const done = editor.apply(&s.doc, arena, list, &inv, &dirty, &log);
     // copied to the scope before anything is pushed
     const kept = .{ arena.dupe(editor.Op, inv.items), arena.dupe(editor.Id, dirty.keys()), arena.dupe(editor.Change, log.items) };
     inv.deinit(gpa);

@@ -46,6 +46,10 @@ end
 -- the .phc of a project's text, by the old lua then the old phc.c, and by coo
 local function lua(text) return outcome(function() return old.tophc(bake.bake(json.decode(text))) end) end
 local function zig(text) return outcome(function() return coo.editor.phc(coo.editor.doc(text)) end) end
+-- the base bpm of a project as bits, by the old lua and by coo
+local function bits(f) return outcome(function() return ("%a"):format(f()) end) end
+local function luaBase(text) return bits(function() return bake.baseBpm(json.decode(text)) end) end
+local function zigBase(text) return bits(function() return coo.editor.baseBpm(coo.editor.doc(text)) end) end
 
 -- a tree by value: lua writes block areas in its hash order and %.17g, the ts and coo in the project's order and
 -- shortest (parity/DISAGREEMENTS.md)
@@ -89,7 +93,7 @@ local ids = pcall(host.list, PROJECTS) and host.list(PROJECTS) or {}
 local same, different, notes = 0, 0, {}
 for _, id in ipairs(sample(ids)) do
   local text = assert(host.read(PROJECTS .. "/" .. id .. "/project.json"))
-  local diff = blocks(id, lua(text), zig(text))
+  local diff = blocks(id, lua(text), zig(text)) or differ(id .. " baseBpm", luaBase(text), zigBase(text))
   if diff then different, notes[#notes + 1] = different + 1, diff else same = same + 1 end
 end
 report("official", same, different, 0, notes)
@@ -255,6 +259,7 @@ for round = 1, rounds do
   local diff = differ(round .. " lua cached", freshLua, cachedLua)
     or differ(round .. " zig fresh", outcome(old.tophc, freshLua), freshZig)
     or differ(round .. " zig cached", freshZig, cachedZig)
+    or differ(round .. " baseBpm", bits(function() return bake.baseBpm(p) end), bits(function() return coo.editor.baseBpm(z) end))
   if diff then different, notes[#notes + 1] = different + 1, diff else same = same + 1 end
 end
 report("cache", same, different, 0, notes)

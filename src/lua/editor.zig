@@ -21,16 +21,22 @@ const Where = editor.Where;
 const Session = editor.Session;
 
 const NATIVE = "coo.editor.doc";
-// registry keys: the weak-keyed table of each mirror's native, and the ids newId and the gestures make
+// registry keys: the weak-keyed table of each mirror's native, the ids newId and the gestures make, and the
+// metatable phigrospp.json.list gives, on every list pushed so that phigrospp.json.encode writes an empty one as []
 const DOCS = "coo.editor.docs";
 const IDS = "coo.editor.ids";
+const LIST = "coo.editor.list";
 const REGISTRY = c.LUA_REGISTRYINDEX;
 const DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz";
+// how deep a value read from lua may nest, as base.json reads it
+const DEPTH = 256;
 
 /// a document's native side: its session (with no history until session() opens it) and its bake cache
 const Native = struct {
     session: Session,
     cache: editor.Cache,
+    /// the function of a preview or commit runs: the session refuses its own calls until it returns
+    inside: bool = false,
 
     pub fn deinit(self: *Native) void {
         self.cache.deinit();
@@ -79,6 +85,25 @@ fn setBool(L: ?*State, key: [*:0]const u8, b: bool) void {
     c.lua_setfield(L, -2, key);
 }
 
+// a new list of n items, marked as phigrospp.json.list marks one
+fn newList(L: ?*State, n: usize) void {
+    c.luaL_checkstack(L, 5, null);
+    c.lua_createtable(L, @intCast(n), 0);
+    if (c.lua_getfield(L, REGISTRY, LIST) == c.LUA_TNIL) {
+        c.lua_settop(L, -2);
+        _ = c.lua_getglobal(L, "phigrospp");
+        _ = c.lua_getfield(L, -1, "json");
+        _ = c.lua_getfield(L, -1, "list");
+        c.lua_callk(L, 0, 1, 0, null);
+        _ = c.lua_getmetatable(L, -1);
+        c.lua_pushvalue(L, -1);
+        c.lua_setfield(L, REGISTRY, LIST);
+        c.lua_rotate(L, -4, 1);
+        c.lua_settop(L, -4);
+    }
+    _ = c.lua_setmetatable(L, -2);
+}
+
 fn pushValue(L: ?*State, v: json.Value) void {
     c.luaL_checkstack(L, 4, null);
     switch (v) {
@@ -88,7 +113,7 @@ fn pushValue(L: ?*State, v: json.Value) void {
         .float => |f| pushNumber(L, f),
         .string => |text| api.pushBytes(L, text),
         .list => |list| {
-            c.lua_createtable(L, @intCast(list.len), 0);
+            newList(L, list.len);
             for (list, 1..) |item, i| {
                 pushValue(L, item);
                 c.lua_rawseti(L, -2, @intCast(i));
@@ -121,7 +146,7 @@ fn fill(L: ?*State, doc: *const Doc, item: Item) void {
 }
 
 fn pushObjects(L: ?*State, doc: *const Doc, list: anytype) void {
-    c.lua_createtable(L, @intCast(list.len), 0);
+    newList(L, list.len);
     for (list, 1..) |o, i| {
         c.lua_createtable(L, 0, 7);
         fill(L, doc, switch (@TypeOf(o)) {
@@ -183,7 +208,7 @@ fn pushDoc(L: ?*State, arena: Allocator, doc: *const Doc) Fail!void {
     setNumber(L, "offset", doc.offset);
     pushObjects(L, doc, doc.bpm.items);
     c.lua_setfield(L, -2, "bpm");
-    c.lua_createtable(L, @intCast(doc.lines.items.len), 0);
+    newList(L, doc.lines.items.len);
     for (doc.lines.items, 1..) |*line, i| {
         pushLine(L, doc, line);
         c.lua_rawseti(L, -2, @intCast(i));
@@ -219,7 +244,7 @@ fn pushOp(L: ?*State, doc: *const Doc, op: Op) void {
 
 fn pushOps(L: ?*State, doc: *const Doc, ops: []const Op) void {
     c.luaL_checkstack(L, 8, null);
-    c.lua_createtable(L, @intCast(ops.len), 0);
+    newList(L, ops.len);
     for (ops, 1..) |op, i| {
         pushOp(L, doc, op);
         c.lua_rawseti(L, -2, @intCast(i));
@@ -227,7 +252,7 @@ fn pushOps(L: ?*State, doc: *const Doc, ops: []const Op) void {
 }
 
 fn pushIds(L: ?*State, doc: *const Doc, ids: []const Id) void {
-    c.lua_createtable(L, @intCast(ids.len), 0);
+    newList(L, ids.len);
     for (ids, 1..) |id, i| {
         api.pushBytes(L, doc.text(id));
         c.lua_rawseti(L, -2, @intCast(i));
@@ -353,7 +378,7 @@ const Reader = struct {
     }
 
     // any lua value of a set: a table with keys 1..n is a list (an empty one too), else a map of string keys
-    fn value(self: Reader, i: c_int) Fail!json.Value {
+    fn value(self: Reader, i: c_int, depth: u16) Fail!json.Value {
         const L = self.L;
         switch (c.lua_type(L, i)) {
             c.LUA_TNIL => return .nil,
@@ -367,7 +392,7 @@ const Reader = struct {
                 const p = c.lua_tolstring(L, i, &len);
                 return .{ .string = p[0..len] };
             },
-            c.LUA_TTABLE => {},
+            c.LUA_TTABLE => if (depth == DEPTH) return error.Malformed,
             else => return error.Malformed,
         }
         c.luaL_checkstack(L, 4, null);
@@ -379,7 +404,7 @@ const Reader = struct {
             const list = try self.arena.alloc(json.Value, n);
             for (list, 1..) |*v, k| {
                 _ = c.lua_rawgeti(L, i, @intCast(k));
-                const got = self.value(c.lua_gettop(L));
+                const got = self.value(c.lua_gettop(L), depth + 1);
                 c.lua_settop(L, -2);
                 v.* = try got;
             }
@@ -392,7 +417,7 @@ const Reader = struct {
             if (c.lua_type(L, -2) != c.LUA_TSTRING) return error.Malformed;
             var len: usize = 0;
             const key = c.lua_tolstring(L, -2, &len);
-            const got = self.value(c.lua_gettop(L));
+            const got = self.value(c.lua_gettop(L), depth + 1);
             c.lua_settop(L, -2);
             try keys.append(self.arena, key[0..len]);
             try values.append(self.arena, try got);
@@ -417,7 +442,7 @@ const Reader = struct {
         const id_ = try self.id(t, "id");
         const k = std.meta.stringToEnum(editor.Key, try string(L, t, "k")) orelse return error.Malformed;
         _ = c.lua_getfield(L, t, "v");
-        const got = self.value(c.lua_gettop(L));
+        const got = self.value(c.lua_gettop(L), 0);
         // the op table keeps the value's strings alive
         c.lua_settop(L, -2);
         return .{ .set = .{ .id = id_, .k = k, .v = try got } };
@@ -555,40 +580,61 @@ fn removeAt(L: ?*State, t: c_int, pos: i64) void {
     c.lua_rawseti(L, t, n);
 }
 
+// the kind of object a list holds, kept in limbo for a removed table
+fn kindOf(list: List) i64 {
+    return switch (list) {
+        .lines => 0,
+        .bpm => 1,
+        .notes => 2,
+        .x, .y, .rotate, .alpha, .speed => 3,
+    };
+}
+
+// whether the removed table on top held objects of the kind `list` holds
+fn sameKind(L: ?*State, limbo: c_int, list: List) bool {
+    c.lua_pushvalue(L, -1);
+    _ = c.lua_rawget(L, limbo);
+    const kind = c.lua_tointegerx(L, -1, null);
+    c.lua_settop(L, -2);
+    return kind == kindOf(list);
+}
+
 /// replays a change log on the mirror at `mirror`: lists, meta and the root keep their tables, an object its table
-/// while its id lives (a move is a remove then an insert of it). values are read from the document as it ends
+/// while its id lives in lists of one kind (a move is a remove then an insert of it). values are read from the
+/// document as it ends
 fn replay(L: ?*State, arena: Allocator, doc: *const Doc, mirror: c_int, changes: []const editor.Change) Fail!void {
     if (changes.len == 0) return;
     c.luaL_checkstack(L, 8, null);
-    // removed objects by id, for an insert of the same id
+    // removed tables by id, and their kind by table, for an insert of the same id
     c.lua_createtable(L, 0, 0);
     const limbo = c.lua_gettop(L);
-    var touched: std.AutoArrayHashMapUnmanaged(Id, void) = .empty;
     for (changes) |change| switch (change) {
         .insert => |p| {
             pushList(L, mirror, p.at);
             api.pushBytes(L, doc.text(p.id));
-            if (c.lua_rawget(L, limbo) == c.LUA_TNIL) {
+            if (c.lua_rawget(L, limbo) != c.LUA_TTABLE or !sameKind(L, limbo, p.at.list)) {
                 c.lua_settop(L, -2);
                 c.lua_createtable(L, 0, 7);
                 setText(L, "id", doc.text(p.id));
                 if (p.at.list == .lines) inline for (editor.CHILDREN) |list| {
-                    c.lua_createtable(L, 0, 0);
+                    newList(L, 0);
                     c.lua_setfield(L, -2, @tagName(list));
                 };
             }
             insertAt(L, limbo + 1, p.at.index + 1);
             c.lua_settop(L, limbo);
-            try touched.put(arena, p.id, {});
         },
         .remove => |p| {
             pushList(L, mirror, p.at);
             api.pushBytes(L, doc.text(p.id));
             removeAt(L, limbo + 1, p.at.index + 1);
+            c.lua_pushvalue(L, -1);
+            c.lua_pushinteger(L, kindOf(p.at.list));
+            c.lua_rawset(L, limbo);
             c.lua_rawset(L, limbo);
             c.lua_settop(L, limbo);
         },
-        .set => |p| try touched.put(arena, p.id, {}),
+        .set => {},
         .meta => {
             _ = c.lua_getfield(L, mirror, "meta");
             fillMeta(L, &doc.meta);
@@ -601,13 +647,22 @@ fn replay(L: ?*State, arena: Allocator, doc: *const Doc, mirror: c_int, changes:
             } else if (k == .meta) {
                 _ = c.lua_getfield(L, -1, "meta");
                 fillMeta(L, &doc.meta);
-            } else try setBlocks(L, arena, doc);
+            } else {
+                // out of memory parsing the blocks leaves the mirror's blocks as they were
+                try setBlocks(L, arena, doc);
+            }
             c.lua_settop(L, limbo);
         },
         // only Session.load logs it, after which nothing replays
         .reset => unreachable,
     };
-    for (touched.keys()) |id| {
+    // every object in place, its values are written from the document as it ends
+    for (changes) |change| {
+        const id = switch (change) {
+            .insert => |p| p.id,
+            .set => |p| p.id,
+            .remove, .meta, .root, .reset => continue,
+        };
         const w = doc.where(id) orelse continue;
         pushList(L, mirror, w);
         _ = c.lua_rawgeti(L, -1, w.index + 1);
@@ -630,7 +685,8 @@ fn apply(L: ?*State) callconv(.c) c_int {
     var dirty: editor.Dirty = .empty;
     var log: std.ArrayList(editor.Change) = .empty;
     const done = editor.apply(doc, arena, ops, &inv, &dirty, &log);
-    // copied to the scope before anything is pushed
+    // copied to the scope before anything is pushed. out of memory here leaves the document changed and its mirror
+    // as it was
     const kept = .{ arena.dupe(Op, inv.items), arena.dupe(Id, dirty.keys()), arena.dupe(editor.Change, log.items) };
     inv.deinit(doc.gpa);
     dirty.deinit(doc.gpa);
@@ -663,6 +719,10 @@ fn sessionNative(L: ?*State) ?*Native {
 
 fn gone(L: ?*State) c_int {
     return api.raise(L, "not an editor document");
+}
+
+fn reentered(L: ?*State) c_int {
+    return api.raise(L, "the session is running the function of a preview");
 }
 
 fn setLine(L: ?*State, s: *const Session) void {
@@ -703,41 +763,68 @@ fn finish(L: ?*State, n: *Native, arena: Allocator, done: base.Error!void, befor
     return 0;
 }
 
-// preview(ops), or preview(fn) where fn(doc) gives them from the document as it was before the gesture
-fn preview(L: ?*State) callconv(.c) c_int {
-    const n = sessionNative(L) orelse return gone(L);
-    c.lua_settop(L, 1);
-    const scope = api.scope(L);
-    const arena = scope.allocator();
+// session.lua's preview(fn) and commit(fn): the gesture rewound, fn(doc) gives the ops over the document as it was
+// before it. `before` gets the rewind's dirty lines
+fn given(L: ?*State, n: *Native, arena: Allocator, before: *[]const Id) Fail![]Op {
     const s = &n.session;
-    const reader: Reader = .{ .L = L, .doc = &s.doc, .arena = arena };
-    if (c.lua_type(L, 1) != c.LUA_TFUNCTION) {
-        const ops = reader.ops(1) catch |err| return fail(L, err);
-        return finish(L, n, arena, s.preview(ops), &.{});
-    }
     const rewound = s.rewind();
-    follow(L, n, arena) catch |err| return fail(L, err);
-    rewound catch |err| return fail(L, err);
-    const before = arena.dupe(Id, s.dirty()) catch return fail(L, error.OutOfMemory);
-    c.lua_pushvalue(L, 1);
-    _ = c.lua_getfield(L, up(UP_S), "doc");
-    api.call(L, 1, 1) catch return api.rethrow(L);
-    const ops = reader.ops(c.lua_gettop(L)) catch |err| return fail(L, err);
-    return finish(L, n, arena, s.preview(ops), before);
+    try follow(L, n, arena);
+    try rewound;
+    return called(L, n, arena, before) catch |err| {
+        // a running gesture keeps running with nothing previewed. an empty preview allocates nothing
+        if (s.busy()) s.preview(&.{}) catch unreachable;
+        return err;
+    };
 }
 
-fn commit(L: ?*State) callconv(.c) c_int {
+fn called(L: ?*State, n: *Native, arena: Allocator, before: *[]const Id) Fail![]Op {
+    before.* = try arena.dupe(Id, n.session.dirty());
+    c.lua_pushvalue(L, 1);
+    _ = c.lua_getfield(L, up(UP_S), "doc");
+    n.inside = true;
+    const done = api.call(L, 1, 1);
+    n.inside = false;
+    try done;
+    return (Reader{ .L = L, .doc = &n.session.doc, .arena = arena }).ops(c.lua_gettop(L));
+}
+
+// preview(ops), or preview(fn) where fn(doc) gives them
+fn preview(L: ?*State) callconv(.c) c_int {
     const n = sessionNative(L) orelse return gone(L);
+    if (n.inside) return reentered(L);
     c.lua_settop(L, 1);
     const scope = api.scope(L);
     const arena = scope.allocator();
     const s = &n.session;
+    if (c.lua_type(L, 1) == c.LUA_TFUNCTION) {
+        var before: []const Id = &.{};
+        const ops = given(L, n, arena, &before) catch |err| return fail(L, err);
+        return finish(L, n, arena, s.preview(ops), before);
+    }
+    const ops = (Reader{ .L = L, .doc = &s.doc, .arena = arena }).ops(1) catch |err| return fail(L, err);
+    return finish(L, n, arena, s.preview(ops), &.{});
+}
+
+// commit(), commit(ops) or commit(fn), as preview takes them
+fn commit(L: ?*State) callconv(.c) c_int {
+    const n = sessionNative(L) orelse return gone(L);
+    if (n.inside) return reentered(L);
+    c.lua_settop(L, 1);
+    const scope = api.scope(L);
+    const arena = scope.allocator();
+    const s = &n.session;
+    if (c.lua_type(L, 1) == c.LUA_TFUNCTION) {
+        var before: []const Id = &.{};
+        const ops = given(L, n, arena, &before) catch |err| return fail(L, err);
+        return finish(L, n, arena, s.commit(ops), before);
+    }
     const ops = if (c.lua_type(L, 1) <= c.LUA_TNIL) null else (Reader{ .L = L, .doc = &s.doc, .arena = arena }).ops(1) catch |err| return fail(L, err);
     return finish(L, n, arena, s.commit(ops), &.{});
 }
 
 fn remote(L: ?*State) callconv(.c) c_int {
     const n = sessionNative(L) orelse return gone(L);
+    if (n.inside) return reentered(L);
     c.lua_settop(L, 1);
     const scope = api.scope(L);
     const arena = scope.allocator();
@@ -750,6 +837,7 @@ fn plain(comptime method: fn (*Session) base.Error!void) api.Function {
     return struct {
         fn call(L: ?*State) callconv(.c) c_int {
             const n = sessionNative(L) orelse return gone(L);
+            if (n.inside) return reentered(L);
             c.lua_settop(L, 0);
             const scope = api.scope(L);
             return finish(L, n, scope.allocator(), method(&n.session), &.{});
@@ -770,6 +858,7 @@ fn asked(comptime method: fn (*const Session) bool) api.Function {
 // select(ids, line): the selection is a set of ids, line stays the one edited when nil
 fn select(L: ?*State) callconv(.c) c_int {
     const n = sessionNative(L) orelse return gone(L);
+    if (n.inside) return reentered(L);
     c.luaL_checktype(L, 1, c.LUA_TTABLE);
     c.lua_settop(L, 2);
     const scope = api.scope(L);
@@ -810,7 +899,7 @@ fn selected(L: ?*State) callconv(.c) c_int {
             return std.mem.lessThan(u8, a, b);
         }
     }.less);
-    c.lua_createtable(L, @intCast(ids.items.len), 0);
+    newList(L, ids.items.len);
     for (ids.items, 1..) |id, i| {
         api.pushBytes(L, id);
         c.lua_rawseti(L, -2, @intCast(i));
@@ -824,9 +913,14 @@ fn load(L: ?*State) callconv(.c) c_int {
     const ud = userdataOf(L, 1) orelse return notDoc(L, 1);
     const other = if (ud.*) |*o| o else return notDoc(L, 1);
     if (other == n) return api.raise(L, "the session holds that document");
+    if (n.inside or other.inside) return reentered(L);
     c.lua_settop(L, 1);
+    _ = c.lua_getfield(L, up(UP_S), "doc");
+    c.lua_createtable(L, 0, 0);
+    const lines = other.doc().lines.items;
+    if (lines.len > 0) api.pushBytes(L, other.doc().text(lines[0].id)) else c.lua_pushnil(L);
     const blank = Doc.init(api.gpa, "") catch return fail(L, error.OutOfMemory);
-    // no lua call until the document moved: the other native keeps an empty one to free
+    // from here nothing allocates: every key written below is already in its table (S has room for line)
     const doc = other.session.doc;
     other.session.doc = blank;
     other.session.deinit();
@@ -834,14 +928,14 @@ fn load(L: ?*State) callconv(.c) c_int {
     other.cache.deinit();
     ud.* = null;
     n.session.load(doc);
-    _ = c.lua_getfield(L, up(UP_S), "doc");
     register(L, 2, 0);
     register(L, 1, up(UP_NATIVE));
     c.lua_pushvalue(L, 1);
     c.lua_setfield(L, up(UP_S), "doc");
-    c.lua_createtable(L, 0, 0);
+    c.lua_pushvalue(L, 3);
     c.lua_setfield(L, up(UP_S), "selection");
-    setLine(L, &n.session);
+    c.lua_pushvalue(L, 4);
+    c.lua_setfield(L, up(UP_S), "line");
     return 0;
 }
 
@@ -863,6 +957,7 @@ const SESSION = [_]api.Method{
 /// session(doc, changed, heard) → the table session.lua returns, its history new
 fn session(L: ?*State) callconv(.c) c_int {
     const n = nativeOf(L, 1) orelse return notDoc(L, 1);
+    if (n.inside) return reentered(L);
     c.luaL_checktype(L, 2, c.LUA_TFUNCTION);
     c.luaL_checktype(L, 3, c.LUA_TFUNCTION);
     c.lua_settop(L, 3);
@@ -875,6 +970,7 @@ fn session(L: ?*State) callconv(.c) c_int {
     _ = c.lua_getfield(L, REGISTRY, DOCS);
     c.lua_pushvalue(L, 1);
     _ = c.lua_rawget(L, -2);
+    // room for doc, selection and line beside the functions
     c.lua_createtable(L, 0, SESSION.len + 3);
     c.lua_pushvalue(L, 1);
     c.lua_setfield(L, -2, "doc");
@@ -911,7 +1007,7 @@ fn tempo(L: ?*State) callconv(.c) c_int {
         c.lua_settop(L, 2);
     }
     const marks = editor.tempo(arena, bpm) catch return fail(L, error.OutOfMemory);
-    c.lua_createtable(L, @intCast(marks.len), 0);
+    newList(L, marks.len);
     for (marks, 1..) |m, i| {
         c.lua_createtable(L, 0, 3);
         setNumber(L, "tick", m.tick);
@@ -924,17 +1020,17 @@ fn tempo(L: ?*State) callconv(.c) c_int {
 
 // model.lua's markAt over the marks at 1: the last mark at or before v by key, else the first
 fn markAt(L: ?*State, key: [*:0]const u8, v: f64) Fail!editor.Mark {
-    var lo: i64 = 1;
-    var hi: i64 = @intCast(c.lua_rawlen(L, 1));
+    var lo: u64 = 1;
+    var hi: u64 = c.lua_rawlen(L, 1);
     if (hi == 0) return error.Malformed;
     while (lo < hi) {
-        const mid = @divFloor(lo + hi + 1, 2);
-        _ = c.lua_rawgeti(L, 1, mid);
+        const mid = lo + (hi - lo + 1) / 2;
+        _ = c.lua_rawgeti(L, 1, @intCast(mid));
         const x = number(L, -1, key);
         c.lua_settop(L, -2);
         if (try x <= v) lo = mid else hi = mid - 1;
     }
-    if (c.lua_rawgeti(L, 1, lo) != c.LUA_TTABLE) return error.Malformed;
+    if (c.lua_rawgeti(L, 1, @intCast(lo)) != c.LUA_TTABLE) return error.Malformed;
     return .{ .tick = try number(L, -1, "tick"), .sec = try number(L, -1, "sec"), .bpm = try number(L, -1, "bpm") };
 }
 
@@ -1099,18 +1195,25 @@ fn run(r: Reader, comptime g: Gesture, ids: *editor.Ids, out: *std.ArrayList(Op)
             try edit.setValueAt(doc, ids, try r.idAt(2), num(L, 3), values, out);
         },
         .remove => try edit.remove(doc, ids, try r.ids(2), out),
-        // a clip is the text copy() gives, nil or anything else pastes nothing
+        // a clip is the text copy() gives, nil or anything else pastes nothing. a nil line leaves each object on its
+        // own line, as edit.lua does: a clip of one line then goes to that line
         .paste => {
             const tick = num(L, 3);
-            const line = try r.idAt(4);
+            const into = api.optBytes(L, 4);
             const clip = try edit.readClip(r.arena, api.optBytes(L, 2) orelse return null) orelse return null;
+            if (clip.items.len == 0) return null;
+            const line = try r.doc.intern(into orelse clip.items[0].line);
             try edit.paste(doc, ids, &clip, tick, line, made, out);
         },
         .clone => try edit.clone(doc, ids, try r.ids(2), num(L, 3), made, out),
         .addLine => return try edit.addLine(doc, ids, out),
         .removeLine => try edit.removeLine(doc, ids, try r.idAt(2), out),
         // index counts from 1, as lua lists do
-        .reorder => try edit.reorder(doc, ids, try r.idAt(2), std.math.cast(usize, c.luaL_checkinteger(L, 3) - 1) orelse return error.Malformed, out),
+        .reorder => {
+            const index = std.math.cast(usize, c.luaL_checkinteger(L, 3)) orelse return error.Malformed;
+            if (index == 0) return error.Malformed;
+            try edit.reorder(doc, ids, try r.idAt(2), index - 1, out);
+        },
         .addBpm => try edit.addBpm(doc, ids, num(L, 2), num(L, 3), try option(L, 4, edit.Keep), try r.optIdAt(5), out),
         .moveBpm => try edit.moveBpm(doc, ids, try r.idAt(2), num(L, 3), try option(L, 4, edit.Keep), out),
         .setBpm => try edit.setBpm(doc, ids, try r.idAt(2), num(L, 3), try option(L, 4, edit.Keep), out),
@@ -1264,7 +1367,7 @@ fn notesIn(L: ?*State) callconv(.c) c_int {
     var names: []const []const u8 = &.{};
     const line = lineAt(L, arena, .notes, &names) catch |err| return fail(L, err);
     const ids = edit.notesIn(arena, &line, box[0], box[1], box[2], box[3]) catch return fail(L, error.OutOfMemory);
-    c.lua_createtable(L, @intCast(ids.len), 0);
+    newList(L, ids.len);
     for (ids, 1..) |id, i| {
         api.pushBytes(L, names[@backingInt(id)]);
         c.lua_rawseti(L, -2, @intCast(i));
@@ -1292,6 +1395,17 @@ fn atTick(comptime T: type, comptime function: fn (*const editor.Line, editor.Tr
 }
 
 // bake, verify, link ---------------------------------------------------------------------------------------------------
+
+/// baseBpm(doc): the bpm the bake gives every line
+fn baseBpm(L: ?*State) callconv(.c) c_int {
+    const n = nativeOf(L, 1) orelse return notDoc(L, 1);
+    const scope = api.scope(L);
+    const doc = n.doc();
+    if (doc.bpm.items.len == 0) return fail(L, error.Malformed);
+    const marks = editor.tempo(scope.allocator(), doc.bpm.items) catch return fail(L, error.OutOfMemory);
+    pushNumber(L, editor.baseBpm(marks, doc));
+    return 1;
+}
 
 /// bake(doc) → the chart's json text, bake(doc, line) → that line's object in it
 fn bake(L: ?*State) callconv(.c) c_int {
@@ -1336,7 +1450,7 @@ fn verify(L: ?*State) callconv(.c) c_int {
     const doc = n.doc();
     var diag: base.Diagnostic = .{};
     const issues = editor.verify(scope.allocator(), doc, seconds, &diag) catch |err| return api.fail(L, err, &diag);
-    c.lua_createtable(L, @intCast(issues.len), 0);
+    newList(L, issues.len);
     for (issues, 1..) |issue, i| {
         c.lua_createtable(L, 0, 4);
         setText(L, "kind", @tagName(issue.kind));
@@ -1386,7 +1500,7 @@ fn snapshot(L: ?*State) callconv(.c) c_int {
     const doc = n.doc();
     const ops = link.snapshot(arena, doc) catch return fail(L, error.OutOfMemory);
     const parts = link.cut(arena, doc, ops, limit) catch return fail(L, error.OutOfMemory);
-    c.lua_createtable(L, @intCast(parts.len), 0);
+    newList(L, parts.len);
     for (parts, 1..) |part, i| {
         pushOps(L, doc, part);
         c.lua_rawseti(L, -2, @intCast(i));
@@ -1441,10 +1555,12 @@ fn setStrings(L: ?*State, key: [*:0]const u8, names: anytype) void {
 /// - `newId()`, `round`, `tempo`, `secOf`, `tickOf`, `snap`, `gridOf`, `head`, `ease(n, t)`: as model.lua, bake.lua
 /// - every gesture of edit.zig: `(doc, …)` → ops as lua tables (`paste`, `clone` → ops, ids, `addLine` → ops, id),
 ///   `copy` → a clip as text, which `paste` takes. `notesIn`, `valueAt`, `editableAt` take a line of the mirror
-/// - `bake(doc, line)` → chart json text (of one line when given), `phc(doc)` → bytes, `verify(doc, seconds)` →
-///   issues: the bake cache lives with the document
+/// - `baseBpm(doc)`, `bake(doc, line)` → chart json text (of one line when given), `phc(doc)` → bytes,
+///   `verify(doc, seconds)` → issues: the bake cache lives with the document
 /// - `outcome(mine, theirs)`, `snapshot(doc, limit)` → parts already cut, `target(transport, now)`,
 ///   `off(transport, clock, now)`: link.zig
+///
+/// every list it gives carries the metatable of `phigrospp.json.list`, which must exist by the first call
 pub fn open(L: *c.lua_State) void {
     api.class(L, ?Native, NATIVE, &.{});
     c.lua_createtable(L, 0, 0);
@@ -1469,16 +1585,16 @@ pub fn open(L: *c.lua_State) void {
     c.lua_setfield(L, -2, "META");
 
     inline for (.{
-        .{ "doc", fromText },          .{ "empty", empty },             .{ "json", toJson },
-        .{ "apply", apply },           .{ "session", session },         .{ "newId", newId },
-        .{ "round", round },           .{ "tempo", tempo },             .{ "secOf", timed("tick", editor.secOf, true) },
-        .{ "tickOf", timed("sec", editor.tickOf, false) }, .{ "snap", snap }, .{ "gridOf", gridOf },
-        .{ "head", head },             .{ "ease", easeAt },             .{ "copy", copy },
-        .{ "readClip", readClip },     .{ "selectAll", selectAll },     .{ "bpmFits", bpmFits },
-        .{ "tapBpm", tapBpm },         .{ "notesIn", notesIn },         .{ "valueAt", atTick(f64, edit.valueAt) },
-        .{ "editableAt", atTick(bool, edit.editableAt) }, .{ "bake", bake }, .{ "phc", toPhc },
-        .{ "verify", verify },         .{ "outcome", outcome },         .{ "snapshot", snapshot },
-        .{ "target", target },         .{ "off", off },
+        .{ "doc", fromText },                              .{ "empty", empty },         .{ "json", toJson },
+        .{ "apply", apply },                               .{ "session", session },     .{ "newId", newId },
+        .{ "round", round },                               .{ "tempo", tempo },         .{ "secOf", timed("tick", editor.secOf, true) },
+        .{ "tickOf", timed("sec", editor.tickOf, false) }, .{ "snap", snap },           .{ "gridOf", gridOf },
+        .{ "head", head },                                 .{ "ease", easeAt },         .{ "copy", copy },
+        .{ "readClip", readClip },                         .{ "selectAll", selectAll }, .{ "bpmFits", bpmFits },
+        .{ "tapBpm", tapBpm },                             .{ "notesIn", notesIn },     .{ "valueAt", atTick(f64, edit.valueAt) },
+        .{ "editableAt", atTick(bool, edit.editableAt) },  .{ "bake", bake },           .{ "phc", toPhc },
+        .{ "baseBpm", baseBpm },                           .{ "verify", verify },       .{ "outcome", outcome },
+        .{ "snapshot", snapshot },                         .{ "target", target },       .{ "off", off },
     }) |entry| api.set(L, entry[0], entry[1]);
     inline for (@typeInfo(Gesture).@"enum".field_names) |name| api.set(L, name, gesture(@field(Gesture, name)));
     c.lua_settop(L, -2);

@@ -9,6 +9,7 @@ dofile("parity/stubs.lua")
 local model = require("model")
 local newSession = require("session")
 local json = phigrospp.json
+local LIST = getmetatable(json.list())
 
 local OUT = "parity/out/editor/"
 local PROJECT = "fixtures/editor/altale.json"
@@ -71,6 +72,22 @@ local function kept(before, after)
   for key, t in pairs(before) do
     if after[key] ~= nil and not rawequal(after[key], t) then return ("%q: another table"):format(key) end
   end
+end
+
+-- nil when every list of a tree coo gave carries json.list's mark (an empty one too) and no object does
+local function marked(x, path)
+  if type(x) ~= "table" then return end
+  local list = x[1] ~= nil or next(x) == nil
+  if list ~= (getmetatable(x) == LIST) then return path .. (list and ": a list without the mark" or ": an object marked") end
+  for k, v in pairs(x) do
+    local found = marked(v, path .. "." .. tostring(k))
+    if found then return found end
+  end
+end
+
+-- nil when ops coo gave go through the game's encoder and decode back as they were
+local function wire(x, path)
+  return marked(x, path) or differ(json.decode(json.encode(x)), x, path)
 end
 
 -- random ops ------------------------------------------------------------------------------------------------------
@@ -442,10 +459,11 @@ local function renamer(start)
   end
 end
 
--- a gesture previewed on both sides
+-- a gesture previewed on both sides, or committed outright as screen.lua's buttons do
 local function previewed(draw)
   local lua, extra, zig, start, zops, zextra, count
-  S.preview(function()
+  local commits = mode ~= "--fixture" and math.random(4) == 1
+  ;(commits and S.commit or S.preview)(function()
     start = made
     local call
     call, zig = draw(objects())
@@ -453,8 +471,8 @@ local function previewed(draw)
     lua = json.list(copy(lua or {}))
     return lua
   end)
-  Z.preview(function(z)
-    if not zig then return {} end
+  ;(commits and Z.commit or Z.preview)(function(z)
+    if not zig then return json.list() end
     zops, zextra, count = renamer(start)(zig(z))
     return zops
   end)
@@ -462,7 +480,7 @@ local function previewed(draw)
   if not zig then return end
   local found = count ~= made - start and ("ids: lua made %d, zig %d"):format(made - start, count)
     or differ(lua, zops, "ops") or differ(extra or false, zextra or false, "gives")
-  return found and { failed = found }
+  return found and { failed = found } or { wire = zops }
 end
 
 -- a gesture that changes nothing, on the document as it is
@@ -532,7 +550,10 @@ local function check(name, extra, before)
       or (S.canRedo() ~= Z.canRedo() and "canRedo") or (S.line ~= Z.line and "line")
       or differ(S.selected(), Z.selected(), "selected")
   end
-  found = found or differ(zdoc, final, "mirror") or kept(before, tables(zdoc))
+  found = found or differ(zdoc, final, "mirror") or kept(before, tables(zdoc)) or marked(zdoc, "mirror")
+    or wire(zheard[1] or json.list(), "heard") or extra and extra.inv and wire(extra.inv[2], "inv")
+    or extra and extra.wire and wire(extra.wire, "ops")
+    or #fixture % 50 == 0 and wire(coo.editor.snapshot(zdoc), "snapshot") or nil
   same[name], different[name] = same[name] or 0, different[name] or 0
   if found then
     different[name] = different[name] + 1
@@ -542,6 +563,16 @@ local function check(name, extra, before)
   end
   same[name] = same[name] + 1
   return true
+end
+
+-- an empty blocks list, in a mirror and in the snapshot the link sends
+do
+  local b = coo.editor.doc((text:gsub("}%s*$", ',"blocks":[]}')))
+  local parts = coo.editor.snapshot(b)
+  local found = marked(b, "mirror") or wire(parts, "snapshot")
+    or not json.encode(parts):find('"v":[]', 1, true) and "snapshot: the blocks are not written as []" or nil
+  same.wire, different.wire = found and 0 or 1, found and 1 or 0
+  if found then notes[#notes + 1] = "wire: " .. found end
 end
 
 for _ = 1, COUNT do

@@ -1,6 +1,9 @@
 -- phigrospp.editor: altale's project through a session of 20 ops, the mirror checked against literals and kept table
 -- for table, then the rest of the table once and every argument check raising once
 local E = phigrospp.editor
+-- the game's phigrospp.json.list, whose mark every list given carries
+local LIST = {}
+phigrospp.json = { list = function(t) return setmetatable(t or {}, LIST) end }
 
 local function raises(message, f, ...)
   local ok, err = pcall(f, ...)
@@ -39,11 +42,11 @@ assert(#notes == 472 and first.x == 1.85 and notes[1] == first and calls[#calls]
 S.redo()
 assert(#notes == 473 and first.x == 0.5 and #heard == 3)
 
-S.commit({
+S.commit(function() return {
   { op = "del", id = "n2" },
   { op = "set", id = "ctpw0016", k = "beat", v = 0 },
   { op = "set", id = "meta", k = "title", v = "T" },
-})
+} end)
 assert(#notes == 472 and notes[1] == first and first.beat == 0 and meta.title == "T" and doc.meta == meta)
 
 S.remote({
@@ -54,6 +57,7 @@ S.remote({
 })
 assert(#lines == 3 and lines[3].id == "L3" and lines[3].x[1].to == 1 and #lines[3].notes == 0)
 assert(doc.offset == 0.5 and type(doc.blocks) == "table" and #doc.blocks == 0 and calls[#calls].L3)
+assert(getmetatable(doc.blocks) == LIST and getmetatable(lines[3].notes) == LIST and getmetatable(doc.lines) == LIST)
 
 S.preview({
   { op = "set", id = "ctpw0016", k = "above", v = false },
@@ -70,7 +74,7 @@ local inv, dirty = E.apply(doc, {
   { op = "put", list = "bpm", v = { id = "b3", beat = 10080, bpm = 200 } },
 })
 assert(#lines == 2 and lines[2].id == "L3" and doc.bpm[2].id == "b3" and doc.bpm[3].bpm == 120 and dirty.ctpw0004)
-assert(#inv == 99 and inv[1].op == "del" and inv[1].id == "b3")
+assert(#inv == 99 and inv[1].op == "del" and inv[1].id == "b3" and getmetatable(inv) == LIST)
 
 S.commit({
   { op = "set", id = "ctpw0003", k = "z", v = 9 },
@@ -105,6 +109,7 @@ local clip = E.copy(doc, { "ctpw0016" })
 local ids
 ops, ids = E.paste(doc, clip, 0, "L3")
 assert(#ops == 1 and ids[1] == ops[1].v.id and E.readClip(clip) == clip and E.readClip("x") == nil)
+assert(#E.paste(doc, clip, 0) == 2 and E.baseBpm(doc) == 200)
 assert(table.concat(E.notesIn(doc.lines[1], 0, 0, -9, 9), " ") == "ctpw0016" and E.valueAt(doc.lines[2], "x", 315) == 1)
 assert(not E.editableAt(doc.lines[2], "x", 100) and E.bpmFits(doc, 20160) and E.tapBpm({ 0, 1, 500, 1000 }) == 120)
 assert(#E.selectAll(doc, "L3") == 1 and #E.setOffset(doc, 1) == 1 and #E.reorder(doc, "L3", 1) == 1)
@@ -133,6 +138,10 @@ raises("refused", E.apply, doc, { { op = "set", id = "meta", k = "level", v = "X
 raises("function expected", E.session, doc, print, 1)
 raises("malformed", S.preview, { { op = "put" } })
 raises("boom", S.preview, function() error("boom") end)
+raises("running the function", S.preview, function() S.cancel() end)
+local deep = {}
+deep[1] = deep
+raises("malformed", E.apply, doc, { { op = "set", id = "root", k = "blocks", v = deep } })
 raises("table expected", S.select, "x")
 raises("holds", S.load, doc)
 raises("malformed", E.secOf, {}, 1)
@@ -142,6 +151,8 @@ raises("table expected", E.move, doc, "x", 1)
 raises("malformed", E.setType, doc, {}, 300)
 raises("malformed", E.makeEvent, doc, "ctpw0003", "w", 0, 1)
 raises("malformed", E.reorder, doc, "L3", 0)
+raises("malformed", E.reorder, doc, "L3", math.mininteger)
+raises("malformed", E.baseBpm, E.empty("e"))
 raises("malformed", E.notesIn, {}, 0, 1, 0, 1)
 raises("refused", E.bake, E.empty("e"))
 raises("malformed", E.bake, doc, "nope")

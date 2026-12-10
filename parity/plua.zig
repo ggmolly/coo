@@ -97,7 +97,7 @@ pub fn main(init: std.process.Init) !void {
 
     c.lua_createtable(L, 0, 8);
     lua.open(L);
-    @import("json_echo.zig").open(L);
+    @import("hooks.zig").open(L);
     c.lua_setglobal(L, "coo");
 
     c.lua_createtable(L, 0, 4);

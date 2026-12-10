@@ -1,5 +1,5 @@
 //! lua from zig: what every binding of src/lua shares. a lua call can longjmp out of the function calling it, so
-//! zig's `defer` never runs there: a binding owns memory only through `scope`, or through a userdata with a `__gc`
+//! zig never unwinds there: a binding owns memory only through `scope`, or through a userdata with a `__gc`
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
@@ -62,7 +62,7 @@ pub fn rethrow(L: ?*State) c_int {
 }
 
 /// calls a lua function (pushed with its arguments) so that its error comes back as a zig error, the error value
-/// left on top of the stack for `rethrow` once the `defer`s ran
+/// left on top of the stack for `rethrow` once zig unwound
 pub fn call(L: ?*State, arguments: c_int, results: c_int) error{Lua}!void {
     if (c.lua_pcallk(L, arguments, results, 0, 0, null) != c.LUA_OK) return error.Lua;
 }

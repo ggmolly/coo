@@ -97,8 +97,10 @@ pub const Session = struct {
 
     // what the last call said is forgotten
     fn begin(self: *Session) void {
-        self.log.clearRetainingCapacity();
-        if (!self.rewound) self.touched.clearRetainingCapacity();
+        if (!self.rewound) {
+            self.log.clearRetainingCapacity();
+            self.touched.clearRetainingCapacity();
+        }
         self.rewound = false;
         self.called = false;
         self.loaded = false;
@@ -156,7 +158,7 @@ pub const Session = struct {
     }
 
     /// takes the preview back, the gesture still running: what session.lua's preview(fn) does before calling fn.
-    /// the preview that follows tells the dirty lines of both
+    /// the preview that follows tells the dirty lines and changes of both
     pub fn rewind(self: *Session) Error!void {
         self.begin();
         self.rewound = true;

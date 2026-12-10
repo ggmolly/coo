@@ -1,11 +1,917 @@
 //! rpe.lua's line events baked to official segments, and its `convert` that puts the whole chart together
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const base = @import("base");
+const json = base.json;
+const Value = json.Value;
 const phc = @import("phc");
 const root = @import("root.zig");
+const clock = @import("clock.zig");
+const curves = @import("curves.zig");
+const speed = @import("speed.zig");
+const notes = @import("notes.zig");
+const text = @import("text.zig");
+const extra = @import("extra.zig");
+const write = @import("write.zig");
 
-/// rpe.lua's M.convert: what root.convert forwards to
-pub fn convert(arena: std.mem.Allocator, chart: base.json.Value, pkg: *const root.Package, diag: *base.Diagnostic) base.Error!phc.Chart {
-    _ = .{ arena, chart, pkg, diag };
-    @panic("unported");
+const Ctx = clock.Ctx;
+const Error = clock.Error;
+const Clock = clock.Clock;
+const Channel = curves.Channel;
+const Layer = curves.Layer;
+const Line = curves.Line;
+const Out = write.Out;
+const Text = write.Text;
+const get = clock.get;
+const truthy = clock.truthy;
+const max = base.num.max;
+const min = base.num.min;
+const f32r = base.num.f32r;
+
+/// RPE canvas
+pub const W: f64 = 1350;
+pub const H: f64 = 900;
+/// the most a baked event is off by: px, degrees, alpha, a colour's 0 to 255 and a scale
+pub const TOL = .{ .x = @as(f64, 0.5), .y = @as(f64, 0.5), .r = @as(f64, 0.1), .a = @as(f64, 0.004), .c = @as(f64, 1), .s = @as(f64, 0.005) };
+/// every list runs from FIRST to LAST: the game crashes on an empty list or past the last end
+pub const FIRST: f64 = -999999;
+pub const LAST: f64 = 1000000000;
+
+/// the package's files as rpe.lua asks for them: has(name) is true without a package or its list of files
+pub const Has = struct {
+    files: ?*const root.Files,
+
+    pub fn has(h: Has, name: Value) bool {
+        const f = h.files orelse return true;
+        return name == .string and f.has(f.ctx, name.string);
+    }
+
+    pub fn always(h: Has) bool {
+        return h.files == null;
+    }
+};
+
+/// a linear segment from va at a to vb at b, n values each (n of its bake), with the slopes a merged run allows
+pub const Seg = struct { a: f64, b: f64, va: [4]f64, vb: [4]f64, lo: [4]f64 = @splat(0), hi: [4]f64 = @splat(0) };
+pub const Segs = struct { list: []Seg, n: usize };
+
+fn lessThan(_: void, a: f64, b: f64) bool {
+    return a < b;
 }
+
+/// linear segments following f.at(t, left) (n values) within tol, merged when collinear. a `relative` tol grows
+/// with values past 1: a scale of billions is baked within its size, not 0.005
+pub fn bake(cx: Ctx, f: anytype, n: usize, times: []f64, tol: [4]f64, relative: bool) Error!Segs {
+    const Bake = struct {
+        cx: Ctx,
+        f: @TypeOf(f),
+        n: usize,
+        tol: [4]f64,
+        relative: bool,
+        segs: std.ArrayList(Seg) = .empty,
+        budget: f64,
+
+        fn room(b: *const @This(), i: usize, v: f64) f64 {
+            return if (b.relative) b.tol[i] * max(1, @abs(v)) else b.tol[i];
+        }
+
+        // if f's values vt at t leave the line from va at a to vb at b by more than room allows
+        fn off(b: *const @This(), a: f64, bb: f64, va: [4]f64, vb: [4]f64, t: f64, vt: [4]f64) bool {
+            for (0..b.n) |i| {
+                const x = va[i];
+                const v = x + (vb[i] - x) * (t - a) / (bb - a);
+                if (@abs(vt[i] - v) > b.room(i, v)) return true;
+            }
+            return false;
+        }
+
+        fn add(b: *@This(), a: f64, bb: f64, va: [4]f64, vb: [4]f64) Error!void {
+            var fits = true;
+            if (b.segs.items.len > 0) {
+                const p = &b.segs.items[b.segs.items.len - 1];
+                for (0..b.n) |i| {
+                    const x = p.va[i];
+                    // the slopes from x passing within room / 4 of every point the run has merged, so a long run
+                    // can't drift
+                    const near = b.room(i, p.vb[i]) / 4;
+                    p.lo[i] = max(p.lo[i], (p.vb[i] - near - x) / (p.b - p.a));
+                    p.hi[i] = min(p.hi[i], (p.vb[i] + near - x) / (p.b - p.a));
+                    const slope = (vb[i] - x) / (bb - p.a);
+                    fits = fits and @abs(p.vb[i] - va[i]) <= near and p.lo[i] <= slope and slope <= p.hi[i];
+                }
+                if (fits) {
+                    p.b, p.vb = .{ bb, vb };
+                    return;
+                }
+            }
+            try b.segs.append(b.cx.arena, .{ .a = a, .b = bb, .va = va, .vb = vb, .lo = @splat(-std.math.inf(f64)), .hi = @splat(std.math.inf(f64)) });
+        }
+
+        // [a, b] with f's values at its ends and at m, its middle, halved until each part follows f. a part's
+        // middle is one of its whole's quarters, so each part costs f two calls
+        fn split(b: *@This(), a: f64, m: f64, bb: f64, va: [4]f64, vm: [4]f64, vb: [4]f64) Error!void {
+            if (bb - a > 0.002 and b.budget > 0) {
+                const p, const q = .{ (a + m) / 2, (m + bb) / 2 };
+                const vp, const vq = .{ b.f.at(p, false), b.f.at(q, false) };
+                if (b.off(a, bb, va, vb, p, vp) or b.off(a, bb, va, vb, m, vm) or b.off(a, bb, va, vb, q, vq)) {
+                    b.budget = b.budget - 1;
+                    try b.split(a, p, m, va, vp, vm);
+                    return b.split(m, q, bb, vm, vq, vb);
+                }
+            }
+            try b.add(a, bb, va, vb);
+        }
+    };
+    // numbers only: a total order but for NaN
+    std.sort.pdq(f64, times, {}, lessThan);
+    var b: Bake = .{ .cx = cx, .f = f, .n = n, .tol = tol, .relative = relative, .budget = @floatFromInt(curves.SPLITS * times.len) };
+    for (1..times.len) |i| {
+        const a, const bb = .{ times[i - 1], times[i] };
+        if (a < bb) try b.split(a, (a + bb) / 2, bb, f.at(a, false), f.at((a + bb) / 2, false), f.at(bb, true));
+    }
+    // everything holds after the last key: one with no length there jumps to its value
+    const last = times[times.len - 1];
+    const v = f.at(last, false);
+    if (b.segs.items.len == 0) {
+        const held = try cx.arena.alloc(Seg, 1);
+        held[0] = .{ .a = 0, .b = 1, .va = v, .vb = v };
+        return .{ .list = held, .n = n };
+    }
+    const p = b.segs.getLast();
+    for (0..n) |i| {
+        if (@abs(v[i] - p.vb[i]) > b.room(i, v[i])) {
+            try b.segs.append(cx.arena, .{ .a = last, .b = last, .va = v, .vb = v });
+            break;
+        }
+    }
+    return .{ .list = b.segs.items, .n = n };
+}
+
+pub fn flat(g: Seg, n: usize) bool {
+    for (0..n) |i| {
+        if (g.va[i] != g.vb[i]) return false;
+    }
+    return true;
+}
+
+/// what official() writes of each segment: rpe.lua's SEGMENT with pair(), TINT with rgb(), LISTS with numbers()
+/// of the values divided by d, MOVE with position()
+pub const Form = union(enum) { segment, tint, lists: f64, move };
+
+// segments as official() lists them: a sloped end gets a flat one to stretch
+const Stretched = struct {
+    segs: []const Seg,
+    pre: bool,
+    post: bool,
+
+    fn of(segs: Segs) Stretched {
+        return .{ .segs = segs.list, .pre = !flat(segs.list[0], segs.n), .post = !flat(segs.list[segs.list.len - 1], segs.n) };
+    }
+
+    fn len(s: Stretched) usize {
+        return s.segs.len + @intFromBool(s.pre) + @intFromBool(s.post);
+    }
+
+    fn at(s: Stretched, i: usize) Seg {
+        if (s.pre and i == 0) {
+            const first = s.segs[0];
+            return .{ .a = first.a, .b = first.a, .va = first.va, .vb = first.va };
+        }
+        const j = i - @intFromBool(s.pre);
+        if (j == s.segs.len) {
+            const last = s.segs[s.segs.len - 1];
+            return .{ .a = last.b, .b = last.b, .va = last.vb, .vb = last.vb };
+        }
+        return s.segs[j];
+    }
+};
+
+/// segments as official events, in ticks, their values through the form. a list runs from FIRST to LAST: a flat end
+/// is stretched there, a sloped one gets a flat event to stretch. this writes them, joined, into the extras
+pub fn official(o: *Out, segs: Segs, tick: f64, form: Form) Error!void {
+    const s: Stretched = .of(segs);
+    const n = s.len();
+    for (0..n) |i| {
+        const g = s.at(i);
+        if (i > 0) try o.s(",");
+        try o.s("{\"startTime\":");
+        try o.g9(if (i == 0) FIRST else g.a / tick);
+        try o.s(",\"endTime\":");
+        try o.g9(if (i == n - 1) LAST else g.b / tick);
+        switch (form) {
+            .segment => {
+                try o.s(",\"start\":");
+                try o.g9(g.va[0]);
+                try o.s(",\"end\":");
+                try o.g9(g.vb[0]);
+            },
+            .tint => {
+                try o.s(",\"start\":[");
+                try o.g9(g.va[0] / 255);
+                try o.s(",");
+                try o.g9(g.va[1] / 255);
+                try o.s(",");
+                try o.g9(g.va[2] / 255);
+                try o.s("],\"end\":[");
+                try o.g9(g.vb[0] / 255);
+                try o.s(",");
+                try o.g9(g.vb[1] / 255);
+                try o.s(",");
+                try o.g9(g.vb[2] / 255);
+                try o.s("]");
+            },
+            .lists => |d| {
+                try o.s(",\"start\":");
+                try write.numbers(o, g.va[0..segs.n], d);
+                try o.s(",\"end\":");
+                try write.numbers(o, g.vb[0..segs.n], d);
+            },
+            .move => unreachable,
+        }
+        try o.s("}");
+    }
+}
+
+/// official() into the chart's own events, read back as tophc reads the text: MOVE with position(), SEGMENT with
+/// pair()
+pub fn officialEvents(t: *Text, segs: Segs, tick: f64, comptime form: Form) Error![]phc.Event {
+    const s: Stretched = .of(segs);
+    const n = s.len();
+    const out = try t.cx.arena.alloc(phc.Event, n);
+    for (out, 0..) |*e, i| {
+        const g = s.at(i);
+        if (i > 0) t.lit(",");
+        e.* = std.mem.zeroes(phc.Event);
+        t.lit("{\"startTime\":");
+        e.start = try t.float(if (i == 0) FIRST else g.a / tick);
+        t.lit(",\"endTime\":");
+        e.end = try t.float(if (i == n - 1) LAST else g.b / tick);
+        t.lit(",\"start\":");
+        switch (form) {
+            .move => {
+                e.a = try t.float(g.va[0] / W + 0.5);
+                t.lit(",\"end\":");
+                e.b = try t.float(g.vb[0] / W + 0.5);
+                t.lit(",\"start2\":");
+                e.a2 = try t.float(g.va[1] / H + 0.5);
+                t.lit(",\"end2\":");
+                e.b2 = try t.float(g.vb[1] / H + 0.5);
+                e.shape = 1;
+            },
+            .segment => {
+                e.a = try t.float(g.va[0]);
+                t.lit(",\"end\":");
+                e.b = try t.float(g.vb[0]);
+            },
+            else => comptime unreachable,
+        }
+        t.lit("}");
+    }
+    return out;
+}
+
+pub const Span = struct { s: f64, e: f64 };
+
+/// the times a line's notes aren't drawn, from its alpha baked in 0 to 255: Phira draws none while it's below 0
+pub fn hidden(cx: Ctx, segs: Segs) Error![]Span {
+    var list: std.ArrayList(Span) = .empty;
+    const inf = std.math.inf(f64);
+    for (segs.list, 0..) |g, i| {
+        const va, const vb = .{ g.va[0], g.vb[0] };
+        if (va < 0 or vb < 0) {
+            const cut = g.a + (g.b - g.a) * va / (va - vb);
+            const s = if (va < 0) (if (i == 0) -inf else g.a) else cut;
+            const e = if (vb < 0) (if (i == segs.list.len - 1) inf else g.b) else cut;
+            if (list.items.len > 0 and list.items[list.items.len - 1].e == s) {
+                list.items[list.items.len - 1].e = e;
+            } else {
+                try list.append(cx.arena, .{ .s = s, .e = e });
+            }
+        }
+    }
+    return list.items;
+}
+
+/// SPAN of rpe.lua, the spans joined
+pub fn spans(o: *Out, list: []const Span, tick: f64) Error!void {
+    const inf = std.math.inf(f64);
+    for (list, 0..) |p, i| {
+        if (i > 0) try o.s(",");
+        try o.s("{\"startTime\":");
+        try o.g9(if (p.s == -inf) FIRST else p.s / tick);
+        try o.s(",\"endTime\":");
+        try o.g9(if (p.e == inf) LAST else p.e / tick);
+        try o.s("}");
+    }
+}
+
+// the samplers bake() follows
+const One = struct {
+    ev: *Channel,
+    run: bool,
+
+    pub fn at(s: One, t: f64, left: bool) [4]f64 {
+        return .{ if (s.run) curves.bounded(s.ev, t, left) else curves.at(s.ev, t, left), 0, 0, 0 };
+    }
+};
+
+/// each channel bounded, a value each
+pub const Each = struct {
+    list: []Channel,
+
+    pub fn at(s: Each, t: f64, left: bool) [4]f64 {
+        var v: [4]f64 = @splat(0);
+        for (s.list, 0..) |*ev, c| v[c] = curves.bounded(ev, t, left);
+        return v;
+    }
+};
+
+pub fn one(ev: *Channel, run: bool) One {
+    return .{ .ev = ev, .run = run };
+}
+
+const Fade = struct {
+    alpha: []Channel,
+    scale: ?f64,
+
+    pub fn at(s: Fade, t: f64, left: bool) [4]f64 {
+        const sum = curves.total(s.alpha, t, left);
+        return .{ if (s.scale) |k| sum * k else min(1, max(0, sum)), 0, 0, 0 };
+    }
+};
+
+// a step of a line's speed: its height gained over [a, b] by its length, and the height before it
+pub const Step = struct { a: f64, b: f64, v: f64, fp: f64 = 0 };
+
+const ZERO = [_]Seg{.{ .a = 0, .b = 1, .va = @splat(0), .vb = @splat(0) }};
+
+/// convert's lines with their moves and turns, as its turn(), place() and lineage() read them
+const Family = struct {
+    lines: []const Line,
+    xs: [][]Channel,
+    ys: [][]Channel,
+    rot: [][]Channel,
+    fathers: []?usize,
+
+    // a line's angle, its parent's added when it turns with it
+    fn turn(f: *const Family, i: usize, t: f64, left: bool) f64 {
+        const own = curves.total(f.rot[i], t, left);
+        if (truthy(get(f.lines[i].v, "rotateWithFather"))) {
+            if (f.fathers[i]) |father| return own + f.turn(father, t, left);
+        }
+        return own;
+    }
+
+    // a line's place in RPE pixels: a child moves in its parent's rotated frame
+    fn place(f: *const Family, i: usize, t: f64, left: bool) [2]f64 {
+        const x, const y = .{ curves.total(f.xs[i], t, left), curves.total(f.ys[i], t, left) };
+        const father = f.fathers[i] orelse return .{ x, y };
+        const fx, const fy = f.place(father, t, left);
+        const r = f.turn(father, t, left) * (@as(f64, std.math.pi) / 180.0);
+        const cos, const sin = .{ base.libm.cos(r), base.libm.sin(r) };
+        return .{ fx + x * cos - y * sin, fy + x * sin + y * cos };
+    }
+
+    // when a line or one above it starts or ends a move or a turn
+    fn lineage(f: *const Family, cx: Ctx, i: usize, times: *std.ArrayList(f64)) Error!void {
+        try curves.stamps(cx, f.rot[i], times);
+        try curves.stamps(cx, f.ys[i], times);
+        try curves.stamps(cx, f.xs[i], times);
+        if (f.fathers[i]) |father| try f.lineage(cx, father, times);
+    }
+};
+
+const Move = struct {
+    family: *const Family,
+    i: usize,
+
+    pub fn at(s: Move, t: f64, left: bool) [4]f64 {
+        const p = s.family.place(s.i, t, left);
+        return .{ p[0], p[1], 0, 0 };
+    }
+};
+
+const Turn = struct {
+    family: *const Family,
+    i: usize,
+
+    pub fn at(s: Turn, t: f64, left: bool) [4]f64 {
+        return .{ s.family.turn(s.i, t, left), 0, 0, 0 };
+    }
+};
+
+fn layer(cx: Ctx, holder: Value) Error!Layer {
+    var out: Layer = .{};
+    inline for (curves.TIMED, 0..) |key, i| {
+        const list = get(holder, key);
+        if (truthy(list)) out.lists[i] = try curves.timed(cx, list);
+    }
+    return out;
+}
+
+/// rpe.lua's M.convert: the chart (RPE json, decoded) as the official chart, its extras' json in `extras` (null
+/// without any). `pkg` is the .pez it came in, none when its `info` is nil: `info` its manifest, `extra` its
+/// extra.json, `files` its files, `pec` for a PEC chart, `offset` added to the chart's
+pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *base.Diagnostic) base.Error!phc.Chart {
+    const cx: Ctx = .{ .arena = arena, .diag = diag };
+    const bpmList = try curves.timed(cx, get(chart, "BPMList"));
+    const all = json.items(get(chart, "judgeLineList"));
+    const lines = try arena.alloc(Line, all.len);
+    for (all, lines) |l, *line| {
+        const own = get(l, "notes");
+        const holders = try curves.layersOf(cx, l);
+        const layers = try arena.alloc(Layer, holders.len);
+        for (holders, layers) |h, *out| out.* = try layer(cx, h);
+        line.* = .{ .v = l, .notes = if (truthy(own)) try curves.timed(cx, own) else &.{}, .layers = layers, .ext = try layer(cx, get(l, "extended")) };
+    }
+    const clk = try clock.newClock(arena, .{ .list = bpmList }, diag);
+    const marks = clk.marks;
+    var finish: f64 = 0;
+    var real = false;
+    for (lines) |*l| {
+        for (l.notes) |n| {
+            finish = max(finish, try clk.sec(get(n, "endTime"), diag));
+            real = real or !clock.is(get(n, "isFake"), 1);
+        }
+    }
+    if (!real) return diag.refuse("This chart has no notes");
+    // the game bursts a held note every half beat of its line's bpm, so lines get the song's longest-lasting bpm,
+    // which also sets the time unit notes are rounded to (1/32 beat)
+    var spent: std.AutoHashMapUnmanaged(u64, f64) = .empty;
+    const keyOf = struct {
+        fn keyOf(c: Ctx, bpm: f64) Error!u64 {
+            if (bpm != bpm) return c.malformed();
+            return @bitCast(if (bpm == 0) 0 else bpm);
+        }
+    }.keyOf;
+    for (marks, 0..) |m, i| {
+        const slot = try spent.getOrPutValue(arena, try keyOf(cx, m.bpm), 0);
+        slot.value_ptr.* = slot.value_ptr.* + max(0, (if (i + 1 < marks.len) marks[i + 1].sec else finish) - m.sec);
+    }
+    var bpm = marks[0].bpm;
+    for (marks) |m| {
+        if (spent.get(try keyOf(cx, m.bpm)).? > spent.get(try keyOf(cx, bpm)).?) bpm = m.bpm;
+    }
+    const tick = 1.875 / bpm;
+
+    // whether the package has a file the chart names, which isn't shown without it
+    const own = truthy(pkg.info);
+    const has: Has = .{ .files = if (own) pkg.files else null };
+
+    const bez = try curves.beziers(cx, lines);
+    // Phira eases an RPE chart's speed events only when the package asks, the speed itself from RPE 1.7 on and the
+    // height before
+    const info: Value = if (own) pkg.info else .nil;
+    const easedSpeed = clock.yes(get(info, "useRpe170Speed")) and !pkg.pec;
+    const meta = get(chart, "META");
+    if (meta != .map and meta != .string and meta != .list) return cx.malformed();
+    const modern = clock.version(get(meta, "RPEVersion")) >= 170;
+    // Phira's end of the chart (max_time): a second past the last note, move, turn, fade, scale or text
+    var maxTime = finish;
+    for (lines) |*l| {
+        for (l.layers) |*ly| {
+            inline for (.{ "alphaEvents", "moveXEvents", "moveYEvents", "rotateEvents" }) |key| {
+                for (ly.events(key)) |e| maxTime = max(maxTime, try clk.sec(get(e, "endTime"), diag));
+            }
+        }
+        inline for (.{ "scaleXEvents", "scaleYEvents", "textEvents" }) |key| {
+            for (l.ext.events(key)) |e| maxTime = max(maxTime, try clk.sec(get(e, "endTime"), diag));
+        }
+    }
+    maxTime = maxTime + 1;
+    var top: Out = .init(arena);
+    var effects: extra.Keys = .{};
+    if (own) if (pkg.extra) |source| {
+        var keys_arena: std.heap.ArenaAllocator = .init(arena);
+        const keys = try extra.extraKeys(.{ .arena = keys_arena.allocator(), .diag = diag }, source, tick, has, maxTime);
+        effects = .{ .effects = try arena.dupe(u8, keys.effects), .videos = try arena.dupe(u8, keys.videos) };
+    };
+
+    var cv: Convert = .{ .cx = cx, .clk = clk, .curves = &bez, .tick = tick, .maxTime = maxTime };
+    const family: Family = .{
+        .lines = lines,
+        .xs = try arena.alloc([]Channel, lines.len),
+        .ys = try arena.alloc([]Channel, lines.len),
+        .rot = try arena.alloc([]Channel, lines.len),
+        .fathers = try arena.alloc(?usize, lines.len),
+    };
+    const fathers = try arena.alloc(f64, lines.len);
+    for (lines, 0..) |*l, i| {
+        family.xs[i] = try cv.channels(l, "moveXEvents", 1);
+        family.ys[i] = try cv.channels(l, "moveYEvents", 1);
+        // RPE turns clockwise, the official format counterclockwise
+        family.rot[i] = try cv.channels(l, "rotateEvents", -1);
+        // as Phira, a line without one has none
+        fathers[i] = try cx.num(clock.either(get(l.v, "father"), .{ .int = -1 })) + 1;
+    }
+    // as Phira, a parent must be a line and no line may be its own parent's parent
+    const walked = try arena.alloc(usize, lines.len);
+    @memset(walked, std.math.maxInt(usize));
+    for (lines, 0..) |_, i| {
+        walked[i] = i;
+        var f = fathers[i];
+        while (f != 0) {
+            if (!(f >= 1 and f <= @as(f64, @floatFromInt(lines.len)) and f == @floor(f))) return diag.refuse("a line's parent isn't one of its lines");
+            const j: usize = @intFromFloat(f - 1);
+            if (walked[j] == i) return diag.refuse("its lines are their own parents");
+            walked[j] = i;
+            f = fathers[j];
+        }
+    }
+    for (fathers, family.fathers) |f, *father| father.* = if (f == 0) null else @intFromFloat(f - 1);
+
+    var ex: Out = .init(arena);
+    try ex.s("{\"lines\":[");
+    var looks: Out = .init(arena);
+    var seen: Out = .init(arena);
+    var any = false;
+    var ui = false;
+    var t: Text = .{ .cx = cx };
+    t.lit("{\"formatVersion\":3,\"offset\":");
+    var offset = try cx.num(get(meta, "offset")) / 1000;
+    if (pkg.offset) |shift| {
+        // library.lua adds it to the number its text gives, which "-inf" and "-nan" have none of
+        if (std.math.isFinite(offset)) {
+            offset = base.fmt.g9(offset) + shift;
+        } else if (std.math.signbit(offset)) return cx.malformed();
+    }
+    const chartOffset = try t.float(offset);
+    t.lit(",\"judgeLineList\":[");
+    var out: std.ArrayList(phc.Line) = .empty;
+    // what a line is made of dies with it: its memory is taken again by the next line
+    var line_arena: std.heap.ArenaAllocator = .init(arena);
+    const scratch = line_arena.allocator();
+    const lc: Ctx = .{ .arena = scratch, .diag = diag };
+    cv.cx = lc;
+    for (lines, 0..) |*l, i| {
+        _ = line_arena.reset(.retain_capacity);
+        seen.cut(0);
+        const ext = &l.ext;
+        // an image the package lacks or an empty text draws nothing, a text is only on a plain line, and a paint
+        // line (Phira's brush) only stamps while its radius is above 0
+        const tex = get(l.v, "Texture");
+        var texture: ?Value = if (truthy(tex) and !(tex == .string and std.mem.eql(u8, tex.string, "line.png"))) tex else null;
+        const lost = texture != null and !has.has(texture.?);
+        if (lost) texture = null;
+        const paints: ?[]const Value = if (texture == null and !lost) ext.list("paintEvents") else null;
+        var brush: ?Segs = if (paints) |p| try cv.extended(p, TOL.x, -1, -1) else null;
+        var positive = false;
+        if (brush) |b| for (b.list) |g| {
+            positive = positive or g.va[0] > 0 or g.vb[0] > 0;
+        };
+        if (!positive) brush = null;
+        const textEvents = ext.list("textEvents");
+        const blank = lost or paints != null and brush == null or
+            texture == null and paints == null and textEvents != null and (textEvents.?.len == 0 or !truthy(textEvents.?[0]));
+        const words: ?[]const Value = if (texture == null and !blank and paints == null) textEvents else null;
+        var tint: ?Segs = null;
+        var wide: ?Segs = null;
+        var tall: ?Segs = null;
+        if (!blank) {
+            tint = try cv.extended(ext.list("colorEvents"), TOL.c, 255, 255);
+            wide = try cv.extended(ext.list("scaleXEvents"), TOL.s, 1, null);
+            tall = try cv.extended(ext.list("scaleYEvents"), TOL.s, 1, null);
+        }
+        // a GIF's frames are read where it is drawn, its length here
+        var gif: ?f64 = null;
+        if (texture != null and ext.list("gifEvents") != null and own) if (pkg.files) |files| {
+            if (texture.? != .string) return lc.malformed();
+            gif = text.length(files.read(files.ctx, texture.?.string, scratch) orelse return lc.malformed());
+        };
+        const attach = get(l.v, "attachUI");
+        // the game can only draw a plain line, so such a line is hidden there and the extras say how it shows
+        const drawn = texture != null or words != null or brush != null or truthy(attach) or tint != null or wide != null or tall != null;
+        const alpha = try cv.channels(l, "alphaEvents", @as(f64, 1) / 255);
+        var stamped: std.ArrayList(f64) = .empty;
+        try stamped.append(scratch, 0);
+        try curves.stamps(lc, alpha, &stamped);
+        const fades = try bake(lc, Fade{ .alpha = alpha, .scale = null }, 1, try scratch.dupe(f64, stamped.items), .{ TOL.a, 0, 0, 0 }, false);
+        var hide: []const Span = try hidden(lc, try bake(lc, Fade{ .alpha = alpha, .scale = 255 }, 1, stamped.items, .{ 0.5, 0, 0, 0 }, false));
+        var shown = false;
+        for (fades.list) |g| shown = shown or !blank and (g.va[0] != 0 or g.vb[0] != 0);
+
+        // the line's speed as steps whose value is Phira's height gained over them by their length, so notes are
+        // where it puts them: one step where the speed holds, else 50 ms ones. past the end nothing moves
+        var speeds: std.ArrayList([]const Value) = .empty;
+        for (l.layers) |*ly| {
+            const list = ly.events("speedEvents");
+            if (list.len > 0 and truthy(list[0])) try speeds.append(scratch, list);
+        }
+        const heights = if (easedSpeed)
+            try speed.easedHeights(lc, speeds.items, clk, maxTime, &bez, modern)
+        else
+            try speed.legacyHeights(lc, speeds.items, clk, maxTime);
+        const sp = try steps(lc, heights, maxTime);
+        // the game reads an event's ticks and speed as floats and sums the line's scroll from them: notes are
+        // placed on the same sums, or one resting on its line sits below it by the rounding and isn't drawn
+        var fp: f64 = 0;
+        const stepTimes = try scratch.alloc([2]f64, sp.len);
+        for (sp, stepTimes) |*g, *st| {
+            const s, const e = .{ f32r(g.a / tick), f32r(g.b / tick) };
+            g.a, g.b, g.v = .{ s * tick, e * tick, f32r(g.v) };
+            g.fp, fp = .{ fp, fp + (g.b - g.a) * g.v };
+            st.* = .{ s, e };
+        }
+
+        var above: std.ArrayList(notes.Note) = .empty;
+        var below: std.ArrayList(notes.Note) = .empty;
+        var fakeAbove: std.ArrayList(notes.Note) = .empty;
+        var fakeBelow: std.ArrayList(notes.Note) = .empty;
+        for (l.notes, 1..) |n, k| {
+            const note = try notes.note(lc, n, k, clk, tick, sp, has, &seen);
+            const list = if (clock.is(get(n, "above"), 1))
+                (if (note.fake) &fakeAbove else &above)
+            else if (note.fake) &fakeBelow else &below;
+            try list.append(scratch, note);
+        }
+
+        const any_notes = above.items.len > 0 or below.items.len > 0 or fakeAbove.items.len > 0 or fakeBelow.items.len > 0;
+        if (!(any_notes or shown or truthy(attach))) continue;
+        var times: std.ArrayList(f64) = .empty;
+        try times.append(scratch, 0);
+        try family.lineage(lc, i, &times);
+        const moves = try bake(lc, Move{ .family = &family, .i = i }, 2, try scratch.dupe(f64, times.items), .{ TOL.x, TOL.y, 0, 0 }, false);
+        const turns = try bake(lc, Turn{ .family = &family, .i = i }, 1, times.items, .{ TOL.r, 0, 0, 0 }, false);
+        const incline = try cv.extended(ext.list("inclineEvents"), TOL.r, 0, 0);
+        if (out.items.len > 0) try ex.s(",");
+        try ex.s("{");
+        const more = ex.len();
+        const lookFrom = looks.len();
+        try notes.texts(above.items, &looks, lookFrom, &seen, 1);
+        try notes.texts(below.items, &looks, lookFrom, &seen, 0);
+        // Phira draws no note of a line standing for a part of the screen
+        if (truthy(attach) and any_notes) hide = &.{.{ .s = -std.math.inf(f64), .e = std.math.inf(f64) }};
+        if (fakeAbove.items.len > 0) {
+            try ex.comma(more);
+            try ex.s("\"fakeAbove\":[");
+            try notes.fakes(&ex, fakeAbove.items, &seen);
+            try ex.s("]");
+        }
+        if (fakeBelow.items.len > 0) {
+            try ex.comma(more);
+            try ex.s("\"fakeBelow\":[");
+            try notes.fakes(&ex, fakeBelow.items, &seen);
+            try ex.s("]");
+        }
+        const looked = looks.since(lookFrom);
+        if (looked.len > 0) {
+            try ex.comma(more);
+            try ex.s("\"looks\":[");
+            try ex.s(looked);
+            try ex.s("]");
+        }
+        looks.cut(lookFrom);
+        if (texture) |name| {
+            if (name != .string) return lc.malformed();
+            try ex.comma(more);
+            try ex.s("\"texture\":");
+            try ex.quote(name.string);
+        }
+        if (words) |list| {
+            try ex.comma(more);
+            try ex.s("\"text\":[");
+            try text.says(lc, &ex, list, clk, tick, &bez);
+            try ex.s("]");
+        }
+        if (brush) |segs| try add(&ex, more, "brush", segs, tick, .segment);
+        if (truthy(attach)) {
+            if (attach != .string) return lc.malformed();
+            try ex.comma(more);
+            try ex.s("\"ui\":");
+            try ex.quote(attach.string);
+        }
+        const z = get(l.v, "zOrder");
+        if (truthy(z) and !clock.is(z, 0)) {
+            try ex.comma(more);
+            try ex.s("\"z\":");
+            try ex.g9(try lc.num(z));
+        }
+        if (tint) |segs| try add(&ex, more, "color", segs, tick, .tint);
+        if (wide) |segs| try add(&ex, more, "scaleX", segs, tick, .segment);
+        if (tall) |segs| try add(&ex, more, "scaleY", segs, tick, .segment);
+        if (drawn) try add(&ex, more, "alpha", fades, tick, .segment);
+        if (hide.len > 0) {
+            try ex.comma(more);
+            try ex.s("\"hide\":[");
+            try spans(&ex, hide, tick);
+            try ex.s("]");
+        }
+        const cover = get(l.v, "isCover");
+        if (any_notes and truthy(cover) and !clock.is(cover, 1)) {
+            try ex.comma(more);
+            try ex.s("\"below\":1");
+        }
+        if (gif) |long| if (long > 0) {
+            var ev = try text.played(lc, ext.events("gifEvents"), clk, &bez, long);
+            var at: std.ArrayList(f64) = .empty;
+            try at.append(scratch, 0);
+            try curves.stamps(lc, (&ev)[0..1], &at);
+            const segs = try bake(lc, one(&ev, false), 1, at.items, .{ 0.001, 0, 0, 0 }, false);
+            try add(&ex, more, "gif", segs, tick, .segment);
+        };
+        if (incline) |segs| try add(&ex, more, "incline", segs, tick, .segment);
+        const controlFrom = ex.len();
+        try ex.comma(more);
+        try ex.s("\"control\":{");
+        const inner = ex.len();
+        inline for (CONTROLS) |c| {
+            const from = ex.len();
+            try ex.comma(inner);
+            try ex.s("\"" ++ c[2] ++ "\":");
+            if (!try text.control(lc, &ex, get(l.v, c[0]), c[1], c[3], c[4])) ex.cut(from);
+        }
+        if (ex.len() == inner) ex.cut(controlFrom) else try ex.s("}");
+        any = any or ex.len() != more;
+        ui = ui or truthy(attach);
+        try ex.s("}");
+
+        if (out.items.len > 0) t.lit(",");
+        try out.append(arena, try cv.line(&t, bpm, above.items, below.items, sp, stepTimes, moves, turns, if (drawn or blank) .{ .list = @constCast(&ZERO), .n = 1 } else fades));
+    }
+    t.lit("]}");
+    var items: u64 = out.items.len;
+    for (out.items) |ln| items += ln.speed.len + ln.above.len + ln.below.len + ln.move.len + ln.rotate.len + ln.alpha.len;
+    if (items > phc.MAX_COUNT) return diag.refusef(arena, "bad chart json at byte {d}", .{t.pos});
+
+    // the chart's own keys: its extra.json's, then its manifest's when they aren't Phira's defaults
+    if (effects.effects.len > 0) {
+        try top.s(",\"effects\":[");
+        try top.s(effects.effects);
+        try top.s("]");
+    }
+    if (effects.videos.len > 0) {
+        try top.s(",\"videos\":[");
+        try top.s(effects.videos);
+        try top.s("]");
+    }
+    const dim = clock.number(get(info, "backgroundDim")) orelse 0.6;
+    if (dim != 0.6) {
+        try top.s(",\"dim\":");
+        try top.g9(dim);
+    }
+    const ratio = @as(f64, 16) / 9;
+    const aspect = clock.number(get(info, "aspectRatio")) orelse ratio;
+    const forced = clock.yes(get(info, "forceAspectRatio"));
+    if (forced or aspect < ratio - 1e-4) {
+        try top.s(",\"aspect\":");
+        try top.g9(aspect);
+    }
+    if (forced) try top.s(",\"forceAspect\":1");
+    if (ui and clock.yes(get(info, "useAttachUiFix"))) try top.s(",\"uiFix\":1");
+    var extras: ?[]const u8 = null;
+    if (any or top.len() > 0) {
+        try ex.s("]");
+        try ex.s(top.since(0));
+        try ex.s("}");
+        extras = ex.since(0);
+    }
+    return .{ .version = 3, .shape = 0, .notes = 0, .offset = chartOffset, .lines = out.items, .blocks = null, .extras = extras };
+}
+
+/// a line's control lists (posControl...) as { list, value key, extras key, tol, relative }
+const CONTROLS = .{
+    .{ "alphaControl", "alpha", "alpha", TOL.a, false },
+    .{ "sizeControl", "size", "size", TOL.s, true },
+    .{ "posControl", "pos", "x", TOL.s, true },
+    .{ "yControl", "y", "speed", TOL.s, true },
+};
+
+// add(key, "[" .. official(segs, tick, form) .. "]")
+fn add(ex: *Out, more: usize, comptime key: []const u8, segs: Segs, tick: f64, form: Form) Error!void {
+    try ex.comma(more);
+    try ex.s("\"" ++ key ++ "\":[");
+    try official(ex, segs, tick, form);
+    try ex.s("]");
+}
+
+/// the steps of a line's speed, from the heights its speed events give
+fn steps(cx: Ctx, heights: []Channel, maxTime: f64) Error![]Step {
+    var bounds: std.ArrayList(f64) = .empty;
+    try bounds.appendSlice(cx.arena, &.{ 0, maxTime });
+    for (heights) |ev| {
+        for (ev.keys) |k| {
+            if (k.t < maxTime) try bounds.append(cx.arena, k.t);
+        }
+    }
+    std.sort.pdq(f64, bounds.items, {}, lessThan);
+    var sp: std.ArrayList(Step) = .empty;
+    const Steps = struct {
+        fn height(all: []Channel, t: f64, left: bool) f64 {
+            var sum: f64 = 0;
+            for (all) |*ev| sum = sum + curves.at(ev, t, left);
+            return sum;
+        }
+
+        fn step(c: Ctx, all: []Channel, list: *std.ArrayList(Step), a: f64, b: f64) Error!void {
+            const v = (height(all, b, true) - height(all, a, false)) / (b - a);
+            if (list.items.len > 0 and list.items[list.items.len - 1].v == v) {
+                list.items[list.items.len - 1].b = b;
+            } else {
+                try list.append(c.arena, .{ .a = a, .b = b, .v = v });
+            }
+        }
+    };
+    const b_ = bounds.items;
+    var budget: f64 = @floatFromInt(curves.SPLITS * b_.len);
+    for (1..b_.len) |k| {
+        const a, const b = .{ b_[k - 1], b_[k] };
+        var steady = true;
+        for (heights) |*ev| {
+            const j = curves.cursor(ev, (a + b) / 2, false);
+            const y = ev.keys[j].y;
+            steady = steady and (j + 1 >= ev.keys.len or y == null or y.?.linear());
+        }
+        const n: f64 = if (steady) 1 else min(@ceil((b - a) / 0.05), max(1, budget));
+        budget = budget - n;
+        var j: f64 = 0;
+        const last: f64 = if (a < b) n - 1 else -1;
+        while (j <= last) : (j += 1) try Steps.step(cx, heights, &sp, a + (b - a) * j / n, a + (b - a) * (j + 1) / n);
+    }
+    try Steps.step(cx, heights, &sp, maxTime, maxTime + 1000);
+    return sp.items;
+}
+
+/// how far the line has scrolled at t: the steps before t's summed, then what its own adds
+pub fn floor(sp: []const Step, t: f64) f64 {
+    var lo: usize = 0;
+    var hi: usize = sp.len - 1;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (t <= sp[mid].b) hi = mid else lo = mid + 1;
+    }
+    const g = sp[lo];
+    return g.fp + (min(t, g.b) - g.a) * g.v;
+}
+
+/// what convert's local functions share
+const Convert = struct {
+    cx: Ctx,
+    clk: Clock,
+    curves: *const curves.Curves,
+    tick: f64,
+    maxTime: f64,
+
+    /// a line's event lists of one kind, one per layer that has some
+    fn channels(cv: *Convert, l: *const Line, comptime key: []const u8, scale: f64) Error![]Channel {
+        var out: std.ArrayList(Channel) = .empty;
+        for (l.layers) |*ly| {
+            const events = ly.events(key);
+            if (events.len > 0 and truthy(events[0])) try out.append(cv.cx.arena, try curves.channel(f64, cv.cx, events, cv.clk, scale, cv.curves, null, null));
+        }
+        return out.items;
+    }
+
+    /// an extended event list as baked segments, null when it never leaves `rest`: a scale (rest 1), an angle (0) or
+    /// a colour's three values (255). `lead` is held from 0 to the first event
+    fn extended(cv: *Convert, events: ?[]const Value, tol: f64, rest: f64, lead: ?f64) Error!?Segs {
+        const list = events orelse return null;
+        if (list.len == 0 or !truthy(list[0])) return null;
+        const start = get(list[0], "start");
+        const parts: usize = if (start == .map or start == .list) 3 else 1;
+        const chans = try cv.cx.arena.alloc(Channel, parts);
+        for (chans, 1..) |*c, k| c.* = try curves.channel(f64, cv.cx, list, cv.clk, 1, cv.curves, lead, if (parts == 3) k else null);
+        var times: std.ArrayList(f64) = .empty;
+        try times.append(cv.cx.arena, 0);
+        try curves.stamps(cv.cx, chans, &times);
+        const segs = try bake(cv.cx, Each{ .list = chans }, parts, times.items, .{ tol, tol, tol, 0 }, rest == 1);
+        for (segs.list) |g| {
+            for (0..parts) |c| {
+                if (g.va[c] != rest or g.vb[c] != rest) return segs;
+            }
+        }
+        return null;
+    }
+
+    /// LINE of rpe.lua as tophc reads it
+    fn line(cv: *Convert, t: *Text, bpm: f64, above: []const notes.Note, below: []const notes.Note, sp: []const Step, at: []const [2]f64, moves: Segs, turns: Segs, alpha: Segs) Error!phc.Line {
+        var l: phc.Line = .{ .bpm = 0, .counted = false, .counts = .{ 0, 0, 0 }, .speed = &.{}, .above = &.{}, .below = &.{}, .move = &.{}, .rotate = &.{}, .alpha = &.{} };
+        t.lit("{\"bpm\":");
+        l.bpm = try t.float(bpm);
+        t.lit(",\"notesAbove\":[");
+        l.above = try notes.emit(t, above);
+        t.lit("],\"notesBelow\":[");
+        l.below = try notes.emit(t, below);
+        t.lit("],\"speedEvents\":[");
+        const speeds = try t.cx.arena.alloc(phc.Event, sp.len);
+        for (sp, at, speeds, 0..) |g, se, *e, k| {
+            if (k > 0) t.lit(",");
+            e.* = std.mem.zeroes(phc.Event);
+            t.lit("{\"startTime\":");
+            e.start = try t.float(se[0]);
+            t.lit(",\"endTime\":");
+            e.end = try t.float(if (k == sp.len - 1) LAST else se[1]);
+            t.lit(",\"value\":");
+            e.a = try t.float(g.v);
+            t.lit("}");
+        }
+        l.speed = speeds;
+        t.lit("],\"judgeLineMoveEvents\":[");
+        l.move = try officialEvents(t, moves, cv.tick, .move);
+        t.lit("],\"judgeLineRotateEvents\":[");
+        l.rotate = try officialEvents(t, turns, cv.tick, .segment);
+        t.lit("],\"judgeLineDisappearEvents\":[");
+        l.alpha = try officialEvents(t, alpha, cv.tick, .segment);
+        t.lit("]}");
+        return l;
+    }
+};

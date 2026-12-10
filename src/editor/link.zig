@@ -266,7 +266,7 @@ test "outcome is link.lua's for 6 x 6 haves, a snapshot applied to an empty proj
     defer inv.deinit(gpa);
     var dirty: apply.Dirty = .empty;
     defer dirty.deinit(gpa);
-    try apply.apply(&copy, try apply.readOps(arena.allocator(), &copy, text.written(), &diag), &inv, &dirty, null);
+    try apply.apply(&copy, arena.allocator(), try apply.readOps(arena.allocator(), &copy, text.written(), &diag), &inv, &dirty, null);
     var want: std.Io.Writer.Allocating = .init(arena.allocator());
     var got: std.Io.Writer.Allocating = .init(arena.allocator());
     try write(&doc, &want.writer);

@@ -219,6 +219,14 @@ run("seeded", names("../web/data/replays"), false, false)
 run("plays", plays, false, true)
 check("version 8", "v8", dressed(), true)
 
+-- headers whose fields replayfile.lua takes as they are given: rec:encode writes what file.encode writes
+for k, given in ipairs({ { mods = "0", seed = 1234 } }) do
+  local h, list, events = file.decode(smallest[5])
+  for key, value in pairs(given) do h[key] = value end
+  local found = bytes(file.encode(h, list, events), record(list, events):encode(h))
+  count("header cases", found and "different" or "same", "case" .. k, found)
+end
+
 for _, class in ipairs(order) do
   local c = counts[class]
   print(("%s: %d same, %d different, %d skipped"):format(class, c.same, c.different, c.skipped))

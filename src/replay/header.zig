@@ -87,9 +87,9 @@ pub fn read(arena: Allocator, data: []const u8, diag: *Diagnostic) Error!struct 
 
 const TOO_LONG = "string length does not fit in given size";
 
-/// appends the header as its oldest version. a text too long for its length is refused as string.pack does
-pub fn write(gpa: Allocator, h: *const Header, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {
-    const written = oldest(h);
+/// appends the header as version `written` (`oldest(h)`, or what `gather` picked). a text too long for its length is
+/// refused as string.pack does
+pub fn write(gpa: Allocator, h: *const Header, written: u8, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {
     try out.appendSlice(gpa, MAGIC);
     inline for (NAMES, 0..) |name, i| if (i < count(written)) {
         const value = if (i == 0) written else @field(h, name);

@@ -125,7 +125,7 @@ export fn coo_replay_encode(header_ptr: u32, header_len: u32, frames_ptr: u32, f
     // a byte js wrote is not a bool
     for (frames) |*frame| frame.still = false;
     var out: std.ArrayList(u8) = .empty;
-    replay.encode(arena, &.{ .header = head, .frames = frames, .touches = touches, .clocks = null, .events = &.{} }, &out, &diag) catch |err|
+    replay.encodeAs(arena, &.{ .header = head, .frames = frames, .touches = touches, .clocks = null, .events = &.{} }, head.version, &out, &diag) catch |err|
         return abi.fail(err, &diag);
     abi.out(0, out.items);
     return 0;

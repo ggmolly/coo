@@ -105,7 +105,12 @@ fn mark(all: []Frame, events: []const Event) void {
 /// appends the replay, written as the highest of versions 6, 7, 8 whose added field is set, else 5. without
 /// clocks, a zero residual for every clock value and focus = 1. `out` is left as it was when refused
 pub fn encode(gpa: Allocator, replay: *const Replay, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {
-    return write(gpa, &replay.header, &.{
+    return encodeAs(gpa, replay, headers.oldest(&replay.header), out, diag);
+}
+
+/// `encode` written as `version`, the one `headers.gather` picked for a header it gave
+pub fn encodeAs(gpa: Allocator, replay: *const Replay, version: u8, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {
+    return write(gpa, &replay.header, version, &.{
         .frames = replay.frames,
         .touches = replay.touches,
         .clocks = replay.clocks,
@@ -113,10 +118,10 @@ pub fn encode(gpa: Allocator, replay: *const Replay, out: *std.ArrayList(u8), di
     }, out, diag);
 }
 
-fn write(gpa: Allocator, head: *const Header, source: *const frames.Source, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {
+fn write(gpa: Allocator, head: *const Header, version: u8, source: *const frames.Source, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {
     const start = out.items.len;
     errdefer out.shrinkRetainingCapacity(start);
-    try headers.write(gpa, head, out, diag);
+    try headers.write(gpa, head, version, out, diag);
     try frames.write(gpa, source, out, diag);
 }
 
@@ -161,9 +166,10 @@ pub const Recorder = struct {
         try self.events.append(self.gpa, .{ .mono = mono, .frame = @intCast(self.frames.items.len), .kind = kind });
     }
 
-    /// appends the whole replay to `out`, which grows with the recorder's allocator
+    /// appends the whole replay to `out`, which grows with the recorder's allocator. `head` is one
+    /// `headers.gather` gave, written as its `version`
     pub fn encode(self: *const Recorder, head: *const Header, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {
-        return write(self.gpa, head, &.{
+        return write(self.gpa, head, head.version, &.{
             .frames = self.frames.items,
             .touches = self.touches.items,
             .clocks = self.clocks.items,
@@ -171,8 +177,8 @@ pub const Recorder = struct {
         }, out, diag);
     }
 
-    /// the frames after the first `from` with their events moved, a whole file coded from fresh models.
-    /// false when there is none
+    /// the frames after the first `from` with their events moved, a whole file coded from fresh models, `head`
+    /// written as `encode` writes it. false when there is none
     pub fn chunk(self: *const Recorder, head: *const Header, from: u32, out: *std.ArrayList(u8), diag: *Diagnostic) Error!bool {
         const total = self.frames.items.len;
         if (total <= from) return false;
@@ -182,7 +188,7 @@ pub const Recorder = struct {
         while (first < events.len and events[first].frame < from) first += 1;
         var last = first;
         while (last < events.len and events[last].frame < total) last += 1;
-        try write(self.gpa, head, &.{
+        try write(self.gpa, head, head.version, &.{
             .frames = self.frames.items[from..],
             .touches = self.touches.items,
             .clocks = self.clocks.items[from..],

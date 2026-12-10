@@ -56,6 +56,11 @@ for (const [i, mods] of subsets.entries()) {
   if (i % 103 === 0) rows.push({ mods, challenge: i % 2, valid: old.validMods(mods, i % 2), ...want });
 }
 
+// totalOf of the integer scores the game gives and of numbers it never does
+for (const mods of subsets)
+  for (const score of [0, 1, 999999, 1000000, 654321, 1.9, -1, -1.5, 2 ** 53, 2 ** 64, NaN, Infinity, -Infinity, -0])
+    check("totalOf", `${mods}.${score}`, differ(old.totalOf(score, mods), coo.totalOf(score, mods), `totalOf(${score}, ${mods})`));
+
 const { HD, FL } = old.Mod;
 for (const mods of [0, HD, FL, HD | FL])
   for (const combo of [0, 99, 100, 199, 200, 1000])

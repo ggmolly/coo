@@ -22,10 +22,13 @@ export fn coo_rules_multiplier(mods: u32) f64 {
     return rules.multiplier(mods);
 }
 
-/// totalOf: an integer score in, an integer out
+/// totalOf: modifiers.ts's float formula, so any number gives the old site's answer
 export fn coo_rules_total(score: f64, mods: u32) f64 {
-    const integer: i64 = @trunc(score);
-    return @floatFromInt(rules.total(integer, mods));
+    const r = rules.ratio(mods);
+    const den: f64 = @floatFromInt(r[1]);
+    const scaled = score * @as(f64, @floatFromInt(r[0])) + den / 2;
+    // js's % keeps the dividend's sign, as @rem does
+    return (scaled - @rem(scaled, den)) / den;
 }
 
 /// windowsOf, one at a time: i is 0 perfect, 1 good, 2 bad

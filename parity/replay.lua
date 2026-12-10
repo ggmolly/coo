@@ -1,0 +1,226 @@
+-- replay against replayfile.lua, from coo/: zig-out/bin/plua parity/replay.lua [--sample|--all|--fixtures]
+-- the uploads of ../replay-analysis/replays (their 96 signed bytes cut), the seeded ones of ../web/data/replays and
+-- the device plays under ../saves, plus one version 8 file the old encoder makes of a device play:
+--   decode  coo.replayfile.decode gives the tables of the old decode (floats by bits, strings by bytes)
+--   encode  the decoded frames pushed into a recorder encode to the file's bytes (a file the old encoder does not
+--           give back either is skipped and listed). a seeded file, which the site wrote, decodes the same again
+--   chunk   rec:chunk(header, n) at 3 places and past the end is what the old phigrospp.replay.chunk logic builds
+-- --fixtures writes fixtures/replay/v{5,6,7,8}.pigeon and their goldens as the old decode reads them
+
+dofile("parity/stubs.lua")
+require("replayfile")
+local file, new = phigrospp.replayfile, coo.replayfile
+
+local OUT, FIXTURES = "parity/out/replay/", "fixtures/replay/"
+local SIGNED = 96
+local mode = arg[1] or "--sample"
+
+local function bits(n) return string.pack("n", n) end
+
+-- nil when a and b are the same tree, else where they first differ
+local function differ(a, b, path)
+  if type(a) ~= type(b) then return path .. ": " .. type(a) .. " against " .. type(b) end
+  if type(a) == "number" then
+    if math.type(a) ~= math.type(b) or bits(a) ~= bits(b) then
+      return ("%s: %s %s against %s %s"):format(path, math.type(a), ("%a"):format(a), math.type(b), ("%a"):format(b))
+    end
+  elseif type(a) ~= "table" then
+    if a ~= b then return ("%s: %q against %q"):format(path, tostring(a), tostring(b)) end
+  else
+    for key, value in pairs(a) do
+      local found = differ(value, b[key], path .. "." .. tostring(key))
+      if found then return found end
+    end
+    for key in pairs(b) do
+      if a[key] == nil then return path .. "." .. tostring(key) .. ": only in zig" end
+    end
+  end
+end
+
+-- where two strings first differ
+local function bytes(a, b)
+  if a == b then return nil end
+  if type(a) ~= "string" or type(b) ~= "string" then return ("lua %s, zig %s"):format(tostring(a):sub(1, 80), tostring(b):sub(1, 80)) end
+  for i = 1, math.min(#a, #b) do
+    if a:byte(i) ~= b:byte(i) then return ("byte %d of %d against %d"):format(i, #a, #b) end
+  end
+  return ("%d bytes against %d"):format(#a, #b)
+end
+
+-- a recorder fed what a play of these frames and events feeds it
+local function record(list, events)
+  local rec, e = new.recorder(), 1
+  local function happen()
+    while events[e] and events[e].frame == rec:count() do
+      rec:event(events[e].kind == "pause" and 1 or 2, events[e].mono)
+      e = e + 1
+    end
+  end
+  for _, f in ipairs(list) do
+    happen()
+    rec:push(f.t, f.dt, f.touches, f.udt, f.scale, f.real, f.music, f.mono, f.dsp, f.focus)
+  end
+  happen()
+  return rec
+end
+
+-- phigrospp.replay.chunk of ../mod/phigrospp/lua/replay.lua, the header given
+local function oldChunk(h, recorded, events, from)
+  if #recorded <= from then return nil end
+  local moved = {}
+  for _, e in ipairs(events) do
+    if e.frame >= from and e.frame < #recorded then moved[#moved + 1] = { kind = e.kind, frame = e.frame - from, mono = e.mono } end
+  end
+  return file.encode(h, table.move(recorded, from + 1, #recorded, 1, {}), moved)
+end
+
+local counts, order, failed = {}, {}, false
+local function count(class, result, name, what)
+  if not counts[class] then
+    counts[class] = { same = 0, different = 0, skipped = 0 }
+    order[#order + 1] = class
+  end
+  counts[class][result] = counts[class][result] + 1
+  if result ~= "same" then host.write(("%s%s.%s.txt"):format(OUT, name, (class:gsub("^.* ", ""))), what .. "\n") end
+  failed = failed or result == "different"
+end
+
+-- the three checks on one file's bytes. `game` when the game's encoder wrote it
+local function check(class, name, data, game)
+  local ok, h, list, events = pcall(file.decode, data)
+  local zok, zh, zlist, zevents = pcall(new.decode, data)
+  local found
+  if ok ~= zok then
+    found = ("lua %s, zig %s"):format(ok and "reads it" or "raises " .. tostring(h), zok and "reads it" or "raises " .. tostring(zh))
+  elseif ok then
+    found = differ(h, zh, "header") or differ(list, zlist, "frames") or differ(events, zevents, "events") or
+      differ(h, new.header(data), "header alone") or
+      (new.current(data) ~= file.current(data) and "current") or nil
+  end
+  count(class .. " decode", found and "different" or "same", name, found)
+  if found or not ok then return end
+
+  local rec = record(list, events)
+  local again = rec:encode(h)
+  if game then
+    found = bytes(data, again)
+    if found and file.encode(h, list, events) ~= data then
+      count(class .. " encode", "skipped", name, "the old encoder does not give the file back: " .. found)
+    else
+      count(class .. " encode", found and "different" or "same", name, found)
+    end
+  else
+    local h2, list2, events2 = new.decode(again)
+    h.version = h2.version -- written as the oldest version that says it all
+    found = differ(h, h2, "header") or differ(list, list2, "frames") or differ(events, events2, "events")
+    count(class .. " encode", found and "different" or "same", name, found)
+  end
+
+  found = nil
+  for _, from in ipairs({ #list // 2, #list * 9 // 10, #list - 1, #list }) do
+    found = found or bytes(oldChunk(h, list, events, from), rec:chunk(h, from))
+    if found then found = ("from %d: %s"):format(from, found) break end
+  end
+  count(class .. " chunk", found and "different" or "same", name, found)
+end
+
+-- every .pigeon under dir, sorted
+local function walk(dir, into)
+  for _, name in ipairs(host.list(dir)) do
+    local path = dir .. "/" .. name
+    if name:find("%.pigeon$") then
+      into[#into + 1] = path
+    elseif pcall(host.list, path) then
+      walk(path, into)
+    end
+  end
+  return into
+end
+
+-- every 20th file, 20 at least
+local function sample(paths)
+  if mode == "--all" then return paths end
+  local step, picked = math.max(1, math.min(20, #paths // 20)), {}
+  for i = 1, #paths, step do picked[#picked + 1] = paths[i] end
+  return picked
+end
+
+local plays = walk("../saves", {})
+
+-- the smallest device play of each version, and the first of them with a skin: the version 8 file
+local smallest = {}
+for _, path in ipairs(plays) do
+  local data = host.read(path)
+  local version = data:byte(7)
+  if not smallest[version] or #data < #smallest[version] then smallest[version] = data end
+end
+local function dressed()
+  local h, list, events = file.decode(smallest[7])
+  h.skin = "test"
+  return file.encode(h, list, events)
+end
+
+if mode == "--fixtures" then
+  local function text(s)
+    return '"' .. s:gsub('[%c"\\]', function(ch) return ("\\u%04x"):format(ch:byte()) end) .. '"'
+  end
+  local function f32(x) return (string.unpack("<I4", string.pack("<f", x))) end
+  -- the golden of a file: every float as its bits and every position in 1/1024 pixels, so all numbers are integers.
+  -- frame: t, dt, udt, scale, real, music, mono, dsp, focus, still, then id, phase, x, y of each touch
+  local function golden(data)
+    local h, list, events = file.decode(data)
+    local out = {}
+    for key, value in pairs(h) do
+      if math.type(value) == "float" then
+        value = key == "refresh" and string.unpack("<i8", string.pack("<d", value)) or f32(value)
+      end
+      out[#out + 1] = ("%s:%s"):format(text(key), type(value) == "string" and text(value) or ("%d"):format(value))
+    end
+    table.sort(out)
+    local frames = {}
+    for k, f in ipairs(list) do
+      local row = { f32(f.t), f32(f.dt), f32(f.udt), f32(f.scale), f32(f.real), f32(f.music), f.mono, f.dsp,
+        f.focus and 1 or 0, f.still and 1 or 0 }
+      for _, touch in ipairs(f.touches) do
+        table.move({ touch.id, touch.phase, math.tointeger(touch.x * 1024), math.tointeger(touch.y * 1024) }, 1, 4, #row + 1, row)
+      end
+      frames[k] = "[" .. table.concat(row, ",") .. "]"
+    end
+    local happened = {}
+    for k, e in ipairs(events) do happened[k] = ("[%d,%d,%d]"):format(e.kind == "pause" and 1 or 2, e.frame, e.mono) end
+    return ('{"header":{%s},\n"frames":[\n%s],\n"events":[%s]}\n'):format(table.concat(out, ","), table.concat(frames, ",\n"),
+      table.concat(happened, ","))
+  end
+  smallest[8] = dressed()
+  for version = 5, 8 do
+    host.write(("%sv%d.pigeon"):format(FIXTURES, version), smallest[version])
+    host.write(("%sv%d.json"):format(FIXTURES, version), golden(smallest[version]))
+  end
+  os.exit(0)
+end
+
+local function names(dir)
+  local paths = {}
+  for _, name in ipairs(host.list(dir)) do
+    if name:find("%.pigeon$") then paths[#paths + 1] = dir .. "/" .. name end
+  end
+  return paths
+end
+
+local function run(class, paths, cut, game)
+  for _, path in ipairs(sample(paths)) do
+    local data = host.read(path)
+    check(class, (path:gsub("^%.%./", ""):gsub("/", "_")), cut and data:sub(1, -SIGNED - 1) or data, game)
+  end
+end
+
+run("uploads", names("../replay-analysis/replays"), true, true)
+run("seeded", names("../web/data/replays"), false, false)
+run("plays", plays, false, true)
+check("version 8", "v8", dressed(), true)
+
+for _, class in ipairs(order) do
+  local c = counts[class]
+  print(("%s: %d same, %d different, %d skipped"):format(class, c.same, c.different, c.skipped))
+end
+os.exit(failed and 1 or 0)

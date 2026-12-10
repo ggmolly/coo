@@ -1,3 +1,5 @@
+import { bytes, call, reset, slot, string, text } from "./wasm";
+
 // a replay (the "PIGEON" file) is a header and range coded frames. uploaded, it ends with the player's public key
 // and an ed25519 signature of its version's domain and everything before
 export const replayDomain = (version: number) => `phigros++ replay v${version}\0`;
@@ -81,17 +83,92 @@ const ENDED = 3;
 const CANCELED = 4;
 export const lifted = (phase: number) => phase === ENDED || phase === CANCELED;
 
-export const replayHeader = (bytes: Uint8Array): ReplayHeader => {
-  throw new Error("unported");
+// sizes of the packed structs coo.wasm reads and writes (src/wasm/replay.zig checks their offsets)
+const FRAME = 16;
+const TOUCH = 24;
+const FLOATS = ["accuracy", "duration", "refresh", "offset", "dpi"] as const;
+
+// json has no NaN: a float of the header that is not finite crosses as null
+function headerOf(i: number): ReplayHeader {
+  const header = JSON.parse(string(i)) as ReplayHeader;
+  for (const name of FLOATS) header[name] ??= NaN;
+  return header;
+}
+
+function viewOf(i: number): DataView {
+  const data = slot(i);
+  return new DataView(data.buffer, data.byteOffset, data.byteLength);
+}
+
+// throws on a format the site can't read
+export const replayHeader = (data: Uint8Array): ReplayHeader => {
+  reset();
+  call("coo_replay_header", ...bytes(data));
+  return headerOf(0);
 };
 
 export function decodeReplay(
-  bytes: Uint8Array,
+  data: Uint8Array,
   signed = false,
 ): { header: ReplayHeader; frames: ReplayFrame[] } {
-  throw new Error("unported");
+  reset();
+  call("coo_replay_decode", ...bytes(data), +signed);
+  const header = headerOf(0);
+  const packed = viewOf(1);
+  const touches = viewOf(2);
+  const frames = new Array<ReplayFrame>(packed.byteLength / FRAME);
+  for (let k = 0; k < frames.length; k++) {
+    const at = k * FRAME;
+    const first = packed.getUint32(at + 8, true) * TOUCH;
+    const list = new Array<ReplayTouch>(packed.getUint16(at + 12, true));
+    for (let i = 0; i < list.length; i++) {
+      const touch = first + i * TOUCH;
+      list[i] = {
+        id: touches.getInt32(touch + 16, true),
+        phase: touches.getUint8(touch + 20),
+        x: touches.getFloat64(touch, true),
+        y: touches.getFloat64(touch + 8, true),
+      };
+    }
+    const frame: ReplayFrame = {
+      t: packed.getFloat32(at, true),
+      dt: packed.getFloat32(at + 4, true),
+      touches: list,
+    };
+    if (packed.getUint8(at + 14)) frame.still = true;
+    frames[k] = frame;
+  }
+  return { header, frames };
 }
 
+// for the seeder (server/seed.ts): the other clocks are written as predicted from the delta times, nothing on the
+// site reads them. a position off the 1/1024 pixel grid is refused
 export function encodeReplay(header: ReplayHeader, frames: ReplayFrame[]): Uint8Array {
-  throw new Error("unported");
+  let count = 0;
+  for (const frame of frames) count += frame.touches.length;
+  const packed = new DataView(new ArrayBuffer(frames.length * FRAME));
+  const touches = new DataView(new ArrayBuffer(count * TOUCH));
+  let next = 0;
+  frames.forEach((frame, k) => {
+    const at = k * FRAME;
+    packed.setFloat32(at, frame.t, true);
+    packed.setFloat32(at + 4, frame.dt, true);
+    packed.setUint32(at + 8, next, true);
+    packed.setUint16(at + 12, frame.touches.length, true);
+    for (const touch of frame.touches) {
+      const to = next++ * TOUCH;
+      touches.setFloat64(to, touch.x, true);
+      touches.setFloat64(to + 8, touch.y, true);
+      touches.setInt32(to + 16, touch.id, true);
+      touches.setUint8(to + 20, touch.phase);
+    }
+  });
+  reset();
+  call(
+    "coo_replay_encode",
+    ...text(JSON.stringify(header)),
+    ...bytes(new Uint8Array(packed.buffer)),
+    ...bytes(new Uint8Array(touches.buffer)),
+  );
+  return slot(0).slice();
 }

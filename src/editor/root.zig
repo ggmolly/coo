@@ -70,6 +70,8 @@ pub const writeClip = edit.writeClip;
 pub const Cache = baking.Cache;
 pub const bake = baking.bake;
 pub const forget = baking.forget;
+pub const baseBpm = baking.baseBpm;
+pub const officialClock = baking.officialClock;
 
 pub const Issue = checks.Issue;
 pub const verify = checks.verify;

@@ -21,12 +21,10 @@ fn flag(L: ?*c.lua_State, i: c_int, key: [*:0]const u8) bool {
     return b;
 }
 
-// the table keeps the string alive
+// left on the stack: a number converted in its slot lives only there
 fn text(L: ?*c.lua_State, i: c_int, key: [*:0]const u8) []const u8 {
     _ = c.lua_getfield(L, i, key);
-    const s = api.bytes(L, -1);
-    c.lua_settop(L, -2);
-    return s;
+    return api.bytes(L, -1);
 }
 
 fn have(L: ?*c.lua_State, i: c_int) link.Have {

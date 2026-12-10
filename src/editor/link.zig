@@ -119,81 +119,68 @@ pub fn cut(arena: Allocator, doc: *const Doc, ops: []const Op, limit: usize) All
     return parts.items;
 }
 
-/// an end's own transactions the server didn't ack yet, in the order they were sent
+/// an end's own transactions the server didn't ack yet, in the order they were sent. each part is kept as its
+/// ops' json, so readOps interns their ids in whichever document applies them
 pub const Pending = struct {
     gpa: Allocator,
     /// the number of the last part pushed
     sent: u32 = 0,
     parts: std.ArrayList(Part) = .empty,
-    /// the copies of the pending ops, freed once none is pending
-    copies: std.heap.ArenaAllocator,
 
-    pub const Part = struct { i: u32, ops: []const Op };
+    /// text is owned, a json list of ops
+    pub const Part = struct { i: u32, text: []const u8 };
 
     pub fn init(gpa: Allocator) Pending {
-        return .{ .gpa = gpa, .copies = .init(gpa) };
+        return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Pending) void {
+        self.clear();
         self.parts.deinit(self.gpa);
-        self.copies.deinit();
         self.* = undefined;
     }
 
-    /// keeps a copy of the ops, returns the part's number
-    pub fn push(self: *Pending, ops: []const Op) Allocator.Error!u32 {
+    /// keeps the ops' json, the document giving their ids' text, returns the part's number
+    pub fn push(self: *Pending, doc: *const Doc, ops: []const Op) Allocator.Error!u32 {
         try self.parts.ensureUnusedCapacity(self.gpa, 1);
-        const arena = self.copies.allocator();
-        const kept = try arena.dupe(Op, ops);
-        for (kept) |*op| if (op.* == .set) {
-            op.set.v = try copy(arena, op.set.v);
-        };
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        errdefer out.deinit();
+        apply.writeOps(doc, ops, &out.writer) catch return error.OutOfMemory;
+        const text = try out.toOwnedSlice();
         self.sent += 1;
-        self.parts.appendAssumeCapacity(.{ .i = self.sent, .ops = kept });
+        self.parts.appendAssumeCapacity(.{ .i = self.sent, .text = text });
         return self.sent;
     }
 
     /// drops the first part when it is i. false when i is neither it nor the last snapshot: nothing to mark
     pub fn ack(self: *Pending, i: u32, last_snap: u32) bool {
         if (self.parts.items.len > 0 and self.parts.items[0].i == i) {
-            _ = self.parts.orderedRemove(0);
-            if (self.parts.items.len == 0) _ = self.copies.reset(.retain_capacity);
+            self.gpa.free(self.parts.orderedRemove(0).text);
             return true;
         }
         return i == last_snap;
     }
 
-    /// every pending op in order
-    pub fn own(self: *const Pending, arena: Allocator) Allocator.Error![]Op {
-        var count: usize = 0;
-        for (self.parts.items) |p| count += p.ops.len;
-        var ops: std.ArrayList(Op) = try .initCapacity(arena, count);
-        for (self.parts.items) |p| ops.appendSliceAssumeCapacity(p.ops);
-        return ops.items;
+    /// every pending op in order, as one json list
+    pub fn own(self: *const Pending, arena: Allocator) Allocator.Error![]const u8 {
+        var size: usize = 2;
+        for (self.parts.items) |p| size += p.text.len - 1;
+        var out: std.ArrayList(u8) = try .initCapacity(arena, size);
+        out.appendAssumeCapacity('[');
+        for (self.parts.items) |p| {
+            // a part's text without its brackets
+            const inner = p.text[1 .. p.text.len - 1];
+            if (inner.len == 0) continue;
+            if (out.items.len > 1) out.appendAssumeCapacity(',');
+            out.appendSliceAssumeCapacity(inner);
+        }
+        out.appendAssumeCapacity(']');
+        return out.items;
     }
 
     pub fn clear(self: *Pending) void {
+        for (self.parts.items) |p| self.gpa.free(p.text);
         self.parts.clearRetainingCapacity();
-        _ = self.copies.reset(.retain_capacity);
-    }
-
-    fn copy(arena: Allocator, v: json.Value) Allocator.Error!json.Value {
-        return switch (v) {
-            .nil, .bool, .int, .float => v,
-            .string => |s| .{ .string = try arena.dupe(u8, s) },
-            .list => |items| list: {
-                const out = try arena.alloc(json.Value, items.len);
-                for (items, out) |item, *o| o.* = try copy(arena, item);
-                break :list .{ .list = out };
-            },
-            .map => |m| map: {
-                const keys = try arena.alloc([]const u8, m.keys.len);
-                for (m.keys, keys) |key, *k| k.* = try arena.dupe(u8, key);
-                const values = try arena.alloc(json.Value, m.values.len);
-                for (m.values, values) |item, *o| o.* = try copy(arena, item);
-                break :map .{ .map = .{ .keys = keys, .values = values } };
-            },
-        };
     }
 };
 

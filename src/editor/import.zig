@@ -155,9 +155,10 @@ fn blocksOf(gpa: Allocator, tail: []const u8, inner: ?[]const u8) error{ Malform
 }
 
 /// import.ts's importChart: at the bpm of the chart's line with the most notes, every id from ids.
-/// a chart of no lines, a level not of LEVELS or a broken block tail is refused, import.ts raising there
+/// a chart of no lines, of a format other than 1 and 3 (export.ts's check), a level not of LEVELS or a broken
+/// block tail is refused
 pub fn import(gpa: Allocator, chart: *const phc.Chart, meta: *const doc_zig.Meta, ids: *Ids, diag: *base.Diagnostic) base.Error!Doc {
-    if (chart.lines.len == 0) return diag.refuse("malformed");
+    if (chart.lines.len == 0 or (chart.version != 1 and chart.version != 3)) return diag.refuse("malformed");
     var top = &chart.lines[0];
     for (chart.lines[1..]) |*line| if (line.above.len + line.below.len > top.above.len + top.below.len) {
         top = line;

@@ -60,7 +60,9 @@ pub fn free(comptime T: type, handle: u32) void {
 }
 
 export fn coo_reset() void {
-    _ = call.reset(.retain_capacity);
+    // retain_capacity would ask for one block as big as the last call's whole arena, which wasm_allocator can't
+    // make of the freed ones: memory grew by the largest call each time. freed blocks are reused by size class
+    _ = call.reset(.free_all);
     slots = @splat("");
 }
 

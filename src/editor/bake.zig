@@ -2,6 +2,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
+const num = base.num;
+const ease = @import("ease");
 const phc = @import("phc");
 const doc_zig = @import("doc.zig");
 const Doc = doc_zig.Doc;
@@ -9,6 +11,10 @@ const Id = doc_zig.Id;
 const time = @import("time.zig");
 const Mark = time.Mark;
 const TPB = doc_zig.TPB;
+
+// every list runs from FIRST to LAST: the game crashes on an empty list or past the last end
+const FIRST: f64 = -999999;
+const LAST: f64 = 1000000000;
 
 /// each line's baked phc.Line by its id, owned, good for one bpm list (bake.lua's bpmKey) and one base bpm.
 /// it lives with its document: ids of another mean nothing here
@@ -24,8 +30,22 @@ pub const Cache = struct {
     }
 
     pub fn deinit(self: *Cache) void {
-        _ = self;
-        @panic("unported");
+        forget(self, null);
+        self.lines.deinit(self.gpa);
+        self.key.deinit(self.gpa);
+    }
+
+    fn free(self: *Cache, line: phc.Line) void {
+        inline for (.{ "speed", "above", "below", "move", "rotate", "alpha" }) |list| self.gpa.free(@field(line, list));
+    }
+
+    // what bpmKey tells apart: the beats and bpms of the list, and the base bpm
+    fn holds(self: *const Cache, bpm: []const doc_zig.Bpm, base_bpm: f64) bool {
+        if (self.key.items.len != bpm.len or self.base != base_bpm) return false;
+        for (self.key.items, bpm) |x, y| {
+            if (x.beat != y.beat or x.bpm != y.bpm) return false;
+        }
+        return true;
     }
 };
 
@@ -34,7 +54,7 @@ pub fn baseBpm(marks: []const Mark, doc: *const Doc) f64 {
     if (marks.len == 1) return marks[0].bpm;
     var last: f64 = 0;
     for (doc.lines.items) |*line| {
-        for (line.notes.items) |n| last = base.num.max(last, n.beat + n.hold);
+        for (line.notes.items) |n| last = num.max(last, n.beat + n.hold);
     }
     // spent[k.bpm] of the lua: a bpm's total over the marks holding it
     const spent = struct {
@@ -42,7 +62,7 @@ pub fn baseBpm(marks: []const Mark, doc: *const Doc) f64 {
             var sum: f64 = 0;
             for (ms, 0..) |k, i| {
                 if (k.bpm != bpm) continue;
-                const span = base.num.min(lst, if (i + 1 < ms.len) ms[i + 1].tick else lst) - base.num.max(0, k.tick);
+                const span = num.min(lst, if (i + 1 < ms.len) ms[i + 1].tick else lst) - num.max(0, k.tick);
                 if (span > 0) {
                     sum = sum + (span * 60) / (TPB * k.bpm);
                 }
@@ -64,13 +84,293 @@ pub fn officialClock(marks: []const Mark, base_bpm: f64, tick: f64) f64 {
 
 /// forgets the lines of these ids (what apply gives as dirty), all of them when null
 pub fn forget(cache: *Cache, dirty: ?[]const Id) void {
-    _ = .{ cache, dirty };
-    @panic("unported");
+    if (dirty) |ids| {
+        for (ids) |id| {
+            if (cache.lines.fetchRemove(id)) |kv| cache.free(kv.value);
+        }
+    } else {
+        var it = cache.lines.valueIterator();
+        while (it.next()) |line| cache.free(line.*);
+        cache.lines.clearRetainingCapacity();
+    }
 }
 
 /// values are rounded with f32r where the lua packs a float. the chart's lines are the cache's: they live
-/// until forget names them or the next bake
+/// until forget names them or the next bake. refuses what the lua raises on or what phc.c then refuses
+/// (an empty bpm list, an easing not 1 to 29, a time that is no integer, a value no f32 holds)
 pub fn bake(arena: Allocator, doc: *const Doc, cache: *Cache) base.Error!phc.Chart {
-    _ = .{ arena, doc, cache };
-    @panic("unported");
+    if (doc.bpm.items.len == 0) return error.Refused;
+    const marks = try time.tempo(arena, doc.bpm.items);
+    const base_bpm = baseBpm(marks, doc);
+    if (!cache.holds(doc.bpm.items, base_bpm)) {
+        forget(cache, null);
+        cache.key.clearRetainingCapacity();
+        try cache.key.appendSlice(cache.gpa, doc.bpm.items);
+        cache.base = base_bpm;
+    }
+    const lines = try arena.alloc(phc.Line, doc.lines.items.len);
+    for (doc.lines.items, lines) |*line, *out| {
+        if (cache.lines.get(line.id)) |hit| {
+            out.* = hit;
+            continue;
+        }
+        out.* = try bakeLine(arena, cache.gpa, doc, line, marks, base_bpm);
+        cache.lines.put(cache.gpa, line.id, out.*) catch |err| {
+            cache.free(out.*);
+            return err;
+        };
+    }
+    const blocks: ?[]const u8 = if (doc.blocks) |text|
+        if (std.mem.eql(u8, text, "[]")) null else try std.mem.concat(arena, u8, &.{ ",\"blockAreaList\":", text, "}" })
+    else
+        null;
+    return .{
+        .version = 3,
+        // a list of no block area is read back as one in phc.c
+        .shape = if (doc.blocks != null and blocks == null) 2 else 0,
+        .notes = 0,
+        .offset = try float(doc.offset),
+        .lines = lines,
+        .blocks = blocks,
+        .extras = null,
+    };
+}
+
+// the lists ------------------------------------------------------------------------------------------------------
+
+// f32 of a value the lua writes with %.9g: phc.c refuses inf and nan
+fn float(x: f64) error{Refused}!f32 {
+    const f: f32 = @floatCast(num.f32r(x));
+    if (!std.math.isFinite(f)) return error.Refused;
+    return f;
+}
+
+// a value the lua writes with %d, which raises for no integer
+fn integer(x: f64) error{Refused}!f64 {
+    if (@floor(x) != x or !(@abs(x) < 9223372036854775808.0)) return error.Refused;
+    return x;
+}
+
+// an event in official ticks
+const Knot = struct { s: f64, e: f64, from: f64, to: f64, ease: f64 };
+// the values at its ends, or at its middle with `steps`, of up to two tracks
+const Span = struct { s: f64, e: f64, a: [2]f64, b: [2]f64 };
+
+fn value(p: Knot, k: f64) error{Refused}!f64 {
+    if (k >= p.e) return p.to;
+    // CURVES[p.ease] of the lua is nil, and calling it raises, for anything but 1 to 29
+    if (!(p.ease >= 1 and p.ease <= ease.NAMES.len and @floor(p.ease) == p.ease)) return error.Refused;
+    const n: u8 = @trunc(p.ease);
+    return p.from + (p.to - p.from) * ease.ease(n, (k - p.s) / (p.e - p.s));
+}
+
+fn same(x: []const f64, y: []const f64) bool {
+    for (x, y) |v, w| {
+        if (v != w) return false;
+    }
+    return true;
+}
+
+/// cuts [first, LAST] at every event start and end of the tracks, and every tick where one bends (eases, or changes
+/// at all with `steps`)
+fn spans(arena: Allocator, tracks: []const []const Knot, steps: bool, first: f64) base.Error![]Span {
+    var bounds: std.ArrayList(f64) = .empty;
+    try bounds.appendSlice(arena, &.{ first, LAST });
+    for (tracks) |t| {
+        for (t) |p| {
+            for ([2]f64{ p.s, p.e }) |k| {
+                if (k > first and k < LAST) try bounds.append(arena, k);
+            }
+        }
+    }
+    // no nan passes the test above: a total order. sorting then dropping repeats gives the lua's seen set sorted
+    std.sort.pdq(f64, bounds.items, {}, std.sort.asc(f64));
+    var unique: usize = 1;
+    for (bounds.items[1..]) |k| {
+        if (k == bounds.items[unique - 1]) continue;
+        bounds.items[unique] = k;
+        unique += 1;
+    }
+    const ks = bounds.items[0..unique];
+
+    const n = tracks.len;
+    var at = [2]usize{ 0, 0 };
+    var out: std.ArrayList(Span) = .empty;
+    for (ks[0 .. ks.len - 1], ks[1..]) |k0, k1| {
+        // each track's event: the last started at or before k0 (later wins)
+        var ps: [2]Knot = undefined;
+        var bends = false;
+        for (tracks, 0..) |t, j| {
+            while (at[j] + 1 < t.len and t[at[j] + 1].s <= k0) at[j] += 1;
+            const p = t[at[j]];
+            ps[j] = p;
+            bends = bends or p.e > k0 and p.from != p.to and (steps or p.ease != 1);
+        }
+        var s = k0;
+        while (s < k1) {
+            const e = if (bends) num.min(s + 1, k1) else k1;
+            var a = [2]f64{ 0, 0 };
+            var b = [2]f64{ 0, 0 };
+            for (ps[0..n], 0..) |p, j| {
+                a[j] = num.f32r(try value(p, if (steps) (s + e) / 2 else s));
+                b[j] = if (steps) a[j] else num.f32r(try value(p, e));
+            }
+            if (out.items.len > 0) {
+                const prev = &out.items[out.items.len - 1];
+                if (same(prev.a[0..n], prev.b[0..n]) and same(prev.b[0..n], a[0..n]) and same(a[0..n], b[0..n])) {
+                    prev.e = e;
+                    s = e;
+                    continue;
+                }
+            }
+            try out.append(arena, .{ .s = s, .e = e, .a = a, .b = b });
+            s = e;
+        }
+    }
+    return out.items;
+}
+
+// the line ---------------------------------------------------------------------------------------------------------
+
+const Clock = struct {
+    marks: []const Mark,
+    base: f64,
+
+    fn at(self: Clock, tick: f64) f64 {
+        return officialClock(self.marks, self.base, tick);
+    }
+};
+
+fn knots(arena: Allocator, line: *const doc_zig.Line, track: doc_zig.Track, ot: Clock) Allocator.Error![]Knot {
+    const evs = line.tracks[@backingInt(track)].items;
+    const lead = if (evs.len > 0) evs[0].from else doc_zig.BLANK[@backingInt(track)];
+    const list = try arena.alloc(Knot, evs.len + 1);
+    const inf = std.math.inf(f64);
+    list[0] = .{ .s = -inf, .e = -inf, .from = lead, .to = lead, .ease = 1 };
+    for (evs, list[1..]) |ev, *k| k.* = .{ .s = ot.at(ev.start), .e = ot.at(ev.end), .from = ev.from, .to = ev.to, .ease = ev.ease };
+    return list;
+}
+
+fn segments(arena: Allocator, gpa: Allocator, line: *const doc_zig.Line, names: []const doc_zig.Track, ot: Clock) base.Error![]phc.Event {
+    var tracks: [2][]const Knot = undefined;
+    for (names, 0..) |name, j| tracks[j] = try knots(arena, line, name, ot);
+    const gs = try spans(arena, tracks[0..names.len], false, FIRST);
+    const out = try gpa.alloc(phc.Event, gs.len);
+    errdefer gpa.free(out);
+    // a move event has start2 and end2 (shape 1), a rotate or alpha one not
+    for (gs, out) |g, *ev| ev.* = if (names.len > 1)
+        .{ .start = @floatCast(g.s), .end = @floatCast(g.e), .a = try float(g.a[0]), .b = try float(g.b[0]), .a2 = try float(g.a[1]), .b2 = try float(g.b[1]), .shape = 1 }
+    else
+        .{ .start = @floatCast(g.s), .end = @floatCast(g.e), .a = try float(g.a[0]), .b = try float(g.b[0]), .a2 = 0, .b2 = 0, .shape = 0 };
+    return out;
+}
+
+const Timed = struct { n: *const doc_zig.Note, time: f64, hold: f64 };
+const Floor = struct { s: f64, e: f64, v: f64, fp: f64 };
+
+/// one line in the official format, at `base_bpm`
+fn bakeLine(arena: Allocator, gpa: Allocator, doc: *const Doc, line: *const doc_zig.Line, marks: []const Mark, base_bpm: f64) base.Error!phc.Line {
+    const ot: Clock = .{ .marks = marks, .base = base_bpm };
+    const bpm32 = try float(base_bpm);
+    // the game sums the scroll from the first speed event's start, which official charts put at 0
+    const speeds = try spans(arena, &.{try knots(arena, line, .speed, ot)}, true, 0);
+    const speed_events = try gpa.alloc(phc.Event, speeds.len);
+    errdefer gpa.free(speed_events);
+    for (speeds, speed_events) |g, *ev| ev.* = .{ .start = @floatCast(g.s), .end = @floatCast(g.e), .a = try float(g.a[0]), .b = 0, .a2 = 0, .b2 = 0, .shape = 0 };
+    const line_bpm = num.f32r(base_bpm);
+
+    // phc.ts speedFloor, its sums kept so each note costs a lookup
+    const sec = struct {
+        fn of(bpm: f64, t: f64) f64 {
+            return (t * 1.875) / bpm;
+        }
+    }.of;
+    const floors = try arena.alloc(Floor, speeds.len);
+    var fp: f64 = 0;
+    for (speeds, floors, 0..) |g, *f, i| {
+        const s = num.max(0, sec(line_bpm, g.s));
+        if (i > 0) fp = fp + (s - num.max(0, sec(line_bpm, speeds[i - 1].s))) * speeds[i - 1].a[0];
+        f.* = .{ .s = s, .e = sec(line_bpm, g.e), .v = g.a[0], .fp = fp };
+    }
+    const notes = try arena.alloc(Timed, line.notes.items.len);
+    var above_count: usize = 0;
+    for (line.notes.items, notes) |*n, *e| {
+        const t = ot.at(n.beat);
+        e.* = .{ .n = n, .time = t, .hold = if (n.type == 3) num.max(1, ot.at(n.beat + n.hold) - t) else 0 };
+        // %d of the lua raises first, and phc.c reads no time past 2^53 nor a type but 1 to 4
+        if (n.type < 1 or n.type > 4 or @floor(t) != t or !(@abs(t) <= 9007199254740992.0)) return error.Refused;
+        _ = try integer(e.hold);
+        above_count += @intFromBool(n.above);
+    }
+    // ids are unique: a total order
+    std.sort.pdq(Timed, notes, doc, struct {
+        fn less(d: *const Doc, a: Timed, b: Timed) bool {
+            if (a.time != b.time) return a.time < b.time;
+            return std.mem.lessThan(u8, d.text(a.n.id), d.text(b.n.id));
+        }
+    }.less);
+    const above = try gpa.alloc(phc.Note, above_count);
+    errdefer gpa.free(above);
+    const below = try gpa.alloc(phc.Note, notes.len - above_count);
+    errdefer gpa.free(below);
+    var j: usize = 0;
+    var k: usize = 0;
+    var up: usize = 0;
+    var down: usize = 0;
+    for (notes) |e| {
+        const n = e.n;
+        // the line's speed right after time scales a hold, the one up to it gives the floor position
+        while (j + 1 < speeds.len and speeds[j + 1].s <= e.time) j += 1;
+        const t = sec(line_bpm, e.time);
+        while (k + 1 < floors.len and floors[k].e < t) k += 1;
+        const g = floors[k];
+        const speed = if (n.type == 3) n.speed * speeds[j].a[0] else n.speed;
+        const note: phc.Note = .{
+            .type = n.type,
+            .time = @trunc(e.time),
+            .pos = try float(n.x),
+            .hold = try float(e.hold),
+            .speed = try float(speed),
+            .fp = try float(g.fp + (t - g.s) * g.v),
+        };
+        if (n.above) {
+            above[up] = note;
+            up += 1;
+        } else {
+            below[down] = note;
+            down += 1;
+        }
+    }
+    const move = try segments(arena, gpa, line, &.{ .x, .y }, ot);
+    errdefer gpa.free(move);
+    const rotate = try segments(arena, gpa, line, &.{.rotate}, ot);
+    errdefer gpa.free(rotate);
+    const alpha = try segments(arena, gpa, line, &.{.alpha}, ot);
+    return .{
+        .bpm = bpm32,
+        .counted = false,
+        .counts = .{ 0, 0, 0 },
+        .speed = speed_events,
+        .above = above,
+        .below = below,
+        .move = move,
+        .rotate = rotate,
+        .alpha = alpha,
+    };
+}
+
+test "altale's project bakes to the chart bake.lua gives, again from its cache" {
+    const gpa = std.testing.allocator;
+    const fixtures = @import("fixtures");
+    var diag: base.Diagnostic = .{};
+    var doc = try @import("json.zig").parse(gpa, fixtures.altale, &diag);
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const want = try phc.decode(arena.allocator(), fixtures.altale_phc, &diag);
+    var cache: Cache = .init(gpa);
+    defer cache.deinit();
+    try std.testing.expect(phc.eql(&want, &try bake(arena.allocator(), &doc, &cache)));
+    forget(&cache, &.{doc.lines.items[0].id});
+    try std.testing.expect(phc.eql(&want, &try bake(arena.allocator(), &doc, &cache)));
 }

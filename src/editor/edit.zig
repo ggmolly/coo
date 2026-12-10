@@ -36,23 +36,27 @@ pub const Place = struct { type: u8, beat: f64, x: f64, above: bool, hold: f64 =
 
 /// of a note or an event
 pub fn startOf(v: Item) f64 {
-    _ = v;
-    @panic("unported");
+    return switch (v) {
+        .note => |n| n.beat,
+        .ev => |e| e.start,
+        .line, .bpm => unreachable,
+    };
 }
 
 pub fn endOf(v: Item) f64 {
-    _ = v;
-    @panic("unported");
+    return switch (v) {
+        .note => |n| n.beat + n.hold,
+        .ev => |e| e.end,
+        .line, .bpm => unreachable,
+    };
 }
 
 pub fn spot(n: Note) Spot {
-    _ = n;
-    @panic("unported");
+    return .{ .beat = n.beat, .above = n.above };
 }
 
 pub fn sameSpot(a: Note, b: Note) bool {
-    _ = .{ a, b };
-    @panic("unported");
+    return a.beat == b.beat and a.above == b.above and @abs(a.x - b.x) < 1e-3;
 }
 
 /// the value of a track of a line at a tick, as bake makes it (before the first event, its `from`)

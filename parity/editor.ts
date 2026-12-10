@@ -1,16 +1,24 @@
-// the gestures of web's edit.ts against the wrapper's (ts/editor.ts, unit E8), from coo/: bun parity/editor.ts
-// [--sample|--all]. on altale's project and 20 imported official charts (parity/cache/projects/, written by
-// editor-import.ts --golden --projects), seeded gestures run on both sides: the ops (new ids renamed in the order
-// they show), what else they give, and the documents once the ops are applied must agree
+// the gestures, apply and session of web's editor against the wrapper's (ts/editor.ts, unit E8), from coo/: bun
+// parity/editor.ts [--sample|--all]. on altale's project and 20 imported official charts (parity/cache/projects/,
+// written by editor-import.ts --golden --projects), seeded gestures run on both sides: the ops (new ids renamed in
+// the order they show) and what else they give must agree, then the documents once apply took them. then the same
+// gestures go through a session on each side (previews, commits, cancels, undos, redos, remote batches): documents,
+// undo and redo, and what heard was told must agree. after each step, what the wrapper's mirror did not change
+// keeps its identity
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import type { Op, Project } from "../../web/src/editor/project";
+import type { Ev, Note, Op, Project } from "../../web/src/editor/project";
 import * as C from "../ts/editor";
 
 // project.ts names its session's ids after Math.random when it loads, which static imports (hoisted) cannot follow.
-// zzzz, not the 0000 the cached projects were imported with
+// zzzz, not the 0000 the cached projects were imported with, and the wrapper's too: ids sort ties in lists
 Math.random = () => 0.999;
+crypto.getRandomValues = <T extends ArrayBufferView | null>(array: T): T => {
+  if (array) new Uint8Array(array.buffer, array.byteOffset, array.byteLength).fill(35);
+  return array;
+};
 const W = await import("../../web/src/editor/project");
 const E = await import("../../web/src/editor/edit");
+const S = await import("../../web/src/editor/session");
 
 const args = process.argv.slice(2);
 const all = args.includes("--all");
@@ -37,32 +45,68 @@ const real = () => int(-3000, 3000) / 1000;
 function namer(start: Set<string>) {
   const names = new Map<string, string>();
   const of = new Map<string, string>();
-  const walk = (v: unknown): unknown => {
-    if (typeof v === "string" && !start.has(v) && /^[0-9a-z]{8}$/.test(v)) {
-      if (!names.has(v)) {
-        names.set(v, `new${names.size}`);
-        of.set(names.get(v)!, v);
-      }
-      return names.get(v);
+  const name = (v: string): string => {
+    if (start.has(v) || !/^[0-9a-z]{8}$/.test(v)) return v;
+    if (!names.has(v)) {
+      names.set(v, `new${names.size}`);
+      of.set(names.get(v)!, v);
     }
-    if (Array.isArray(v)) return v.map(walk);
-    if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
-    return v;
+    return names.get(v)!;
   };
-  return { walk, names, of };
+  return { name, names, of };
 }
 
-// where a and b first differ, numbers by bits
-function differ(a: unknown, b: unknown, path = ""): string | undefined {
-  if (typeof a !== typeof b || Array.isArray(a) !== Array.isArray(b)) return `${path}: ${typeof a} against ${typeof b}`;
-  if (typeof a === "number") return Object.is(a, b) ? undefined : `${path}: ${a} against ${b}`;
-  if (!a || typeof a !== "object") return a === b ? undefined : `${path}: ${a} against ${b}`;
-  const x = a as Record<string, unknown>;
-  const y = b as Record<string, unknown>;
-  for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) {
-    const found = differ(x[k], y[k], `${path}.${k}`);
-    if (found) return found;
+// the wrapper's objects already found equal to the old side's, which neither side changes: a step compares only
+// what it touched
+const verified = new WeakMap<object, unknown>();
+
+// where a and b first differ, strings as each side names them, numbers by bits but 0 and -0 (DISAGREEMENTS.md:
+// the wrapper's ops and mirrors cross as json, which has no -0). with names given, b's objects found equal are kept
+function differ(a: unknown, b: unknown, x?: (id: string) => string, y?: (id: string) => string): string | undefined {
+  if (typeof a !== typeof b || Array.isArray(a) !== Array.isArray(b)) return `: ${typeof a} against ${typeof b}`;
+  if (typeof a === "number") return Object.is(a, b) || a === b ? undefined : `: ${a} against ${b}`;
+  if (typeof a === "string") {
+    const [p, q] = x && y ? [x(a), y(b as string)] : [a, b];
+    return p === q ? undefined : `: ${p} against ${q}`;
   }
+  if (!a || typeof a !== "object") return a === b ? undefined : `: ${a} against ${b}`;
+  if (a === b || (x && verified.get(b as object) === a)) return undefined;
+  const p = a as Record<string, unknown>;
+  const q = b as Record<string, unknown>;
+  for (const k in p) {
+    const found = differ(p[k], q[k], x, y);
+    if (found) return `.${k}${found}`;
+  }
+  for (const k in q) if (!(k in p)) return `.${k}: only in the wrapper's`;
+  if (x) verified.set(b as object, a);
+}
+
+// the first list or object of next that holds what the one of its place in prev holds without being it: a branch a
+// step left unchanged keeps its identity
+function unshared(prev: Project, next: Project): string | undefined {
+  const twin = (was: unknown, now: unknown, key: string) =>
+    was !== undefined && was !== now && !differ(was, now) ? `${key} is a copy of what did not change` : undefined;
+  const items = <T extends { id: string }>(was: T[], now: T[], key: string) => {
+    if (was === now) return undefined;
+    const found = twin(was, now, key);
+    if (found) return found;
+    const by = new Map(was.map((o) => [o.id, o]));
+    for (const o of now) {
+      const copy = twin(by.get(o.id), o, o.id);
+      if (copy) return copy;
+    }
+  };
+  let found = twin(prev.meta, next.meta, "meta") ?? items(prev.bpm, next.bpm, "bpm");
+  if (found || prev.lines === next.lines) return found;
+  found = twin(prev.lines, next.lines, "lines");
+  const by = new Map(prev.lines.map((l) => [l.id, l]));
+  for (const l of next.lines) {
+    const was = by.get(l.id);
+    if (!was || was === l) continue;
+    found ??= twin(was, l, l.id);
+    for (const c of W.CHILDREN) found ??= items<Note | Ev>(was[c], l[c], `${l.id}/${c}`);
+  }
+  return found;
 }
 
 const ids = (doc: Project) => {
@@ -97,12 +141,14 @@ function draw(doc: Project): [string, Gesture] {
       return ["setX", (m, p, t) => ({ ops: m.setX(p, s.map(t), x) })];
     }
     case 2: {
-      const [l, tr, a] = [lineId(), track(), tick()];
-      const b = a + int(-8, 16) * 315;
+      // sometimes 0 and -0, which js's Math.min and max order
+      const zero = int(1, 10) === 1;
+      const [l, tr, a] = [lineId(), track(), zero ? 0 : tick()];
+      const b = zero ? -0 : a + int(-8, 16) * 315;
       return ["makeEvent", (m, p, t) => ({ ops: m.makeEvent(p, t(l), tr, a, b) })];
     }
     case 3: {
-      const [id, edge, at] = [sel()[0] ?? "nope", pick(["start", "end"] as const), tick()];
+      const [id, edge, at] = [sel()[0] ?? "nope", pick(["start", "end"] as const), int(1, 10) === 1 ? -0 : tick()];
       return ["moveEdge", (m, p, t) => ({ ops: m.moveEdge(p, t(id), edge, at) })];
     }
     case 4: {
@@ -118,7 +164,7 @@ function draw(doc: Project): [string, Gesture] {
       return ["setValueAt", (m, p, t) => ({ ops: m.setValueAt(p, t(l), at, values) })];
     }
     case 6: {
-      const [s, step] = [sel(), int(0, 8) * 315];
+      const [s, step] = [sel(), int(1, 10) === 1 ? -0 : int(0, 8) * 315];
       return ["clone", (m, p, t) => {
         const made = m.clone(p, s.map(t), step);
         return { ops: made.ops, gives: made.ids };
@@ -211,36 +257,97 @@ function draw(doc: Project): [string, Gesture] {
 const counts = new Map<string, [number, number]>();
 let failed = false;
 mkdirSync(OUT, { recursive: true });
+const count = (name: string, found: string | undefined) => {
+  const tally = counts.get(name) ?? [0, 0];
+  tally[found ? 1 : 0]++;
+  counts.set(name, tally);
+};
+
+type Namer = { name: (id: string) => string; names: Map<string, string>; of: Map<string, string> };
+// a gesture drawn on the old document, run on both: their results and where they differ
+function both(gesture: Gesture, old: Project, doc: Project, ours: Namer, theirs: Namer) {
+  const result = (m: typeof E, p: Project, t: (id: string) => string) => {
+    try {
+      return gesture(m, p, t);
+    } catch {
+      return { ops: [], gives: "raises" };
+    }
+  };
+  const a = result(E, old, (id) => id);
+  const b = result(C as unknown as typeof E, doc, (id) => theirs.of.get(ours.names.get(id) ?? "") ?? id);
+  const found = differ(a, b, ours.name, theirs.name);
+  return { a, b, found: found && `gesture${found}` };
+}
+
+const ACTIONS = ["preview", "preview", "preview", "commit", "commitOps", "cancel", "undo", "redo", "remote"] as const;
+type Sessions = C.Session | ReturnType<typeof S.session>;
+
 for (const [name, text] of projects) {
-  let old: Project = JSON.parse(text);
+  // as a document holds it: importChart leaves events in the order it made them
+  const start = (): Project => {
+    const p: Project = JSON.parse(text);
+    W.sortSet(p.bpm);
+    W.sortSet(p.lines);
+    for (const line of p.lines) for (const c of W.CHILDREN) W.sortSet(line[c]);
+    return p;
+  };
+  const [ours, theirs] = [namer(ids(start())), namer(ids(start()))];
+  let apart: string | undefined;
+  const fail = (i: number, what: string, found: string | undefined) => {
+    count(what, found);
+    if (!found) return false;
+    failed = true;
+    apart = `step ${i} (${what}): ${found}`;
+    writeFileSync(`${OUT}/${name}.txt`, `${apart}\n`);
+    return true;
+  };
+
+  // gestures and apply
+  let old = start();
   let doc: Project = C.apply(JSON.parse(text), []).doc;
-  const [ours, theirs] = [namer(ids(old)), namer(ids(old))];
   for (let i = 0; i < STEPS; i++) {
     const [gesture, run] = draw(old);
-    const result = (m: typeof E, p: Project, t: (id: string) => string) => {
-      try {
-        return run(m, p, t);
-      } catch {
-        return { ops: [], gives: "raises" };
-      }
-    };
-    const a = result(E, old, (id) => id);
-    const b = result(C as unknown as typeof E, doc, (id) => theirs.of.get(ours.names.get(id) ?? "") ?? id);
-    let found = differ(ours.walk(a), theirs.walk(b), "gesture");
+    const { a, b, found: differs } = both(run, old, doc, ours, theirs);
+    let found = differs;
     if (!found) {
       old = W.apply(old, a.ops).doc;
-      doc = C.apply(doc, b.ops).doc;
-      found = differ(ours.walk(old), theirs.walk(doc), "doc");
+      const next = C.apply(doc, b.ops).doc;
+      const gap = differ(old, next, ours.name, theirs.name);
+      found = (gap && `doc${gap}`) ?? unshared(doc, next);
+      doc = next;
     }
-    const count = counts.get(gesture) ?? [0, 0];
-    count[found ? 1 : 0]++;
-    counts.set(gesture, count);
-    if (found) {
-      // the two sides went apart: the next project
-      failed = true;
-      writeFileSync(`${OUT}/${name}.txt`, `step ${i} (${gesture}): ${found}\n`);
-      break;
+    // the two sides went apart: the next project
+    if (fail(i, gesture, found)) break;
+  }
+  if (apart) continue;
+
+  // a session on each side: gestures previewed, committed, cancelled, undone, redone, and heard from elsewhere
+  const heard: [Op[][], Op[][]] = [[], []];
+  const oldSession = S.session(start(), (ops) => heard[0].push(ops));
+  const session = C.session(C.apply(JSON.parse(text), []).doc, (ops) => void heard[1].push(ops));
+  for (let i = 0; i < STEPS; i++) {
+    const [, run] = draw(oldSession.state.doc);
+    const action = pick(ACTIONS);
+    const { a, b, found: differs } = both(run, oldSession.state.doc, session.state.doc, ours, theirs);
+    let found = differs;
+    if (!found) {
+      heard[0].length = heard[1].length = 0;
+      const act = (s: Sessions, ops: Op[]) => {
+        try {
+          if (action === "commitOps") s.commit(ops);
+          else if (action === "preview" || action === "remote") s[action](ops as C.Op[]);
+          else s[action]();
+        } catch {
+          return "raises";
+        }
+      };
+      const prev = session.state.doc;
+      const said = [act(oldSession, a.ops), act(session, b.ops)];
+      const state = (s: Sessions) => ({ doc: s.state.doc, undo: s.state.canUndo, redo: s.state.canRedo });
+      const gap = differ([said[0], state(oldSession), heard[0]], [said[1], state(session), heard[1]], ours.name, theirs.name);
+      found = (gap && `session${gap}`) ?? unshared(prev, session.state.doc);
     }
+    if (fail(i, `session ${action}`, found)) break;
   }
 }
 for (const [gesture, [same, different]] of [...counts].sort(([a], [b]) => a.localeCompare(b)))

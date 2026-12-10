@@ -474,7 +474,7 @@ local function made()
     effects = {
       { start = 0, ["end"] = 40, vars = { power = 0.5, at = { 0.25, 0.75 }, tint = events(30, vector(4)), size = events(30, n) } },
       { start = 20, ["end"] = 20 },
-      { start = 30, ["end"] = 90, vars = { colour = { 1, 0.5, 0.25, 1 }, shift = events(70, vector(2)), by = events(2, vector(3)) } },
+      { start = 30, ["end"] = 90, vars = { colour = { 1, 0.5, 0.25, 1 }, shift = events(70, vector(2)), by = events(2, vector(4)) } },
     } }
 end
 

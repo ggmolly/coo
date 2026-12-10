@@ -4,7 +4,8 @@ const Allocator = std.mem.Allocator;
 const chart = @import("root.zig");
 const Segment = chart.Segment;
 const Track = chart.Track;
-const libm = @import("base").libm;
+const base = @import("base");
+const libm = base.libm;
 
 /// where a line's values are in a frame: line i (from 0) at i * stride, each field at its number, from 1
 /// as a lua table's keys: in a slice field f of line i is at i * stride + f - 1
@@ -191,7 +192,7 @@ pub const Stage = struct {
     }
 };
 
-/// floats: 1 to 4. a uniform that changes has events when floats is 1, else vectors
+/// floats: 1, 2 or 4. a uniform that changes has events when floats is 1, else vectors
 pub const Uniform = struct {
     floats: u8,
     value: union(enum) { fixed: [4]f64, events: []const Segment, vectors: []const Vector },
@@ -207,8 +208,8 @@ pub const Shading = struct {
     const Kept = struct { start: f64, end: f64, uniforms: []Set };
     const Set = struct { floats: u8, value: union(enum) { fixed: [4]f64, events: Track, vectors: Vectors } };
 
-    /// copies everything it is given and sizes its one buffer
-    pub fn init(gpa: Allocator, effects: []const Effect) Allocator.Error!Shading {
+    /// copies everything it is given and sizes its one buffer. refuses a uniform of other than 1, 2 or 4 floats
+    pub fn init(gpa: Allocator, effects: []const Effect, diag: *base.Diagnostic) base.Error!Shading {
         var self: Shading = .{ .arena = .init(gpa), .effects = &.{}, .values = &.{} };
         errdefer self.arena.deinit();
         const arena = self.arena.allocator();
@@ -218,7 +219,7 @@ pub const Shading = struct {
             kept.* = .{ .start = effect.start, .end = effect.end, .uniforms = try arena.alloc(Set, effect.uniforms.len) };
             most += 1;
             for (kept.uniforms, effect.uniforms) |*set, uniform| {
-                std.debug.assert(uniform.floats >= 1 and uniform.floats <= 4);
+                if (uniform.floats != 1 and uniform.floats != 2 and uniform.floats != 4) return diag.refuse("a uniform is 1, 2 or 4 floats");
                 most += uniform.floats;
                 set.* = .{ .floats = uniform.floats, .value = switch (uniform.value) {
                     .fixed => |fixed| .{ .fixed = fixed },

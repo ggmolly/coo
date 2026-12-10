@@ -241,7 +241,8 @@ fn shading(L: ?*c.lua_State) callconv(.c) c_int {
     const scope = api.scope(L);
     const effects = readEffects(L, scope.allocator()) catch return api.raise(L, MEMORY);
     const self = api.userdata(L, Shaded, SHADED, null);
-    self.* = chart.Shading.init(api.gpa, effects) catch return api.raise(L, MEMORY);
+    var diag: @import("base").Diagnostic = .{};
+    self.* = chart.Shading.init(api.gpa, effects, &diag) catch |err| return api.fail(L, err, &diag);
     return 1;
 }
 

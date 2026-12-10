@@ -152,7 +152,7 @@ pub const Doc = struct {
         return switch (place.list) {
             .bpm => .{ .line = 0, .list = .bpm, .index = self.seek(Bpm, self.bpm.items, place.rank, id) },
             .lines => .{ .line = 0, .list = .lines, .index = self.seek(Line, lines, place.rank, id) },
-            else => |list| {
+            .notes, .x, .y, .rotate, .alpha, .speed => |list| {
                 const line = self.seek(Line, lines, self.places.items[@backingInt(place.in)].?.rank, place.in);
                 return .{ .line = line, .list = list, .index = if (list == .notes)
                     self.seek(Note, lines[line].notes.items, place.rank, id)
@@ -234,7 +234,7 @@ pub const Doc = struct {
                 break :id line.id;
             },
             .notes => self.lines.items[at.line].notes.orderedRemove(at.index).id,
-            else => |list| self.lines.items[at.line].tracks[@backingInt(trackOf(list))].orderedRemove(at.index).id,
+            .x, .y, .rotate, .alpha, .speed => |list| self.lines.items[at.line].tracks[@backingInt(trackOf(list))].orderedRemove(at.index).id,
         };
         places[@backingInt(id)] = null;
     }

@@ -76,7 +76,7 @@ fn owns(list: List, k: Key) bool {
         .bpm => k == .beat or k == .bpm,
         .lines => k == .z,
         .notes => between(k, .type, .speed),
-        else => between(k, .start, .ease),
+        .x, .y, .rotate, .alpha, .speed => between(k, .start, .ease),
     };
 }
 
@@ -124,7 +124,7 @@ fn shape(op: Op) bool {
             .bpm => p.in == null and p.v == .bpm,
             .lines => p.in == null and p.v == .line,
             .notes => p.in != null and p.v == .note and noteType(@floatFromInt(p.v.note.type)),
-            else => p.in != null and p.v == .ev,
+            .x, .y, .rotate, .alpha, .speed => p.in != null and p.v == .ev,
         },
         .set => |s| fits(s.k, s.v) and switch (s.id) {
             .meta => between(s.k, .title, .cover),
@@ -212,7 +212,7 @@ const Run = struct {
             .bpm => .{ .bpm = doc.bpm.items[w.index] },
             .lines => .{ .line = doc_zig.head(&doc.lines.items[w.index]) },
             .notes => .{ .note = doc.lines.items[w.line].notes.items[w.index] },
-            else => |list| .{ .ev = doc.lines.items[w.line].tracks[@backingInt(doc_zig.trackOf(list))].items[w.index] },
+            .x, .y, .rotate, .alpha, .speed => |list| .{ .ev = doc.lines.items[w.line].tracks[@backingInt(doc_zig.trackOf(list))].items[w.index] },
         };
     }
 
@@ -222,7 +222,7 @@ const Run = struct {
             .bpm => .{ .line = 0, .list = list, .index = try doc.addBpm(v.bpm) },
             .lines => .{ .line = 0, .list = list, .index = try doc.addLine(v.line) },
             .notes => .{ .line = line, .list = list, .index = try doc.addNote(line, v.note) },
-            else => .{ .line = line, .list = list, .index = try doc.addEv(line, doc_zig.trackOf(list), v.ev) },
+            .x, .y, .rotate, .alpha, .speed => .{ .line = line, .list = list, .index = try doc.addEv(line, doc_zig.trackOf(list), v.ev) },
         };
     }
 
@@ -543,7 +543,7 @@ fn readItem(doc: *Doc, list: List, v: json.Value) (Malformed || Allocator.Error)
                 .speed = try number(m.get("speed")),
             } };
         },
-        else => .{ .ev = .{
+        .x, .y, .rotate, .alpha, .speed => .{ .ev = .{
             .id = id,
             .start = try number(m.get("start")),
             .end = try number(m.get("end")),
@@ -563,7 +563,7 @@ fn readOp(doc: *Doc, v: json.Value) (Malformed || Allocator.Error)!Op {
         const in: ?Id = switch (m.get("in")) {
             .nil => null,
             .string => |text| try doc.intern(text),
-            else => return error.Malformed,
+            .bool, .int, .float, .list, .map => return error.Malformed,
         };
         break :put .{ .put = .{ .list = list, .in = in, .v = try readItem(doc, list, m.get("v")) } };
     } else if (std.mem.eql(u8, kind, "del"))

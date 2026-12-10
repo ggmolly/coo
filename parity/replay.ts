@@ -100,4 +100,41 @@ for (const [name, dir, signed] of [
   console.log(`${name}: ${same} same, ${different} different, 0 skipped`);
   failed ||= different > 0;
 }
+// json would make -0 into 0 and the infinities into NaN: the header's floats keep their bits both ways
+const odd: coo.ReplayHeader = {
+  ...coo.NO_TALLY,
+  version: 8,
+  id: "a",
+  difficulty: "IN",
+  width: 1,
+  height: 1,
+  date: 0,
+  accuracy: -0,
+  duration: Infinity,
+  game: 0,
+  phigrospp: "",
+  device: "",
+  os: "",
+  refresh: -Infinity,
+  fps: 0,
+  offset: -0,
+  files: "",
+  dpi: -Infinity,
+  mirror: 0,
+  challenge: 0,
+  mods: 0,
+  seed: 0,
+  site: "",
+  chart: "",
+  hash: "",
+  skin: "",
+};
+const kept = attempt(() => coo.replayHeader(coo.encodeReplay(odd, [])));
+const lost =
+  kept.error ??
+  (["accuracy", "duration", "refresh", "offset", "dpi"] as const)
+    .map((name) => differ(odd[name], kept.value?.[name], `header.${name}`))
+    .find(Boolean);
+console.log(`floats: ${lost ?? "kept"}`);
+failed ||= lost !== undefined;
 process.exit(failed ? 1 : 0);

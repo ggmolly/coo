@@ -18,27 +18,51 @@ comptime {
     }
 }
 
-// the header as json. a float that is not finite is null, a text that is not UTF-8 is refused
-fn json(head: *const replay.Header, diag: *base.Diagnostic) base.Error![]const u8 {
+fn isFloat(comptime name: []const u8) bool {
+    const T = @FieldType(replay.Header, name);
+    return T == f32 or T == f64;
+}
+
+// where a float of the header sits in the f64 list before the json
+fn floatAt(comptime name: []const u8) usize {
+    var at: usize = 0;
+    for (headers.NAMES) |other| {
+        if (std.mem.eql(u8, other, name)) return at;
+        if (isFloat(other)) at += 8;
+    }
+    unreachable;
+}
+
+// json loses -0 and the infinities: the header's floats cross as f64 (little-endian, in their order) before it
+const FLOATS = floats: {
+    var size: usize = 0;
+    for (headers.NAMES) |name| if (isFloat(name)) {
+        size += 8;
+    };
+    break :floats size;
+};
+
+/// the header's floats then the rest of it as json. a text that is not UTF-8 is refused
+pub fn json(head: *const replay.Header, diag: *base.Diagnostic) base.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(abi.arena());
     const w = &out.writer;
-    inline for (headers.NAMES, 0..) |name, i| {
+    inline for (headers.NAMES) |name| if (comptime isFloat(name)) {
+        const bits: u64 = @bitCast(@as(f64, @field(head, name)));
+        w.writeAll(&std.mem.toBytes(std.mem.nativeToLittle(u64, bits))) catch return error.OutOfMemory;
+    };
+    inline for (headers.NAMES, 0..) |name, i| if (comptime !isFloat(name)) {
         const value = @field(head, name);
         w.writeAll((if (i == 0) "{\"" else ",\"") ++ name ++ "\":") catch return error.OutOfMemory;
-        (switch (@TypeOf(value)) {
-            []const u8 => text: {
-                if (!std.unicode.utf8ValidateSlice(value)) return diag.refuse(replay.MALFORMED);
-                break :text base.json.string(w, value);
-            },
-            f32, f64 => base.fmt.shortest(w, value),
-            else => base.fmt.int(w, value),
-        }) catch return error.OutOfMemory;
-    }
+        (if (@TypeOf(value) == []const u8) text: {
+            if (!std.unicode.utf8ValidateSlice(value)) return diag.refuse(replay.MALFORMED);
+            break :text base.json.string(w, value);
+        } else base.fmt.int(w, value)) catch return error.OutOfMemory;
+    };
     w.writeByte('}') catch return error.OutOfMemory;
     return out.written();
 }
 
-/// replay bytes. slot 0: the header as json
+/// replay bytes. slot 0: the header, as `json` writes it
 export fn coo_replay_header(ptr: u32, len: u32) u32 {
     var diag: base.Diagnostic = .{};
     const head = replay.header(abi.arena(), abi.input(ptr, len), &diag) catch |err| return abi.fail(err, &diag);
@@ -46,7 +70,7 @@ export fn coo_replay_header(ptr: u32, len: u32) u32 {
     return 0;
 }
 
-/// replay bytes, `signed` not 0 when they end with an upload's 96 bytes. slot 0: the header as json,
+/// replay bytes, `signed` not 0 when they end with an upload's 96 bytes. slot 0: the header, as `json` writes it,
 /// slot 1: Frame[], slot 2: Touch[], slot 3: Clocks[] (packed, little-endian, replay's extern structs)
 export fn coo_replay_decode(ptr: u32, len: u32, signed: u32) u32 {
     var diag: base.Diagnostic = .{};
@@ -59,17 +83,19 @@ export fn coo_replay_decode(ptr: u32, len: u32, signed: u32) u32 {
     return 0;
 }
 
-// the header's json object as headers.gather's source. json has no NaN: null is one for a float
+// the header as `json` writes it, as headers.gather's source
 const Object = struct {
+    floats: []const u8,
     map: base.json.Map,
 
     pub fn get(self: Object, comptime name: [:0]const u8) headers.Given {
-        const T = @FieldType(replay.Header, name);
+        if (comptime isFloat(name))
+            return .{ .float = @bitCast(std.mem.readInt(u64, self.floats[comptime floatAt(name)..][0..8], .little)) };
         return switch (self.map.get(name)) {
             .int => |v| .{ .int = v },
             .float => |v| .{ .float = v },
             .string => |v| .{ .text = v },
-            .nil => if (T == f32 or T == f64) .{ .float = std.math.nan(f64) } else .{ .other = "nil" },
+            .nil => .{ .other = "nil" },
             .bool => .{ .other = "boolean" },
             .list, .map => .{ .other = "table" },
         };
@@ -84,13 +110,16 @@ fn structs(comptime T: type, ptr: u32, len: u32) ?[]T {
     return all;
 }
 
-/// the header as json, Frame[] and Touch[] packed as coo_replay_decode leaves them. slot 0: the replay bytes
+/// the header as `json` writes it, Frame[] and Touch[] packed as coo_replay_decode leaves them. slot 0: the replay
+/// bytes
 export fn coo_replay_encode(header_ptr: u32, header_len: u32, frames_ptr: u32, frames_len: u32, touches_ptr: u32, touches_len: u32) u32 {
     const arena = abi.arena();
     var diag: base.Diagnostic = .{};
-    const tree = base.json.parse(arena, abi.input(header_ptr, header_len)) catch return abi.refuse(replay.MALFORMED);
+    const given = abi.input(header_ptr, header_len);
+    if (given.len < FLOATS) return abi.refuse(replay.MALFORMED);
+    const tree = base.json.parse(arena, given[FLOATS..]) catch return abi.refuse(replay.MALFORMED);
     if (tree != .map) return abi.refuse(replay.MALFORMED);
-    const head = headers.gather(arena, Object{ .map = tree.map }, &diag) catch |err| return abi.fail(err, &diag);
+    const head = headers.gather(arena, Object{ .floats = given[0..FLOATS], .map = tree.map }, &diag) catch |err| return abi.fail(err, &diag);
     const frames = structs(replay.Frame, frames_ptr, frames_len) orelse return abi.refuse(replay.MALFORMED);
     const touches = structs(replay.Touch, touches_ptr, touches_len) orelse return abi.refuse(replay.MALFORMED);
     // a byte js wrote is not a bool

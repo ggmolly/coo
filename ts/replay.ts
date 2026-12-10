@@ -1,4 +1,4 @@
-import { bytes, call, reset, slot, string, text } from "./wasm";
+import { bytes, call, reset, slot } from "./wasm";
 
 // a replay (the "PIGEON" file) is a header and range coded frames. uploaded, it ends with the player's public key
 // and an ed25519 signature of its version's domain and everything before
@@ -86,13 +86,29 @@ export const lifted = (phase: number) => phase === ENDED || phase === CANCELED;
 // sizes of the packed structs coo.wasm reads and writes (src/wasm/replay.zig checks their offsets)
 const FRAME = 16;
 const TOUCH = 24;
-const FLOATS = ["accuracy", "duration", "refresh", "offset", "dpi"] as const;
 
-// json has no NaN: a float of the header that is not finite crosses as null
-function headerOf(i: number): ReplayHeader {
-  const header = JSON.parse(string(i)) as ReplayHeader;
-  for (const name of FLOATS) header[name] ??= NaN;
+// json loses -0 and the infinities: the header's floats cross as f64 before the json of the rest, in this order
+const FLOATS = ["accuracy", "duration", "refresh", "offset", "dpi"] as const;
+const SKIP = FLOATS.length * 8;
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+/** the header a call left in output slot `i` */
+export function headerOf(i: number): ReplayHeader {
+  const data = slot(i);
+  const floats = new DataView(data.buffer, data.byteOffset, SKIP);
+  const header = JSON.parse(decoder.decode(data.subarray(SKIP))) as ReplayHeader;
+  FLOATS.forEach((name, k) => (header[name] = floats.getFloat64(k * 8, true)));
   return header;
+}
+
+function headerBytes(header: ReplayHeader): Uint8Array {
+  const json = encoder.encode(JSON.stringify(header));
+  const data = new Uint8Array(SKIP + json.length);
+  const floats = new DataView(data.buffer);
+  FLOATS.forEach((name, k) => floats.setFloat64(k * 8, header[name], true));
+  data.set(json, SKIP);
+  return data;
 }
 
 function viewOf(i: number): DataView {
@@ -113,21 +129,25 @@ export function decodeReplay(
 ): { header: ReplayHeader; frames: ReplayFrame[] } {
   reset();
   call("coo_replay_decode", ...bytes(data), +signed);
-  const header = headerOf(0);
-  const packed = viewOf(1);
-  const touches = viewOf(2);
-  const frames = new Array<ReplayFrame>(packed.byteLength / FRAME);
-  for (let k = 0; k < frames.length; k++) {
+  return { header: headerOf(0), frames: framesOf(1, 2) };
+}
+
+/** the frames a call left packed in output slots `frames` (Frame[]) and `touches` (Touch[]) */
+export function framesOf(frames: number, touches: number): ReplayFrame[] {
+  const packed = viewOf(frames);
+  const touched = viewOf(touches);
+  const out = new Array<ReplayFrame>(packed.byteLength / FRAME);
+  for (let k = 0; k < out.length; k++) {
     const at = k * FRAME;
     const first = packed.getUint32(at + 8, true) * TOUCH;
     const list = new Array<ReplayTouch>(packed.getUint16(at + 12, true));
     for (let i = 0; i < list.length; i++) {
       const touch = first + i * TOUCH;
       list[i] = {
-        id: touches.getInt32(touch + 16, true),
-        phase: touches.getUint8(touch + 20),
-        x: touches.getFloat64(touch, true),
-        y: touches.getFloat64(touch + 8, true),
+        id: touched.getInt32(touch + 16, true),
+        phase: touched.getUint8(touch + 20),
+        x: touched.getFloat64(touch, true),
+        y: touched.getFloat64(touch + 8, true),
       };
     }
     const frame: ReplayFrame = {
@@ -136,9 +156,9 @@ export function decodeReplay(
       touches: list,
     };
     if (packed.getUint8(at + 14)) frame.still = true;
-    frames[k] = frame;
+    out[k] = frame;
   }
-  return { header, frames };
+  return out;
 }
 
 // for the seeder (server/seed.ts): the other clocks are written as predicted from the delta times, nothing on the
@@ -166,7 +186,7 @@ export function encodeReplay(header: ReplayHeader, frames: ReplayFrame[]): Uint8
   reset();
   call(
     "coo_replay_encode",
-    ...text(JSON.stringify(header)),
+    ...bytes(headerBytes(header)),
     ...bytes(new Uint8Array(packed.buffer)),
     ...bytes(new Uint8Array(touches.buffer)),
   );

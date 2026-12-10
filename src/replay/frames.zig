@@ -398,6 +398,7 @@ fn code(comptime dir: rangecoder.Direction, pass: *Pass(dir), io: if (dir == .en
         }
 
         const first = if (encoding) 0 else io.touches.items.len;
+        if (listed > root.MAX_TOUCHES_TOTAL - first) return diag.refuse(MALFORMED);
         const now = &buffers[k & 1];
         for (order[0..listed], 0..) |entry, i| {
             var given = std.mem.zeroes(Finger);
@@ -511,7 +512,7 @@ pub fn write(gpa: Allocator, source: *const Source, out: *std.ArrayList(u8), dia
     if (source.frames.len > root.MAX_FRAMES) return diag.refuse(MALFORMED);
     if (source.clocks) |clocks| if (clocks.len != source.frames.len) return diag.refuse(MALFORMED);
     for (source.frames) |frame| {
-        if (frame.count > MAX or @as(usize, frame.first) + frame.count > source.touches.len) return diag.refuse(MALFORMED);
+        if (frame.count > MAX or frame.first > source.touches.len or frame.count > source.touches.len - frame.first) return diag.refuse(MALFORMED);
     }
     var models: Models = .{ .gpa = gpa };
     defer models.deinit();

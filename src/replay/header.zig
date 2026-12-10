@@ -85,6 +85,8 @@ pub fn read(arena: Allocator, data: []const u8, diag: *Diagnostic) Error!struct 
     return .{ h, at };
 }
 
+const TOO_LONG = "string length does not fit in given size";
+
 /// appends the header as its oldest version. a text too long for its length is refused as string.pack does
 pub fn write(gpa: Allocator, h: *const Header, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {
     const written = oldest(h);
@@ -94,7 +96,7 @@ pub fn write(gpa: Allocator, h: *const Header, out: *std.ArrayList(u8), diag: *D
         switch (@TypeOf(value)) {
             []const u8 => {
                 const Size = Length(name);
-                if (value.len > std.math.maxInt(Size)) return diag.refuse(comptime argument(i, "string length does not fit in given size"));
+                if (value.len > std.math.maxInt(Size)) return diag.refuse(comptime argument(i, TOO_LONG));
                 try out.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToLittle(Size, @intCast(value.len))));
                 try out.appendSlice(gpa, value);
             },
@@ -118,15 +120,16 @@ fn unset(given: Given) bool {
     };
 }
 
-// luaL_checkinteger then string.pack's range, luaL_checknumber or luaL_checklstring
-fn checked(comptime T: type, comptime i: usize, arena: Allocator, given: Given, diag: *Diagnostic) Error!T {
+// luaL_checkinteger then string.pack's range, luaL_checknumber or luaL_checklstring then its length
+fn checked(comptime name: []const u8, comptime i: usize, arena: Allocator, given: Given, diag: *Diagnostic) Error!@FieldType(Header, name) {
+    const T = @FieldType(Header, name);
     const expected = if (T == []const u8) "string" else "number";
     switch (given) {
         .other => |kind| return diag.refusef(arena, "bad argument #{d} to 'pack' ({s} expected, got {s})", .{ i + 2, expected, kind }),
         .text => |text| if (T != []const u8) {
             const number = base.num.tonumber(text) orelse
                 return diag.refuse(comptime argument(i, "number expected, got string"));
-            return checked(T, i, arena, switch (number) {
+            return checked(name, i, arena, switch (number) {
                 .int => |v| .{ .int = v },
                 .float => |v| .{ .float = v },
             }, diag);
@@ -139,7 +142,10 @@ fn checked(comptime T: type, comptime i: usize, arena: Allocator, given: Given, 
             var text: std.Io.Writer.Allocating = .init(arena);
             const w = &text.writer;
             switch (given) {
-                .text => |v| return v,
+                .text => |v| return if (v.len > std.math.maxInt(Length(name)))
+                    diag.refuse(comptime argument(i, TOO_LONG))
+                else
+                    v,
                 .int => |v| base.fmt.int(w, v) catch return error.OutOfMemory,
                 .float => |v| {
                     base.fmt.g(w, v, 14) catch return error.OutOfMemory;
@@ -150,7 +156,8 @@ fn checked(comptime T: type, comptime i: usize, arena: Allocator, given: Given, 
             return text.written();
         },
         f32, f64 => return switch (given) {
-            .int => |v| @floatFromInt(v),
+            // lua converts the integer to a double first, string.pack then rounds that to a float
+            .int => |v| @floatCast(@as(f64, @floatFromInt(v))),
             .float => |v| @floatCast(v),
             else => unreachable,
         },
@@ -182,7 +189,7 @@ pub fn gather(arena: Allocator, source: anytype, diag: *Diagnostic) Error!Header
         @field(h, name) = if (i == 0)
             written
         else if (i < count(written))
-            try checked(T, i, arena, source.get(name), diag)
+            try checked(name, i, arena, source.get(name), diag)
         else if (T == []const u8) "" else 0;
     }
     return h;

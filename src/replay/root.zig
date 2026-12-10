@@ -142,7 +142,8 @@ pub const Recorder = struct {
     /// a frame with its touches (the frame's `first`, `count` and `still` are not read). a position off the
     /// 1/1024 grid is refused with replayfile.lua's message
     pub fn push(self: *Recorder, frame: Frame, clocks: Clocks, touches: []const Touch, diag: *Diagnostic) Error!void {
-        if (touches.len > MAX_TOUCHES or self.frames.items.len >= MAX_FRAMES) return diag.refuse(MALFORMED);
+        if (touches.len > MAX_TOUCHES or self.frames.items.len >= MAX_FRAMES or touches.len > MAX_TOUCHES_TOTAL - self.touches.items.len)
+            return diag.refuse(MALFORMED);
         for (touches) |touch| {
             _ = try frames.units(touch.x, diag);
             _ = try frames.units(touch.y, diag);
@@ -336,6 +337,7 @@ fn checkBytes(data: []const u8) !void {
     const r = decode(arena, data, &diag) catch |err| return if (err != error.Refused) err;
     try testing.expect(r.frames.len <= MAX_FRAMES);
     for (r.frames) |frame| try testing.expect(frame.count <= MAX_TOUCHES);
+    try testing.expect(r.touches.len <= MAX_TOUCHES_TOTAL);
     try expectRoundTrip(arena, &r);
 }
 

@@ -51,14 +51,16 @@ pub fn round(x: f64) f64 {
     return @floor(x + 0.5);
 }
 
-/// lua // on integers
-pub fn idiv(a: i64, b: i64) i64 {
+/// lua // on integers, null when b is 0 (lua raises)
+pub fn idiv(a: i64, b: i64) ?i64 {
+    if (b == 0) return null;
     if (b == -1) return 0 -% a;
     return @divFloor(a, b);
 }
 
-/// lua % on integers
-pub fn imod(a: i64, b: i64) i64 {
+/// lua % on integers, null when b is 0 (lua raises)
+pub fn imod(a: i64, b: i64) ?i64 {
+    if (b == 0) return null;
     if (b == -1) return 0;
     return @mod(a, b);
 }
@@ -150,17 +152,14 @@ fn str2int(s: []const u8) ?i64 {
     return @bitCast(if (neg) 0 -% a else a);
 }
 
-// maximum number of significant digits to read
-const MAXSIGDIG = 30;
-
 const Read = struct { value: f64, end: usize };
 
-// lua_strx2number: a hexadecimal numeral as C99's strtod reads it
+// strtod on a hexadecimal numeral: every digit counts, rounded once to nearest even
 fn strx2number(s: []const u8) ?Read {
-    var r: f64 = 0.0;
-    var sigdig: u32 = 0;
-    var nosigdig: u32 = 0;
-    var e: i32 = 0;
+    var mant: u64 = 0;
+    var sticky = false;
+    var digits = false;
+    var e: i64 = 0;
     var hasdot = false;
     var i = skipSpaces(s, 0);
     const neg = isNeg(s, &i);
@@ -172,33 +171,45 @@ fn strx2number(s: []const u8) ?Read {
             if (hasdot) break;
             hasdot = true;
         } else if (std.ascii.isHex(c)) {
-            if (sigdig == 0 and c == '0') {
-                nosigdig += 1;
+            digits = true;
+            if (mant >> 60 == 0) {
+                mant = mant << 4 | hexValue(c);
             } else {
-                sigdig += 1;
-                if (sigdig <= MAXSIGDIG) {
-                    r = (r * 16.0) + @as(f64, @floatFromInt(hexValue(c)));
-                } else e +|= 1;
+                sticky = sticky or c != '0';
+                e += 4;
             }
-            if (hasdot) e -|= 1;
+            if (hasdot) e -= 4;
         } else break;
     }
-    if (nosigdig + sigdig == 0) return null;
+    if (!digits) return null;
     var end = i;
-    e *|= 4;
     if (at(s, i) == 'p' or at(s, i) == 'P') {
-        var exp1: i32 = 0;
+        var exp1: i64 = 0;
         i += 1;
         const neg1 = isNeg(s, &i);
-        // an exponent without digits makes the whole numeral invalid
+        // an exponent without digits leaves the p unread, which lua refuses
         if (!std.ascii.isDigit(at(s, i))) return null;
         while (std.ascii.isDigit(at(s, i))) : (i += 1) exp1 = exp1 *| 10 +| (s[i] - '0');
-        if (neg1) exp1 = -exp1;
-        e +|= exp1;
+        e +|= if (neg1) -exp1 else exp1;
         end = i;
     }
-    if (neg) r = -r;
-    return .{ .value = std.math.ldexp(r, e), .end = end };
+    var r: f64 = 0;
+    if (mant != 0) {
+        const shift = @clz(mant);
+        // the top bit is worth 2^(e + 63): a double keeps 53 bits, fewer below 2^-1022
+        e = std.math.clamp(e, -5000, 5000) - shift;
+        const drop = 11 + @max(0, -1022 - (e + 63));
+        if (drop <= 65) {
+            const wide = @as(u128, mant << @intCast(shift)) << 2 | @intFromBool(sticky);
+            const cut: u7 = @intCast(drop + 2);
+            const half = @as(u128, 1) << (cut - 1);
+            const rest = wide & (half << 1) - 1;
+            var q: u64 = @intCast(wide >> cut);
+            if (rest > half or (rest == half and q & 1 != 0)) q += 1;
+            r = std.math.ldexp(@as(f64, @floatFromInt(q)), @intCast(e + drop));
+        }
+    }
+    return .{ .value = if (neg) -r else r, .end = end };
 }
 
 // strtod on a decimal numeral: the modes of l_str2d leave it nothing else to read
@@ -249,6 +260,9 @@ test "lua's numbers" {
         .{ "0.1E-1 ", .{ .float = 0.01 } },
         .{ "0x.8", .{ .float = 0.5 } },
         .{ "-0xA.8p1", .{ .float = -21 } },
+        .{ "0x1.00000000000018", .{ .float = 0x1.0000000000002p0 } },
+        .{ "0x1.00000000000008", .{ .float = 1 } },
+        .{ "0x1.00000000000008001", .{ .float = 0x1.0000000000001p0 } },
         .{ "1e999", .{ .float = inf } },
         .{ "inf", null },
         .{ "nan", null },
@@ -261,8 +275,8 @@ test "lua's numbers" {
     }) |row| try t.expectEqual(row[1], tonumber(row[0]));
     try t.expect(std.math.signbit(tonumber("-0.0").?.float));
 
-    try t.expectEqual([_]i64{ 3, -4, -4, lowest }, [_]i64{ idiv(7, 2), idiv(-7, 2), idiv(7, -2), idiv(lowest, -1) });
-    try t.expectEqual([_]i64{ 1, 2, -2, 0 }, [_]i64{ imod(7, 3), imod(-7, 3), imod(7, -3), imod(lowest, -1) });
+    try t.expectEqual([_]?i64{ 3, -4, -4, lowest, null }, [_]?i64{ idiv(7, 2), idiv(-7, 2), idiv(7, -2), idiv(lowest, -1), idiv(1, 0) });
+    try t.expectEqual([_]?i64{ 1, 2, -2, 0, null }, [_]?i64{ imod(7, 3), imod(-7, 3), imod(7, -3), imod(lowest, -1), imod(1, 0) });
     try t.expectEqual([_]f64{ 1.5, 0.5, -0.5, 5, inf }, [_]f64{ fmod(5.5, 2), fmod(-5.5, 2), fmod(5.5, -2), fmod(5, inf), fmod(-5, inf) });
     try t.expect(std.math.signbit(fmod(-6, 3)) and std.math.isNan(fmod(1, 0)) and std.math.isNan(fmod(inf, 2)));
     try t.expect(max(1, nan) == 1 and std.math.isNan(max(nan, 1)) and min(1, nan) == 1 and std.math.isNan(min(nan, 1)));

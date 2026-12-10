@@ -1,7 +1,8 @@
 -- the editor's ops and session against model.lua and session.lua, from coo/: zig-out/bin/plua parity/editor.lua
 -- [--sample|--all|--fixture]. altale's project goes through seeded steps (previews, cancels, commits, undos, redos,
--- remote batches, selections, ops applied outside the session) on the old lua and on coo: after each one the documents,
--- the inverse ops, the dirty lines, what changed and heard were given, and coo's change log replayed on a mirror agree.
+-- remote batches, selections, ops applied outside the session, gestures) on the old lua and on coo.editor: after each
+-- one the documents, the inverse ops, the dirty lines, what changed and heard were given agree, coo's mirror equals its
+-- json, and the tables of the mirror that lived through the step are the same tables.
 -- --fixture writes fixtures/editor/steps.json: 300 steps of history only, and the document they end on
 
 dofile("parity/stubs.lua")
@@ -14,6 +15,8 @@ local PROJECT = "fixtures/editor/altale.json"
 local FIXTURE = "fixtures/editor/steps.json"
 local mode = arg[1] or "--sample"
 local COUNT = mode == "--all" and 30000 or mode == "--fixture" and 300 or 3000
+-- the prefix of coo's ids, drawn before the seed so the steps stay those of the fixture
+local ZPREFIX = coo.editor.newId():sub(1, 4)
 math.randomseed(20261211)
 
 local CHILDREN, TRACKS, TPB = model.CHILDREN, model.TRACKS, model.TPB
@@ -42,12 +45,6 @@ local function differ(a, b, path)
   end
 end
 
-local function set(list)
-  local out = {}
-  for _, id in ipairs(list) do out[id] = true end
-  return out
-end
-
 local function copy(t)
   if type(t) ~= "table" then return t end
   local o = {}
@@ -55,59 +52,24 @@ local function copy(t)
   return o
 end
 
--- the mirror: coo's change log replayed on plain tables, values filled from the document by id -----------------------
-
-local mirror
-
-local function listAt(c)
-  if c.list == "bpm" or c.list == "lines" then return mirror[c.list] end
-  return mirror.lines[c.line][c.list]
+-- every table of coo's mirror by what it is: the root, its meta and lists, each object by id, each line's lists
+local function tables(z)
+  local t = { [""] = z, ["/meta"] = z.meta, ["/bpm"] = z.bpm, ["/lines"] = z.lines }
+  for _, b in ipairs(z.bpm) do t[b.id] = b end
+  for _, line in ipairs(z.lines) do
+    t[line.id] = line
+    for _, list in ipairs(CHILDREN) do
+      t[line.id .. "/" .. list] = line[list]
+      for _, o in ipairs(line[list]) do t[o.id] = o end
+    end
+  end
+  return t
 end
 
--- nil when the log replays, else what went wrong
-local function replay(changes, final)
-  local limbo, marked = {}, {}
-  for i, c in ipairs(changes) do
-    if c.what == "reset" then
-      mirror = copy(final)
-      return
-    elseif c.what == "remove" then
-      local o = table.remove(listAt(c), c.index)
-      if not o or o.id ~= c.id then return ("change %d removes %s, not %s"):format(i, o and o.id, c.id) end
-      limbo[c.id] = o
-    elseif c.what == "insert" then
-      local o = limbo[c.id] or { id = c.id }
-      if c.list == "lines" and not o.notes then
-        for _, list in ipairs(CHILDREN) do o[list] = {} end
-      end
-      table.insert(listAt(c), c.index, o)
-      marked[o] = true
-    elseif c.what == "set" then
-      local o = listAt(c)[c.index]
-      if not o or o.id ~= c.id then return ("change %d sets %s, not %s"):format(i, o and o.id, c.id) end
-      marked[o] = true
-    elseif c.what == "meta" then
-      mirror.meta[c.k] = copy(final.meta[c.k])
-    else
-      mirror[c.k] = copy(final[c.k])
-    end
-  end
-  local byId = {}
-  for _, b in ipairs(final.bpm) do byId[b.id] = b end
-  for _, line in ipairs(final.lines) do
-    byId[line.id] = line
-    for _, list in ipairs(CHILDREN) do
-      for _, o in ipairs(line[list]) do byId[o.id] = o end
-    end
-  end
-  for o in pairs(marked) do
-    local f = byId[o.id] or {}
-    for k, v in pairs(o) do
-      if type(v) ~= "table" and f[k] == nil then o[k] = nil end
-    end
-    for k, v in pairs(f) do
-      if type(v) ~= "table" then o[k] = v end
-    end
+-- nil when every table that lived through the step is the one it was
+local function kept(before, after)
+  for key, t in pairs(before) do
+    if after[key] ~= nil and not rawequal(after[key], t) then return ("%q: another table"):format(key) end
   end
 end
 
@@ -299,45 +261,47 @@ end
 
 -- the two sessions --------------------------------------------------------------------------------------------------
 
-local calls, heard, last = {}, {}, {}
+local calls, heard, zcalls, zheard, last = {}, {}, {}, {}, {}
 local S = newSession(doc, function(dirty) calls[#calls + 1] = dirty end, function(ops) heard[#heard + 1] = ops end)
-local Z = coo.editor_session(text)
-mirror = json.decode(Z:json())
+local zdoc = coo.editor.doc(text)
+local Z = coo.editor.session(zdoc, function(dirty) zcalls[#zcalls + 1] = dirty end,
+  function(ops) zheard[#zheard + 1] = ops end)
 
--- the steps: each draws its arguments, runs on both sides and gives what to compare beside the documents
+-- the steps: each draws its arguments, runs on both sides (coo on copies) and gives what to compare beside the
+-- documents
 local STEPS = {
   { 30, "preview", function()
     local ops = batch(false)
     last.ops = json.encode(ops)
+    Z.preview(copy(ops))
     S.preview(ops)
-    Z:preview(last.ops)
   end },
   { 8, "commit", function()
     S.commit()
-    Z:commit()
+    Z.commit()
   end },
   { 5, "commit ops", function()
     local ops = batch(false)
     last.ops = json.encode(ops)
+    Z.commit(copy(ops))
     S.commit(ops)
-    Z:commit(last.ops)
   end },
   { 8, "cancel", function()
     S.cancel()
-    Z:cancel()
+    Z.cancel()
   end },
   { 12, "undo", function()
     S.undo()
-    Z:undo()
+    Z.undo()
   end },
   { 8, "redo", function()
     S.redo()
-    Z:redo()
+    Z.redo()
   end },
   { 12, "remote", function()
     local ops = batch(not S.busy())
+    Z.remote(copy(ops))
     S.remote(ops)
-    Z:remote(json.encode(ops))
   end },
   { 5, "select", function()
     local held = objects()
@@ -346,36 +310,39 @@ local STEPS = {
     local line = math.random(3) > 1 and lineOf(held) or nil
     last.ids, last.line = json.list(ids), line
     S.select(ids, line)
-    Z:select(ids, line)
+    Z.select(copy(ids), line)
   end },
   { 8, "apply", function()
     if S.busy() then return { quiet = true } end
     local ops = batch(true)
+    local zinv, zdirty = coo.editor.apply(zdoc, copy(ops))
     local inv, dirty = model.apply(doc, ops)
-    local zinv, zdirty, changes = Z:apply(json.encode(ops))
-    return { inv = { inv, json.decode(zinv) }, dirty = { dirty, set(zdirty) }, changes = changes }
+    return { inv = { inv, zinv }, dirty = { dirty, zdirty } }
   end },
   { 2, "refused", function()
     if S.busy() then return { quiet = true } end
-    local before = Z:json()
-    if pcall(Z.remote, Z, json.encode(broken())) then return { failed = "zig takes a broken batch" } end
-    if Z:json() ~= before then return { failed = "a refused batch changed the document" } end
+    local before = coo.editor.json(zdoc)
+    if pcall(Z.remote, broken()) then return { failed = "zig takes a broken batch" } end
+    if coo.editor.json(zdoc) ~= before then return { failed = "a refused batch changed the document" } end
     return { quiet = true }
   end },
 }
 
--- the gestures of edit.lua against coo's: new ids from one counter on both sides, the ops (and what else a gesture
--- gives) compared, then previewed. copy and notesIn change nothing and stay out of the fixture
+-- the gestures of edit.lua against coo's: the lua's new ids from a counter, coo's renamed to them, the ops (and what
+-- else a gesture gives) compared, then previewed. copy and notesIn change nothing and stay out of the fixture
 
 local made = 0
-function model.newId()
-  local n, text = made, ""
-  made = made + 1
+local function editId(n)
+  local text = ""
   repeat
     text = ("0123456789abcdefghijklmnopqrstuvwxyz"):sub(n % 36 + 1, n % 36 + 1) .. text
     n = n // 36
   until n == 0
   return "edit" .. ("0"):rep(4 - #text) .. text
+end
+function model.newId()
+  made = made + 1
+  return editId(made - 1)
 end
 local edit = require("edit")
 
@@ -390,53 +357,49 @@ local function selection(held)
   return ids
 end
 
--- each draws its arguments from the document: the lua's call, coo's arguments, and how what else they give compares
+-- the same gesture of edit.lua and of coo, coo's given copies of the arguments
+local function both(name, ...)
+  local args = table.pack(...)
+  return function() return edit[name](doc, table.unpack(args, 1, args.n)) end,
+    function(z) return coo.editor[name](z, table.unpack(copy(args), 1, args.n)) end
+end
+
+-- the line of coo's mirror with that id
+local function zline(id)
+  for _, line in ipairs(zdoc.lines) do
+    if line.id == id then return line end
+  end
+end
+
+-- each draws its arguments from the document: the lua's call and coo's, previewed, or for those changing nothing
+-- what the lua gives, coo's call and how to read what it gives
 local GESTURES = {
   { "placeNote", function(held)
     if #held.lines == 0 then return end
     local line, n = pick(held.lines).id, note(held)
     local hold = math.random(2) == 1 and math.random(-2, 8) * 315 or nil
     local id = math.random(4) == 1 and idOf(held.notes, 0.5) or nil
-    return function() return edit.placeNote(doc, line, { type = n.type, beat = n.beat, x = n.x, above = n.above,
-      hold = hold, id = id }) end, table.pack(line, n.type, n.beat, n.x, n.above, hold, id)
+    return both("placeNote", line, { type = n.type, beat = n.beat, x = n.x, above = n.above, hold = hold, id = id })
   end },
   { "setHold", function(held)
-    local id, hold = idOf(held.children, 0.9), math.random(-2, 10) * 315
-    return function() return edit.setHold(doc, id, hold) end, table.pack(id, hold)
+    return both("setHold", idOf(held.children, 0.9), math.random(-2, 10) * 315)
   end },
   { "move", function(held)
     local ids = selection(held)
     local dTick = math.random(2) == 1 and math.random(-64, 64) * 315 or math.random(-20 * TPB, 20 * TPB)
-    local dx = math.random(3) == 1 and 0 or real() / 3
-    return function() return edit.move(doc, ids, dTick, dx) end, table.pack(ids, dTick, dx)
+    return both("move", ids, dTick, math.random(3) == 1 and 0 or real() / 3)
   end },
-  { "flipSide", function(held)
-    local ids = selection(held)
-    return function() return edit.flipSide(doc, ids) end, table.pack(ids)
-  end },
-  { "mirror", function(held)
-    local ids = selection(held)
-    return function() return edit.mirror(doc, ids) end, table.pack(ids)
-  end },
-  { "setSpeed", function(held)
-    local ids, speed = selection(held), VALUES.speed()
-    return function() return edit.setSpeed(doc, ids, speed) end, table.pack(ids, speed)
-  end },
-  { "setType", function(held)
-    local ids, kind = selection(held), VALUES.type()
-    return function() return edit.setType(doc, ids, kind) end, table.pack(ids, kind)
-  end },
-  { "remove", function(held)
-    local ids = selection(held)
-    return function() return edit.remove(doc, ids) end, table.pack(ids)
-  end },
+  { "flipSide", function(held) return both("flipSide", selection(held)) end },
+  { "mirror", function(held) return both("mirror", selection(held)) end },
+  { "setSpeed", function(held) return both("setSpeed", selection(held), VALUES.speed()) end },
+  { "setType", function(held) return both("setType", selection(held), VALUES.type()) end },
+  { "remove", function(held) return both("remove", selection(held)) end },
   { "paste", function(held)
     local ids, at, line = selection(held), tick(held), lineOf(held)
-    return function() return edit.paste(doc, edit.copy(doc, ids), at, line) end, table.pack(ids, at, line)
+    return function() return edit.paste(doc, edit.copy(doc, ids), at, line) end,
+      function(z) return coo.editor.paste(z, coo.editor.copy(z, copy(ids)), at, line) end
   end },
-  { "addLine", function()
-    return function() return edit.addLine(doc) end, table.pack()
-  end },
+  { "addLine", function() return both("addLine") end },
   { "copy", quiet = true, function(held)
     local ids = selection(held)
     local clip = edit.copy(doc, ids)
@@ -446,52 +409,74 @@ local GESTURES = {
       v.id = nil
       items[i] = { list = item.list, line = item.line, v = v }
     end
-    return { origin = clip.origin ~= math.huge and clip.origin or nil, items = items }, table.pack(ids), json.decode
+    return { origin = clip.origin ~= math.huge and clip.origin or nil, items = items },
+      function() return coo.editor.copy(zdoc, copy(ids)) end, json.decode
   end },
   { "notesIn", quiet = true, function(held)
     if #held.lines == 0 then return end
     local line, t0, x0 = pick(held.lines), tick(held), real()
     local t1, x1 = t0 + math.random(-4, 64) * 315, x0 + math.random() * 2
-    return edit.notesIn(line, t0, t1, x0, x1), table.pack(line.id, t0, t1, x0, x1)
+    return edit.notesIn(line, t0, t1, x0, x1), function() return coo.editor.notesIn(zline(line.id), t0, t1, x0, x1) end
   end },
 }
 
+-- coo's new ids (its prefix) renamed to the lua's in the order they first appear, from start on
+local function renamer(start)
+  local map, n = {}, 0
+  local function id(text)
+    if type(text) ~= "string" or text:sub(1, 4) ~= ZPREFIX then return text end
+    if not map[text] then map[text], n = editId(start + n), n + 1 end
+    return map[text]
+  end
+  return function(ops, more)
+    for _, o in ipairs(ops) do
+      o.id, o["in"] = id(o.id), id(o["in"])
+      if type(o.v) == "table" then o.v.id = id(o.v.id) end
+    end
+    if type(more) == "table" then
+      for i, x in ipairs(more) do more[i] = id(x) end
+    else
+      more = id(more)
+    end
+    return ops, more, n
+  end
+end
+
 -- a gesture previewed on both sides
-local function previewed(name, draw)
-  local lua, extra, args, start, text, count, zextra
+local function previewed(draw)
+  local lua, extra, zig, start, zops, zextra, count
   S.preview(function()
     start = made
     local call
-    call, args = draw(objects())
+    call, zig = draw(objects())
     if call then lua, extra = call() end
     lua = json.list(copy(lua or {}))
     return lua
   end)
-  Z:preview(function(z)
-    if not args then return "[]" end
-    text, count, zextra = coo.editor_edit(z, start, name, table.unpack(args, 1, args.n))
-    return text
+  Z.preview(function(z)
+    if not zig then return {} end
+    zops, zextra, count = renamer(start)(zig(z))
+    return zops
   end)
   last["do"], last.ops = "preview", json.encode(lua)
-  if not args then return end
-  local found = count ~= made and ("ids: lua made %d, zig %d"):format(made - start, count - start)
-    or differ(lua, json.decode(text), "ops") or differ(extra or false, zextra or false, "gives")
+  if not zig then return end
+  local found = count ~= made - start and ("ids: lua made %d, zig %d"):format(made - start, count)
+    or differ(lua, zops, "ops") or differ(extra or false, zextra or false, "gives")
   return found and { failed = found }
 end
 
 -- a gesture that changes nothing, on the document as it is
-local function looked(name, draw)
-  local lua, args, read = draw(objects())
-  if not args then return { quiet = true } end
-  local _, _, zextra = coo.editor_edit(Z, made, name, table.unpack(args, 1, args.n))
-  local found = differ(lua, (read or function(x) return x end)(zextra), "gives")
+local function looked(draw)
+  local lua, zig, read = draw(objects())
+  if not zig then return { quiet = true } end
+  local found = differ(lua, (read or function(x) return x end)(zig()), "gives")
   return found and { failed = found } or { quiet = true }
 end
 
 for _, g in ipairs(GESTURES) do
   local name, draw = g[1], g[2]
   if not (g.quiet and mode == "--fixture") then
-    STEPS[#STEPS + 1] = { 3, name, function() return (g.quiet and looked or previewed)(name, draw) end }
+    STEPS[#STEPS + 1] = { 3, name, function() return (g.quiet and looked or previewed)(draw) end }
   end
 end
 
@@ -519,39 +504,40 @@ end
 local same, different, notes = {}, {}, {}
 local fixture = {}
 
-local function check(name, extra)
-  local final = json.decode(Z:json())
+local function check(name, extra, before)
+  local final = json.decode(coo.editor.json(zdoc))
   local found = differ(doc, final, "doc")
   if extra and extra.failed then found = extra.failed end
   if not found and extra and extra.inv then
     found = differ(extra.inv[1], extra.inv[2], "inv") or differ(extra.dirty[1], extra.dirty[2], "dirty")
   end
-  local tells, zdirty, zheard, changes = Z:report()
-  if extra and (extra.changes or extra.quiet) then
-    changes = extra.changes or {}
-  elseif not found then
-    local union = {}
+  if not found and not (extra and (extra.inv or extra.quiet)) then
+    -- the lua calls changed twice for an undo ending a gesture, coo once with the lines of both
+    local union, zunion = {}, {}
     for _, d in ipairs(calls) do
       for id in pairs(d) do union[id] = true end
     end
-    if (#calls > 0) ~= tells then
-      found = ("changed: lua calls it %d times, zig %s"):format(#calls, tells and "tells" or "does not")
+    for _, d in ipairs(zcalls) do
+      for id in pairs(d) do zunion[id] = true end
     end
-    found = found or differ(union, set(zdirty), "changed")
-    if #heard > 1 then found = "heard twice" end
-    found = found or differ(heard[1] or false, zheard and json.decode(zheard) or false, "heard")
+    if (#calls > 0) ~= (#zcalls > 0) or #zcalls > 1 then
+      found = ("changed: lua calls it %d times, zig %d"):format(#calls, #zcalls)
+    end
+    found = found or differ(union, zunion, "changed")
+    if #heard > 1 or #zheard > 1 then found = "heard twice" end
+    found = found or differ(heard[1] or false, zheard[1] or false, "heard")
   end
   if not found then
-    found = (S.busy() ~= Z:busy() and "busy") or (S.canUndo() ~= Z:canUndo() and "canUndo")
-      or (S.canRedo() ~= Z:canRedo() and "canRedo") or (S.line ~= Z:line() and "line")
-      or differ(S.selected(), Z:selected(), "selected")
+    found = (S.busy() ~= Z.busy() and "busy") or (S.canUndo() ~= Z.canUndo() and "canUndo")
+      or (S.canRedo() ~= Z.canRedo() and "canRedo") or (S.line ~= Z.line and "line")
+      or differ(S.selected(), Z.selected(), "selected")
   end
-  found = found or replay(changes, final) or differ(mirror, final, "mirror")
+  found = found or differ(zdoc, final, "mirror") or kept(before, tables(zdoc))
   same[name], different[name] = same[name] or 0, different[name] or 0
   if found then
     different[name] = different[name] + 1
     if #notes < 100 then notes[#notes + 1] = ("step %d (%s): %s"):format(#fixture, name, found) end
-    -- the two sides went apart: start them again from coo's document
+    -- the two sides went apart: stop there
     return false
   end
   same[name] = same[name] + 1
@@ -560,11 +546,12 @@ end
 
 for _ = 1, COUNT do
   local step = draw()
-  calls, heard, last = {}, {}, { ["do"] = step[2] }
+  calls, heard, zcalls, zheard, last = {}, {}, {}, {}, { ["do"] = step[2] }
+  local before = tables(zdoc)
   local ok, extra = pcall(step[3])
   if not ok then extra = { failed = "raises " .. tostring(extra) .. (heard[1] and " after lua heard " .. json.encode(heard[1]) or "") } end
   fixture[#fixture + 1] = last
-  if not check(step[2], extra) then break end
+  if not check(step[2], extra, before) then break end
 end
 
 local failed = false

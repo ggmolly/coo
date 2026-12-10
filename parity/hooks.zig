@@ -6,10 +6,5 @@ pub fn open(L: ?*c.lua_State) void {
     inline for (.{
         @import("json_echo.zig"),
         @import("hook_chart.zig"),
-        @import("hook_editor_doc.zig"),
-        @import("hook_editor_ops.zig"),
-        @import("hook_editor_edit.zig"),
-        @import("hook_editor_bake.zig"),
-        @import("hook_editor_link.zig"),
     }) |hook| hook.open(L);
 }

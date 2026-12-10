@@ -49,8 +49,8 @@ end
 local text = assert(host.read(PROJECT))
 local mirror = phigrospp.json.decode(text)
 for _, class in ipairs({
-  { "doc", function() return coo.editor_doc(text) end },
-  { "write", function() return phigrospp.json.decode(coo.editor_write(text)) end },
+  { "doc", function() return coo.editor.doc(text) end },
+  { "write", function() return phigrospp.json.decode(coo.editor.json(coo.editor.doc(text))) end },
 }) do
   local ok, tree = pcall(class[2])
   local found = not ok and "zig raises " .. tostring(tree) or differ(mirror, tree, "")
@@ -103,7 +103,7 @@ local sets = {}
 do
   local same, different, notes = 0, 0, {}
   for i, list in ipairs(LISTS) do
-    local old, new = model.tempo(list), coo.editor_tempo(list)
+    local old, new = model.tempo(list), coo.editor.tempo(list)
     sets[i] = { old = old, new = new }
     local found = #old ~= #new and "lengths" or differ(old, new, "")
     if found then
@@ -142,19 +142,19 @@ end
 
 compare("secOf", function()
   local i, t = math.random(#LISTS), tick()
-  return model.secOf(sets[i].old, t), coo.editor_secOf(sets[i].new, t), ("list %d tick %a"):format(i, t)
+  return model.secOf(sets[i].old, t), coo.editor.secOf(sets[i].new, t), ("list %d tick %a"):format(i, t)
 end)
 compare("tickOf", function()
   local i, s = math.random(#LISTS), sec()
-  return model.tickOf(sets[i].old, s), coo.editor_tickOf(sets[i].new, s), ("list %d sec %a"):format(i, s)
+  return model.tickOf(sets[i].old, s), coo.editor.tickOf(sets[i].new, s), ("list %d sec %a"):format(i, s)
 end)
 compare("snap", function()
   local t, d = tick(), DIVISORS[math.random(#DIVISORS)]
-  return model.snap(t, d), coo.editor_snap(t, d), ("tick %a divisor %a"):format(t, d)
+  return model.snap(t, d), coo.editor.snap(t, d), ("tick %a divisor %a"):format(t, d)
 end)
 compare("gridOf", function()
   local t = tick()
-  return model.gridOf(t), coo.editor_gridOf(t), ("tick %a"):format(t)
+  return model.gridOf(t), coo.editor.gridOf(t), ("tick %a"):format(t)
 end)
 
 os.exit(failed and 1 or 0)

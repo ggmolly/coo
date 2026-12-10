@@ -93,12 +93,12 @@ local rows = {}
 for g, game in ipairs(HAVES) do
   for w, window in ipairs(HAVES) do
     local o, side = outcome(game, window)
-    local what, by = coo.link_outcome(game, window)
-    -- ask's project or version is the ids' to tell: coo gives no side
+    local what, by = coo.editor.outcome(game, window)
+    -- link.zig's own table: ask's project or version is the ids' to tell
     local want = side
     if o == "ask" then want = nil end
     local problem
-    if o ~= what or want ~= by then
+    if o ~= what or side ~= by then
       problem = ("lua %s %s, zig %s %s"):format(o, tostring(side), what, tostring(by))
     end
     count("outcome", problem, g .. "x" .. w)
@@ -115,6 +115,7 @@ end
 
 local text = assert(host.read(PROJECT))
 local doc = json.decode(text)
+local zdoc = coo.editor.doc(text)
 local mine = snapshot(doc)
 
 -- the root's sets by key: lua gives them in pairs order
@@ -127,8 +128,11 @@ local function split(ops)
 end
 
 for _, limit in ipairs({ 12000, 1000, 200 }) do
-  local whole, parts = coo.link_snapshot(text, limit)
-  local theirs = json.decode(whole)
+  local parts = coo.editor.snapshot(zdoc, limit)
+  local theirs = {}
+  for _, part in ipairs(parts) do
+    for _, op in ipairs(part) do theirs[#theirs + 1] = op end
+  end
   if limit == 12000 then
     local a, b = split(mine)
     local c, d = split(theirs)
@@ -140,13 +144,14 @@ for _, limit in ipairs({ 12000, 1000, 200 }) do
   -- the parts' sizes, joined, and each within the limit but for an op alone
   local joined, problem = {}, nil
   if #luaParts ~= #parts then problem = ("lua %d parts, zig %d"):format(#luaParts, #parts) end
-  for k, part in ipairs(parts) do
-    local ops = json.decode(part)
+  for k, ops in ipairs(parts) do
+    local size = 0
+    for _, op in ipairs(ops) do size = size + #json.encode(op) + 1 end
     if not problem and #ops ~= #luaParts[k] then
       problem = ("part %d: lua %d ops, zig %d"):format(k, #luaParts[k], #ops)
     end
-    if not problem and #part - 1 > limit and #ops > 1 then
-      problem = ("part %d: %d bytes over %d"):format(k, #part - 1, limit)
+    if not problem and size > limit and #ops > 1 then
+      problem = ("part %d: %d bytes over %d"):format(k, size, limit)
     end
     for _, op in ipairs(ops) do joined[#joined + 1] = op end
   end
@@ -168,7 +173,7 @@ for i = 1, TRANSPORTS do
   local lt = follow(tr, now, 0)
   local clock = lt + (math.random() - 0.5) * (math.random() < 0.5 and 1 or 0.004)
   local _, seeked = follow(tr, now, clock)
-  local zt, zoff = coo.link_target(tr, now), coo.link_off(tr, clock, now)
+  local zt, zoff = coo.editor.target(tr, now), coo.editor.off(tr, clock, now)
   local problem
   if bits(lt) ~= bits(zt) then
     problem = ("target lua %a, zig %a"):format(lt, zt)

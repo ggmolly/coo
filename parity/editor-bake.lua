@@ -45,7 +45,7 @@ end
 
 -- the .phc of a project's text, by the old lua then the old phc.c, and by coo
 local function lua(text) return outcome(function() return old.tophc(bake.bake(json.decode(text))) end) end
-local function zig(text) return outcome(function() return coo.editor_bake(text) end) end
+local function zig(text) return outcome(function() return coo.editor.phc(coo.editor.doc(text)) end) end
 
 -- a tree by value: lua writes block areas in its hash order and %.17g, the ts and coo in the project's order and
 -- shortest (parity/DISAGREEMENTS.md)
@@ -205,12 +205,39 @@ local EDITS = {
   end,
 }
 
-local baker = coo.editor_baker()
+-- the ops taking a coo document to p: a put of everything p holds, a del of what it lost. puts that change nothing
+-- leave their lines clean, so the binding's own forget decides what bakes again
+local function sync(z)
+  local ops, kept = {}, {}
+  if z.offset ~= p.offset then ops[#ops + 1] = { op = "set", id = "root", k = "offset", v = p.offset } end
+  for _, b in ipairs(p.bpm) do
+    ops[#ops + 1], kept[b.id] = { op = "put", list = "bpm", v = b }, true
+  end
+  for _, line in ipairs(p.lines) do
+    for _, list in ipairs({ "notes", "x", "y", "rotate", "alpha", "speed" }) do
+      for _, o in ipairs(line[list]) do
+        ops[#ops + 1], kept[o.id] = { op = "put", list = list, ["in"] = line.id, v = o }, true
+      end
+    end
+  end
+  for _, b in ipairs(z.bpm) do
+    if not kept[b.id] then ops[#ops + 1] = { op = "del", id = b.id } end
+  end
+  for _, line in ipairs(z.lines) do
+    for _, list in ipairs({ "notes", "x", "y", "rotate", "alpha", "speed" }) do
+      for _, o in ipairs(line[list]) do
+        if not kept[o.id] then ops[#ops + 1] = { op = "del", id = o.id } end
+      end
+    end
+  end
+  coo.editor.apply(z, ops)
+end
+
+local z = coo.editor.doc(json.encode(p))
 local rounds = all and 2000 or 200
 same, different, notes = 0, 0, {}
 local text = json.encode(p)
-local ok, first = pcall(baker.bake, baker, text, nil)
-assert(ok, first)
+assert(coo.editor.phc(z))
 assert(bake.bake(p))
 for round = 1, rounds do
   local dirty = EDITS[math.random(1, #EDITS)]()
@@ -220,7 +247,10 @@ for round = 1, rounds do
   bake.forget(set)
   local cachedLua = outcome(bake.bake, p)
   local freshLua = outcome(bake.bake, json.decode(text))
-  local cachedZig = outcome(function() return baker:bake(text, dirty) end)
+  local cachedZig = outcome(function()
+    sync(z)
+    return coo.editor.phc(z)
+  end)
   local freshZig = zig(text)
   local diff = differ(round .. " lua cached", freshLua, cachedLua)
     or differ(round .. " zig fresh", outcome(old.tophc, freshLua), freshZig)

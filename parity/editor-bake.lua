@@ -47,6 +47,29 @@ end
 local function lua(text) return outcome(function() return old.tophc(bake.bake(json.decode(text))) end) end
 local function zig(text) return outcome(function() return coo.editor_bake(text) end) end
 
+-- a tree by value: lua writes block areas in its hash order and %.17g, the ts and coo in the project's order and
+-- shortest (parity/DISAGREEMENTS.md)
+local function equal(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+  for k, v in pairs(a) do
+    if not equal(v, b[k]) then return false end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then return false end
+  end
+  return true
+end
+
+-- nil when the two .phc differ only by how their block areas are written
+local function blocks(id, a, b)
+  local found = differ(id, a, b)
+  if not found or a:sub(1, 7) == "raises " or b:sub(1, 7) == "raises " then return found end
+  local x, y = old.phc(a), old.phc(b)
+  local cut, cut2 = x:find(',"blockAreaList":', 1, true), y:find(',"blockAreaList":', 1, true)
+  if not cut or cut ~= cut2 or x:sub(1, cut) ~= y:sub(1, cut) then return found end
+  if not equal(json.decode("{" .. x:sub(cut + 1)), json.decode("{" .. y:sub(cut + 1))) then return found end
+end
+
 local failed = false
 local function report(class, same, different, skipped, notes)
   print(("%s: %d same, %d different, %d skipped"):format(class, same, different, skipped))
@@ -66,7 +89,7 @@ local ids = pcall(host.list, PROJECTS) and host.list(PROJECTS) or {}
 local same, different, notes = 0, 0, {}
 for _, id in ipairs(sample(ids)) do
   local text = assert(host.read(PROJECTS .. "/" .. id .. "/project.json"))
-  local diff = differ(id, lua(text), zig(text))
+  local diff = blocks(id, lua(text), zig(text))
   if diff then different, notes[#notes + 1] = different + 1, diff else same = same + 1 end
 end
 report("official", same, different, 0, notes)

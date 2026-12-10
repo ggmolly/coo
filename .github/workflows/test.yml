@@ -11,3 +11,6 @@ jobs:
           submodules: false
       - uses: cachix/install-nix-action@v31
       - run: nix-shell --run 'zig build test && zig build wasm && bun test ts'
+      # llvm drops the last value of a switch over a u3 (an 8 member enum) with an else prong:
+      # list every prong, or switch on a u8, so no release build holds such a table
+      - run: nix-shell --run "zig build ir && ! grep -En 'switch\.[a-z]+[0-9]* = zext i([1-7]|9|1[0-5]) ' zig-out/ir/*.ll"

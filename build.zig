@@ -160,6 +160,11 @@ pub fn build(b: *Build) void {
     if (libc) |path| lib.setLibCFile(path);
     b.step("lib", "Build zig-out/lib/libcoo.a").dependOn(&b.addInstallArtifact(lib, .{}).step);
 
+    const ir = b.step("ir", "Write the release builds' LLVM IR to zig-out/ir");
+    ir.dependOn(&b.addInstallFile(wasm.getEmittedLlvmIr(), "ir/wasm.ll").step);
+    ir.dependOn(&b.addInstallFile(lib.getEmittedLlvmIr(), "ir/lib.ll").step);
+    ir.dependOn(&b.addInstallFile(cli.getEmittedLlvmIr(), "ir/cli.ll").step);
+
     // temporary: the old lua and c next to the new, for the parity scripts
     const old = b.graph.cwdRelativePath("../mod");
     var compared = Graph.init(b, .{ .target = musl, .optimize = .fast, .libc = true, .lua = old.path(b, "vendor/lua") });

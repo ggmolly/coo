@@ -6,7 +6,6 @@ const base = @import("base");
 
 pub const model = @import("model.zig");
 pub const container = @import("container.zig");
-pub const json = @import("json.zig");
 
 /// type: 1 tap, 2 drag, 3 hold, 4 flick
 pub const Note = extern struct { time: i64, pos: f32, hold: f32, speed: f32, fp: f32, type: u8 };
@@ -59,14 +58,195 @@ pub fn encode(gpa: Allocator, chart: *const Chart, out: *std.ArrayList(u8)) Allo
     return container.encode(gpa, chart, out);
 }
 
-/// phc.c read_chart's rules, refusing with `bad chart json at byte %d`. `text` may be freed once it returns
-pub fn parseJson(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Chart {
-    return json.parse(arena, text, diag);
+// a json number, never the string std's floats also take
+const Num = struct {
+    x: f64,
+
+    pub fn jsonParse(arena: Allocator, source: *std.json.Scanner, _: std.json.ParseOptions) !Num {
+        return switch (try source.nextAlloc(arena, .alloc_if_needed)) {
+            inline .number, .allocated_number => |s| .{ .x = try std.fmt.parseFloat(f64, s) },
+            else => error.UnexpectedToken,
+        };
+    }
+
+    fn float(n: Num) error{InvalidNumber}!f32 {
+        const f: f32 = @floatCast(n.x);
+        return if (std.math.isFinite(f)) f else error.InvalidNumber;
+    }
+
+    fn int(n: Num) error{InvalidNumber}!i64 {
+        return if (n.x == @floor(n.x) and @abs(n.x) <= 9007199254740992.0) @intFromFloat(n.x) else error.InvalidNumber;
+    }
+};
+
+// an event of its kind's keys, shape 1 with the floorPosition of a speed event or the start2 and end2 of the others
+fn Timed(comptime speed: bool) type {
+    const Keys = if (speed)
+        struct { startTime: Num, endTime: Num, value: Num, floorPosition: ?Num = null }
+    else
+        struct { startTime: Num, endTime: Num, start: Num, end: Num, start2: ?Num = null, end2: ?Num = null };
+    return extern struct {
+        e: Event,
+
+        pub fn jsonParse(arena: Allocator, source: *std.json.Scanner, options: std.json.ParseOptions) !@This() {
+            const k = try std.json.innerParse(Keys, arena, source, options);
+            var e = std.mem.zeroes(Event);
+            e.start = try k.startTime.float();
+            e.end = try k.endTime.float();
+            if (speed) {
+                e.a = try k.value.float();
+                if (k.floorPosition) |fp| e.b = try fp.float();
+                e.shape = @intFromBool(k.floorPosition != null);
+            } else {
+                e.a = try k.start.float();
+                e.b = try k.end.float();
+                if ((k.start2 == null) != (k.end2 == null)) return error.MissingField;
+                if (k.start2) |a2| e.a2 = try a2.float();
+                if (k.end2) |b2| e.b2 = try b2.float();
+                e.shape = @intFromBool(k.start2 != null);
+            }
+            return .{ .e = e };
+        }
+    };
 }
 
-/// phc.c put_chart's text
+const NoteJson = extern struct {
+    q: Note,
+
+    pub fn jsonParse(arena: Allocator, source: *std.json.Scanner, options: std.json.ParseOptions) !NoteJson {
+        const Keys = struct { type: Num, time: Num, positionX: Num, holdTime: Num, speed: Num, floorPosition: Num };
+        const k = try std.json.innerParse(Keys, arena, source, options);
+        const kind = try k.type.int();
+        if (kind < 1 or kind > 4) return error.InvalidNumber;
+        return .{ .q = .{ .type = @intCast(kind), .time = try k.time.int(), .pos = try k.positionX.float(), .hold = try k.holdTime.float(), .speed = try k.speed.float(), .fp = try k.floorPosition.float() } };
+    }
+};
+
+// a list kept as its text, without its brackets' spaces: an empty one as ""
+const Blocks = struct {
+    text: []const u8,
+
+    pub fn jsonParse(_: Allocator, source: *std.json.Scanner, _: std.json.ParseOptions) !Blocks {
+        if (try source.peekNextTokenType() != .array_begin) return error.UnexpectedToken;
+        const from = source.cursor;
+        _ = try source.next();
+        if (try source.peekNextTokenType() == .array_end) {
+            _ = try source.next();
+            return .{ .text = "" };
+        }
+        try source.skipUntilStackHeight(source.stackHeight() - 1);
+        return .{ .text = source.input[from..source.cursor] };
+    }
+};
+
+const LineJson = struct {
+    bpm: Num,
+    speedEvents: []Timed(true),
+    notesAbove: []NoteJson,
+    notesBelow: []NoteJson,
+    judgeLineMoveEvents: []Timed(false),
+    judgeLineRotateEvents: []Timed(false),
+    judgeLineDisappearEvents: []Timed(false),
+    numOfNotes: ?Num = null,
+    numOfNotesAbove: ?Num = null,
+    numOfNotesBelow: ?Num = null,
+};
+
+const ChartJson = struct { formatVersion: Num, offset: Num, judgeLineList: []LineJson, numOfNotes: ?Num = null, blockAreaList: ?Blocks = null };
+
+/// phc.c read_chart's rules through std.json, refusing with `bad chart json at byte %d`. `text` may be freed once it
+/// returns
+pub fn parseJson(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Chart {
+    var scanner: std.json.Scanner = .initCompleteInput(arena, text);
+    var where: std.json.Diagnostics = .{};
+    scanner.enableDiagnostics(&where);
+    return chartOf(arena, &scanner) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            // the byte named is the value refused: an unknown key's is past its colon
+            var at: usize = @intCast(where.getByteOffset());
+            if (err == error.UnknownField) at = std.mem.findNonePos(u8, text, at, " \t\n\r:") orelse text.len;
+            return diag.refusef(arena, "bad chart json at byte {d}", .{at});
+        },
+    };
+}
+
+fn chartOf(arena: Allocator, scanner: *std.json.Scanner) !Chart {
+    const got = try std.json.parseFromTokenSourceLeaky(ChartJson, arena, scanner, .{});
+    const lines = try arena.alloc(Line, got.judgeLineList.len);
+    // a chart of more lines and list items than a file may hold is refused as the encoder's count does
+    var items: usize = lines.len;
+    for (got.judgeLineList, lines) |l, *line| {
+        const counts = [3]?Num{ l.numOfNotes, l.numOfNotesAbove, l.numOfNotesBelow };
+        line.* = .{
+            .bpm = try l.bpm.float(),
+            .counted = counts[0] != null and counts[1] != null and counts[2] != null,
+            .counts = .{ 0, 0, 0 },
+            .speed = @ptrCast(l.speedEvents),
+            .above = @ptrCast(l.notesAbove),
+            .below = @ptrCast(l.notesBelow),
+            .move = @ptrCast(l.judgeLineMoveEvents),
+            .rotate = @ptrCast(l.judgeLineRotateEvents),
+            .alpha = @ptrCast(l.judgeLineDisappearEvents),
+        };
+        if (line.counted) {
+            for (counts, &line.counts) |n, *c| c.* = try n.?.int();
+        } else if (counts[0] != null or counts[1] != null or counts[2] != null) return error.MissingField;
+        items += line.speed.len + line.above.len + line.below.len + line.move.len + line.rotate.len + line.alpha.len;
+    }
+    if (items > MAX_COUNT) return error.Overflow;
+    const blocks = if (got.blockAreaList) |b| b.text else "";
+    return .{
+        .version = try got.formatVersion.int(),
+        .shape = if (got.numOfNotes != null) 1 else if (got.blockAreaList != null and blocks.len == 0) 2 else 0,
+        .notes = if (got.numOfNotes) |n| try n.int() else 0,
+        .offset = try got.offset.float(),
+        .lines = lines,
+        .blocks = if (blocks.len != 0) try std.mem.concat(arena, u8, &.{ ",\"blockAreaList\":", blocks, "}" }) else null,
+        .extras = null,
+    };
+}
+
+// with all the keys of its kind, the game reads 0 for the floorPosition or start2/end2 an event doesn't have
+fn putTimed(w: *Writer, comptime key: []const u8, list: []const Event, comptime speed: bool) Writer.Error!void {
+    try w.writeAll(",\"" ++ key ++ "\":[");
+    for (list, 0..) |e, i| {
+        if (i > 0) try w.writeByte(',');
+        if (speed) {
+            try w.print("{{\"startTime\":{d},\"endTime\":{d},\"value\":{d},\"floorPosition\":{d}}}", .{ e.start, e.end, e.a, e.b });
+        } else {
+            try w.print("{{\"startTime\":{d},\"endTime\":{d},\"start\":{d},\"end\":{d},\"start2\":{d},\"end2\":{d}}}", .{ e.start, e.end, e.a, e.b, e.a2, e.b2 });
+        }
+    }
+    try w.writeByte(']');
+}
+
+fn putNotes(w: *Writer, comptime key: []const u8, list: []const Note) Writer.Error!void {
+    try w.writeAll(",\"" ++ key ++ "\":[");
+    for (list, 0..) |q, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{{\"type\":{d},\"time\":{d},\"positionX\":{d},\"holdTime\":{d},\"speed\":{d},\"floorPosition\":{d}}}", .{ q.type, q.time, q.pos, q.hold, q.speed, q.fp });
+    }
+    try w.writeByte(']');
+}
+
+/// the chart as the game reads it (shortest decimals of its floats), without the note counts it computes itself.
+/// the block areas' text ends it
 pub fn writeJson(chart: *const Chart, w: *Writer) Writer.Error!void {
-    return json.write(chart, w);
+    try w.print("{{\"formatVersion\":{d},\"offset\":{d},\"judgeLineList\":[", .{ chart.version, chart.offset });
+    for (chart.lines, 0..) |*l, j| {
+        if (j > 0) try w.writeByte(',');
+        try w.print("{{\"bpm\":{d}", .{l.bpm});
+        try putTimed(w, "speedEvents", l.speed, true);
+        try putNotes(w, "notesAbove", l.above);
+        try putNotes(w, "notesBelow", l.below);
+        try putTimed(w, "judgeLineMoveEvents", l.move, false);
+        try putTimed(w, "judgeLineRotateEvents", l.rotate, false);
+        try putTimed(w, "judgeLineDisappearEvents", l.alpha, false);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+    try w.writeAll(chart.blocks orelse "}");
 }
 
 pub fn clone(arena: Allocator, chart: *const Chart) Allocator.Error!Chart {
@@ -117,7 +297,6 @@ pub fn eql(a: *const Chart, b: *const Chart) bool {
 test {
     _ = model;
     _ = container;
-    _ = json;
 }
 
 const testing = std.testing;
@@ -137,7 +316,9 @@ test "the fixtures decode to the old text and survive encoding" {
     inline for (.{ "tap", "patched", "blocks", "extras" }) |name| {
         const file = @field(fixtures, name);
         const chart = try decode(arena, file, &diag);
-        try testing.expectEqualStrings(@field(fixtures, name ++ "_json"), try jsonOf(arena, &chart));
+        // the old text, its numbers in %.9g, reads as the chart does
+        const old = try parseJson(arena, @field(fixtures, name ++ "_json"), &diag);
+        try testing.expectEqualStrings(try jsonOf(arena, &chart), try jsonOf(arena, &old));
         var out: std.ArrayList(u8) = .empty;
         try encode(arena, &chart, &out);
         const again = try decode(arena, out.items, &diag);
@@ -154,7 +335,8 @@ test "the fixtures decode to the old text and survive encoding" {
     try testing.expectError(error.Refused, decode(arena, "\x05\x01\x01", &diag));
     try testing.expectEqualStrings("broken .phc file", diag.message);
     try testing.expectError(error.Refused, parseJson(arena, "{\"formatVersion\":3,\"offset\":0x1p3}", &diag));
-    try testing.expectEqualStrings("bad chart json at byte 33", diag.message);
+    try testing.expectEqualStrings("bad chart json at byte 29", diag.message);
+    try testing.expectError(error.Refused, parseJson(arena, "{\"formatVersion\":3,\"offset\":\"1\",\"judgeLineList\":[]}", &diag));
 }
 
 // what a decode may take: past it the allocator fails, as the C's calloc does on a file asking for too much

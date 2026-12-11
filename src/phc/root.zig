@@ -244,12 +244,16 @@ const POW10 = pow10: {
     break :pow10 all;
 };
 
+// the text of a non-integer float, kept by its bits: a value often comes again (an event starts where the last ended)
+const Seen = struct { bits: u32 = std.math.maxInt(u32), len: usize = 0, text: [24]u8 = undefined };
+
 const Text = struct {
     buf: []u8,
     n: usize = 0,
+    seen: *[16]Seen,
 
-    fn begin(w: *Writer) Writer.Error!Text {
-        return .{ .buf = try w.writableSliceGreedy(ITEM) };
+    fn begin(w: *Writer, seen: *[16]Seen) Writer.Error!Text {
+        return .{ .buf = try w.writableSliceGreedy(ITEM), .seen = seen };
     }
 
     fn end(t: Text, w: *Writer) void {
@@ -300,18 +304,30 @@ const Text = struct {
         const a = @abs(x);
         if (std.math.signbit(x)) t.put("-");
         if (a < 1 << 24 and a == @floor(a)) return t.digits(@intFromFloat(a), 0);
-        const d = std.fmt.float.binaryToDecimal(u64, @as(u32, @bitCast(a)), 23, 8, false, &std.fmt.float.Backend64_TablesFull);
+        const bits: u32 = @bitCast(a);
+        const seen = &t.seen[bits *% 0x9E3779B1 >> 28];
+        if (seen.bits == bits) {
+            t.buf[t.n..][0..24].* = seen.text;
+            t.n += seen.len;
+            return;
+        }
+        const d = std.fmt.float.binaryToDecimal(u64, bits, 23, 8, false, &std.fmt.float.Backend64_TablesFull);
         // a non-integer, not nan or inf
-        if (d.exponent < 0 and d.exponent > -16) return t.digits(d.mantissa, @intCast(-d.exponent));
+        if (d.exponent < 0 and d.exponent > -16) {
+            const from = t.n;
+            t.digits(d.mantissa, @intCast(-d.exponent));
+            seen.* = .{ .bits = bits, .len = t.n - from, .text = t.buf[from..][0..24].* };
+            return;
+        }
         t.n += (std.fmt.float.render(t.buf[t.n..], a, .{ .mode = .decimal }) catch unreachable).len;
     }
 };
 
 // with all the keys of its kind, the game reads 0 for the floorPosition or start2/end2 an event doesn't have
-fn putTimed(w: *Writer, comptime key: []const u8, list: []const Event, comptime speed: bool) Writer.Error!void {
+fn putTimed(w: *Writer, seen: *[16]Seen, comptime key: []const u8, list: []const Event, comptime speed: bool) Writer.Error!void {
     try w.writeAll(",\"" ++ key ++ "\":[");
     for (list, 0..) |e, i| {
-        var t: Text = try .begin(w);
+        var t: Text = try .begin(w, seen);
         if (i > 0) t.put(",");
         t.put("{\"startTime\":");
         t.float(e.start);
@@ -338,10 +354,10 @@ fn putTimed(w: *Writer, comptime key: []const u8, list: []const Event, comptime 
     try w.writeByte(']');
 }
 
-fn putNotes(w: *Writer, comptime key: []const u8, list: []const Note) Writer.Error!void {
+fn putNotes(w: *Writer, seen: *[16]Seen, comptime key: []const u8, list: []const Note) Writer.Error!void {
     try w.writeAll(",\"" ++ key ++ "\":[");
     for (list, 0..) |q, i| {
-        var t: Text = try .begin(w);
+        var t: Text = try .begin(w, seen);
         if (i > 0) t.put(",");
         t.put("{\"type\":");
         t.int(q.type);
@@ -369,7 +385,8 @@ pub fn writeJson(chart: *const Chart, w: *Writer) Writer.Error!void {
     var items: usize = 0;
     for (chart.lines) |*l| items += 2 + l.speed.len + l.above.len + l.below.len + l.move.len + l.rotate.len + l.alpha.len;
     _ = try w.writableSliceGreedy(64 * items);
-    var t: Text = try .begin(w);
+    var seen: [16]Seen = @splat(.{});
+    var t: Text = try .begin(w, &seen);
     t.put("{\"formatVersion\":");
     t.int(chart.version);
     t.put(",\"offset\":");
@@ -377,17 +394,17 @@ pub fn writeJson(chart: *const Chart, w: *Writer) Writer.Error!void {
     t.put(",\"judgeLineList\":[");
     t.end(w);
     for (chart.lines, 0..) |*l, j| {
-        t = try .begin(w);
+        t = try .begin(w, &seen);
         if (j > 0) t.put(",");
         t.put("{\"bpm\":");
         t.float(l.bpm);
         t.end(w);
-        try putTimed(w, "speedEvents", l.speed, true);
-        try putNotes(w, "notesAbove", l.above);
-        try putNotes(w, "notesBelow", l.below);
-        try putTimed(w, "judgeLineMoveEvents", l.move, false);
-        try putTimed(w, "judgeLineRotateEvents", l.rotate, false);
-        try putTimed(w, "judgeLineDisappearEvents", l.alpha, false);
+        try putTimed(w, &seen, "speedEvents", l.speed, true);
+        try putNotes(w, &seen, "notesAbove", l.above);
+        try putNotes(w, &seen, "notesBelow", l.below);
+        try putTimed(w, &seen, "judgeLineMoveEvents", l.move, false);
+        try putTimed(w, &seen, "judgeLineRotateEvents", l.rotate, false);
+        try putTimed(w, &seen, "judgeLineDisappearEvents", l.alpha, false);
         try w.writeByte('}');
     }
     try w.writeByte(']');

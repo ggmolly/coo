@@ -123,12 +123,42 @@ const Line = struct {
     x: f64 = 0,
     y: f64 = 0,
     theta: f64 = 0,
-    // sin and cos of the angles measure() last made of theta
+    // events ending in order: any frame's index walk gets the same event, so it moves only when measured
+    sorted: bool,
+    // the measure its fingers were last measured in
+    stamp: u64 = 0,
+    // sin and cos of the angles last made of theta
     trigOf: ?f64 = null,
     sin1: f64 = 0,
     cos1: f64 = 0,
     sin2: f64 = 0,
+
+    // NoteUpdateManager's move to now
+    fn update(line: *Line, now: f64) void {
+        line.moveIndex = eventIndex(line.move, line.moveIndex, now);
+        line.rotateIndex = eventIndex(line.rotate, line.rotateIndex, now);
+        if (!(now >= 0)) {
+            line.x = 0;
+            line.y = 0;
+        } else {
+            if (line.moveIndex < line.move.len) {
+                const e = &line.move[line.moveIndex];
+                line.x = lerp(e, now, e.start, e.end);
+                line.y = lerp(e, now, e.start2, e.end2);
+            }
+            if (line.rotateIndex < line.rotate.len) {
+                const r = &line.rotate[line.rotateIndex];
+                line.theta = lerp(r, now, r.start, r.end);
+            }
+        }
+    }
 };
+
+fn inOrder(list: []const Segment) bool {
+    if (list.len < 2) return true;
+    for (list[0 .. list.len - 1], list[1..]) |a, b| if (!(a.endTime <= b.endTime)) return false;
+    return true;
+}
 
 const Finger = struct {
     id: i32,
@@ -218,12 +248,20 @@ pub const Judge = struct {
     // byTime up to it went into the queues
     queued: usize = 0,
     lines: []Line,
+    // the lines that move every frame, their events out of order
+    unsorted: []u32,
     areas: []blocks.Block,
-    // fingerX and fingerY of every line, `measured` per line from `capacity`
+    // fingerX and fingerY of every line, `measured` per line from `capacity`, from the fingers `held` where they were
     fingerX: []f64 = &.{},
     fingerY: []f64 = &.{},
+    held: [][2]f64 = &.{},
     capacity: usize = 0,
     measured: usize = 0,
+    epoch: u64 = 0,
+    // the now of the lines' last update when it was >= 0, and of the last one >= 0, then as the last measure saw them
+    moved: ?f64 = null,
+    turned: ?f64 = null,
+    seen: [2]?f64 = .{ null, null },
     fingers: std.ArrayList(Finger) = .empty,
     blocked: std.ArrayList(i32) = .empty,
     hits: std.ArrayList(Hit) = .empty,
@@ -382,7 +420,7 @@ pub const Judge = struct {
                 .start2 = 0,
                 .end2 = 0,
             };
-            line.* = .{ .move = move, .rotate = rotate };
+            line.* = .{ .move = move, .rotate = rotate, .sorted = inOrder(move) and inOrder(rotate) };
         }
 
         // taps, drags, holds, flicks, in the order the game makes them
@@ -396,6 +434,13 @@ pub const Judge = struct {
         for (byTime, 0..) |*index, k| index.* = @intCast(k);
         introsort.sort(u32, byTime, @as([]const Note, notes), byRealTime);
         const areas = try areasOf(kept, temp, &raw, mirror);
+        var unsorted = try kept.alloc(u32, lines.len);
+        var moving: usize = 0;
+        for (lines, 0..) |line, i| if (!line.sorted) {
+            unsorted[moving] = @intCast(i);
+            moving += 1;
+        };
+        unsorted = unsorted[0..moving];
 
         return .{
             .gpa = gpa,
@@ -410,6 +455,7 @@ pub const Judge = struct {
             .byTime = byTime,
             .queue = queue,
             .lines = lines,
+            .unsorted = unsorted,
             .areas = areas,
             .total = f(@floatFromInt(notes.len)),
         };
@@ -418,6 +464,7 @@ pub const Judge = struct {
     pub fn deinit(self: *Judge) void {
         self.gpa.free(self.fingerX);
         self.gpa.free(self.fingerY);
+        self.gpa.free(self.held);
         self.fingers.deinit(self.gpa);
         self.blocked.deinit(self.gpa);
         self.hits.deinit(self.gpa);
@@ -471,22 +518,24 @@ pub const Judge = struct {
         return null;
     }
 
-    fn xsOf(self: *const Judge, line: u32) []f64 {
+    fn xsOf(self: *Judge, line: u32) []f64 {
+        self.measureLine(line);
         return self.fingerX[line * self.capacity ..][0..self.measured];
     }
 
-    fn ysOf(self: *const Judge, line: u32) []f64 {
+    fn ysOf(self: *Judge, line: u32) []f64 {
+        self.measureLine(line);
         return self.fingerY[line * self.capacity ..][0..self.measured];
     }
 
     // where finger k's tests read a note: one with a reach is moved toward the finger, as extras.lua does to the
     // game's note for the time of CheckNote and CheckFlick
-    fn at(self: *const Judge, note: *const Note, k: usize) f64 {
+    fn at(self: *Judge, note: *const Note, k: usize) f64 {
         const x = self.xsOf(note.line)[k];
         return if (note.reach) |reach| f(x + (note.positionX - x) / reach) else note.positionX;
     }
 
-    fn distance(self: *const Judge, note: *const Note, k: usize) f64 {
+    fn distance(self: *Judge, note: *const Note, k: usize) f64 {
         return f(@abs(f(self.at(note, k) - self.xsOf(note.line)[k])) + @abs(f(self.ysOf(note.line)[k] / 2.200000047683716)));
     }
 
@@ -509,7 +558,7 @@ pub const Judge = struct {
     }
 
     // a note with a reach has the fingers moved toward it instead, as extras.lua does for drags and holds
-    fn fingersNear(self: *const Judge, note: *const Note, reach: f64) bool {
+    fn fingersNear(self: *Judge, note: *const Note, reach: f64) bool {
         for (self.xsOf(note.line)) |x| {
             const moved = if (note.reach) |r| f(note.positionX + (x - note.positionX) / r) else x;
             if (@abs(f(moved - note.positionX)) < reach) return true;
@@ -625,24 +674,9 @@ pub const Judge = struct {
         }
 
         // NoteUpdateManager: the lines move to now, then every note close enough judges itself
-        for (self.lines) |*line| {
-            line.moveIndex = eventIndex(line.move, line.moveIndex, now);
-            line.rotateIndex = eventIndex(line.rotate, line.rotateIndex, now);
-            if (!(now >= 0)) {
-                line.x = 0;
-                line.y = 0;
-            } else {
-                if (line.moveIndex < line.move.len) {
-                    const e = &line.move[line.moveIndex];
-                    line.x = lerp(e, now, e.start, e.end);
-                    line.y = lerp(e, now, e.start2, e.end2);
-                }
-                if (line.rotateIndex < line.rotate.len) {
-                    const r = &line.rotate[line.rotateIndex];
-                    line.theta = lerp(r, now, r.start, r.end);
-                }
-            }
-        }
+        for (self.unsorted) |i| self.lines[i].update(now);
+        self.moved = if (now >= 0) now else null;
+        if (now >= 0) self.turned = now;
         // a judged note leaves its list, the others keep their order
         const soon = f(now + 2);
         while (self.queued < self.byTime.len) : (self.queued += 1) {
@@ -675,7 +709,7 @@ pub const Judge = struct {
             try self.timeline.append(self.gpa, .{ now, self.combo, scored });
     }
 
-    // fingerX and fingerY of every line against the fingers
+    // fingerX and fingerY of every line against the fingers, made when a test reads them
     fn measure(self: *Judge) Allocator.Error!void {
         const fingers = self.fingers.items;
         if (fingers.len > self.capacity) {
@@ -683,27 +717,52 @@ pub const Judge = struct {
             const size = self.lines.len * capacity;
             self.fingerX = try self.gpa.realloc(self.fingerX, size);
             self.fingerY = try self.gpa.realloc(self.fingerY, size);
+            self.held = try self.gpa.realloc(self.held, capacity);
             self.capacity = capacity;
         }
         self.measured = fingers.len;
-        if (fingers.len == 0) return;
-        for (self.lines, 0..) |*line, i| {
-            if (line.trigOf == null or @as(u64, @bitCast(line.trigOf.?)) != @as(u64, @bitCast(line.theta))) {
-                line.trigOf = line.theta;
-                line.sin1 = f(@sin(f(f(line.theta / -180) * PI)));
-                line.cos1 = f(@cos(f(f(line.theta / -180) * PI)));
-                line.sin2 = f(@sin(f(f(line.theta / 180) * PI)));
-            }
-            const sin1 = line.sin1;
-            const cos1 = line.cos1;
-            const sin2 = line.sin2;
-            const xs = self.xsOf(@intCast(i));
-            const ys = self.ysOf(@intCast(i));
-            for (fingers, xs, ys) |finger, *x, *y| {
-                const fx, const fy = finger.positions[0];
-                x.* = f(f(f(line.y - fy) * sin1) - f(f(line.x - fx) * cos1));
-                y.* = f(f(f(line.x - fx) * sin2) - f(cos1 * f(line.y - fy)));
-            }
+        for (fingers, self.held[0..fingers.len]) |finger, *p| p.* = finger.positions[0];
+        self.epoch += 1;
+        self.seen = .{ self.moved, self.turned };
+        // the others move after this, before what is measured now is read
+        for (self.unsorted) |i| self.measureLine(i);
+    }
+
+    fn measureLine(self: *Judge, i: u32) void {
+        const line = &self.lines[i];
+        if (line.stamp == self.epoch) return;
+        line.stamp = self.epoch;
+        if (self.measured == 0) return;
+        if (line.sorted) {
+            line.x = 0;
+            line.y = 0;
+            if (self.seen[0]) |now| if (line.move.len > 0) {
+                line.moveIndex = eventIndex(line.move, line.moveIndex, now);
+                const e = &line.move[line.moveIndex];
+                line.x = lerp(e, now, e.start, e.end);
+                line.y = lerp(e, now, e.start2, e.end2);
+            };
+            if (self.seen[1]) |now| if (line.rotate.len > 0) {
+                line.rotateIndex = eventIndex(line.rotate, line.rotateIndex, now);
+                const r = &line.rotate[line.rotateIndex];
+                line.theta = lerp(r, now, r.start, r.end);
+            };
+        }
+        if (line.trigOf == null or @as(u64, @bitCast(line.trigOf.?)) != @as(u64, @bitCast(line.theta))) {
+            line.trigOf = line.theta;
+            line.sin1 = f(@sin(f(f(line.theta / -180) * PI)));
+            line.cos1 = f(@cos(f(f(line.theta / -180) * PI)));
+            line.sin2 = f(@sin(f(f(line.theta / 180) * PI)));
+        }
+        const sin1 = line.sin1;
+        const cos1 = line.cos1;
+        const sin2 = line.sin2;
+        const xs = self.fingerX[i * self.capacity ..][0..self.measured];
+        const ys = self.fingerY[i * self.capacity ..][0..self.measured];
+        for (self.held[0..self.measured], xs, ys) |p, *x, *y| {
+            const fx, const fy = p;
+            x.* = f(f(f(line.y - fy) * sin1) - f(f(line.x - fx) * cos1));
+            y.* = f(f(f(line.x - fx) * sin2) - f(cos1 * f(line.y - fy)));
         }
     }
 

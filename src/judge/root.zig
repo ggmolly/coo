@@ -111,7 +111,8 @@ const Note = struct {
     } = .{},
 };
 
-const Segment = struct { startTime: f64, endTime: f64, start: f64, end: f64, start2: f64, end2: f64 };
+// every value is an f32 rounding, so f32 keeps it exactly at half the room
+const Segment = struct { startTime: f32, endTime: f32, start: f32, end: f32, start2: f32, end2: f32 };
 
 const Line = struct {
     move: []const Segment,
@@ -243,6 +244,8 @@ pub const Judge = struct {
     // byTime up to it went into the queues
     queued: usize = 0,
     lines: []Line,
+    // the move and rotate events of every line, sliced by them
+    segments: []Segment,
     // the lines that move every frame, their events out of order
     unsorted: []u32,
     areas: []blocks.Block,
@@ -296,9 +299,17 @@ pub const Judge = struct {
         const narrow = layout <= C;
 
         var count: usize = 0;
-        for (raw.lines) |line| count += line.above.len + line.below.len;
+        var events: usize = 0;
+        for (raw.lines) |line| {
+            count += line.above.len + line.below.len;
+            events += line.move.len + line.rotate.len;
+        }
         const notes = try kept.alloc(Note, count);
         const lines = try kept.alloc(Line, raw.lines.len);
+        // apart from the arena, which would reserve half as much again
+        const segments = try gpa.alloc(Segment, events);
+        errdefer gpa.free(segments);
+        var free = segments;
         var made: usize = 0;
         for (raw.lines, lines, 0..) |*rawLine, *line, i| {
             const bpm = f(rawLine.bpm);
@@ -310,15 +321,15 @@ pub const Judge = struct {
                 mirror: bool,
                 version: i64,
 
-                fn toSec(s: *const @This(), x: f64) f64 {
-                    return f(f(f(@trunc(x)) * 1.875) / s.bpm);
+                fn toSec(s: *const @This(), x: f64) f32 {
+                    return @floatCast(f(f(f(@trunc(x)) * 1.875) / s.bpm));
                 }
 
-                fn lineX(s: *const @This(), v: f64) f64 {
-                    return if (s.narrow)
+                fn lineX(s: *const @This(), v: f64) f32 {
+                    return @floatCast(if (s.narrow)
                         f(f(s.width) * f(f(f(f(v) - 0.5) * 10) / f(s.height)))
                     else
-                        f(f(f(f(f(v) - 0.5) * 10) / 9) * 16);
+                        f(f(f(f(f(v) - 0.5) * 10) / 9) * 16));
                 }
 
                 fn packedX(s: *const @This(), q: f64) f64 {
@@ -339,9 +350,9 @@ pub const Judge = struct {
                 }
 
                 // format 1 packs x * 1000 + y
-                fn unpack(s: *const @This(), value: f64) [2]f64 {
+                fn unpack(s: *const @This(), value: f64) [2]f32 {
                     const v = @trunc(f(value));
-                    return .{ s.packedX(@trunc(v / 1000)), f(f(jsRem(v, 1000) - 260) / 52) };
+                    return .{ @floatCast(s.packedX(@trunc(v / 1000))), @floatCast(f(f(jsRem(v, 1000) - 260) / 52)) };
                 }
             };
             const sums: Sums = .{
@@ -391,15 +402,17 @@ pub const Judge = struct {
                 }
             }
 
-            const move = try kept.alloc(Segment, rawLine.move.len);
+            const move = free[0..rawLine.move.len];
+            const rotate = free[move.len..][0..rawLine.rotate.len];
+            free = free[move.len + rotate.len ..];
             for (rawLine.move, move) |e, *s| {
                 s.startTime = sums.toSec(e.start);
                 s.endTime = sums.toSec(e.end);
                 if (raw.version == 3) {
                     s.start = sums.lineX(sums.flip(e.a));
                     s.end = sums.lineX(sums.flip(e.b));
-                    s.start2 = f(f(f(e.a2) - 0.5) * 10);
-                    s.end2 = f(f(f(e.b2) - 0.5) * 10);
+                    s.start2 = @floatCast(f(f(f(e.a2) - 0.5) * 10));
+                    s.end2 = @floatCast(f(f(f(e.b2) - 0.5) * 10));
                 } else {
                     const start = sums.unpack(sums.flip(e.a));
                     const end = sums.unpack(sums.flip(e.b));
@@ -409,12 +422,11 @@ pub const Judge = struct {
                     s.end2 = end[1];
                 }
             }
-            const rotate = try kept.alloc(Segment, rawLine.rotate.len);
             for (rawLine.rotate, rotate) |e, *s| s.* = .{
                 .startTime = sums.toSec(e.start),
                 .endTime = sums.toSec(e.end),
-                .start = if (mirror) -f(e.a) else f(e.a),
-                .end = if (mirror) -f(e.b) else f(e.b),
+                .start = if (mirror) -e.a else e.a,
+                .end = if (mirror) -e.b else e.b,
                 .start2 = 0,
                 .end2 = 0,
             };
@@ -453,6 +465,7 @@ pub const Judge = struct {
             .byTime = byTime,
             .queue = queue,
             .lines = lines,
+            .segments = segments,
             .unsorted = unsorted,
             .areas = areas,
             .total = f(@floatFromInt(notes.len)),
@@ -467,6 +480,7 @@ pub const Judge = struct {
         self.blocked.deinit(self.gpa);
         self.hits.deinit(self.gpa);
         self.timeline.deinit(self.gpa);
+        self.gpa.free(self.segments);
         self.arena.deinit();
     }
 

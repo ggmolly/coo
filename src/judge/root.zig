@@ -273,7 +273,7 @@ pub const Judge = struct {
     total: f64,
     fed: u64 = 0,
 
-    /// clones the chart, then rules.modChart and the mirror
+    /// reads the chart through rules.modChart and the mirror, on a clone when it moves notes
     pub fn init(gpa: Allocator, chart: *const phc.Chart, screen: Screen) Allocator.Error!Judge {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
@@ -281,8 +281,11 @@ pub const Judge = struct {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
         const temp = scratch.allocator();
-        var raw = try phc.clone(temp, chart);
-        rules.modChart(&raw, screen.mods, screen.seed, screen.mirror);
+        var raw = chart.*;
+        if (screen.mods & rules.RD != 0) {
+            raw = try phc.clone(temp, chart);
+            rules.modChart(&raw, screen.mods, screen.seed, screen.mirror);
+        }
         const extras = try extrasOf(temp, &raw);
 
         const aspect = f(screen.width / screen.height);

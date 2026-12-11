@@ -89,10 +89,8 @@ fn fixed(w: *std.Io.Writer, x: f64, comptime digits: u8) std.Io.Writer.Error!voi
     const short = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable;
     const dot = std.mem.findScalar(u8, short, '.') orelse short.len;
     if (short.len == dot + digits + 2 and short[short.len - 1] == '5') {
-        const mid = std.fmt.parseFloat(f128, short) catch unreachable;
-        const exact: f128 = x;
         const kept = short[0 .. if (digits == 0) dot else short.len - 1];
-        if (@abs(exact) < @abs(mid) or (exact == mid and (kept[kept.len - 1] - '0') % 2 == 0)) return w.writeAll(kept);
+        if (write.below(x, short, kept[kept.len - 1])) return w.writeAll(kept);
     }
     return w.print("{d:." ++ std.fmt.comptimePrint("{d}", .{digits}) ++ "}", .{x});
 }

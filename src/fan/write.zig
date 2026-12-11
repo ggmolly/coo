@@ -92,14 +92,94 @@ pub fn g9(x: f64) f64 {
     if (e <= 10 + sign) return x;
     var nine: [32]u8 = undefined;
     const tie = e == 11 + sign and short[e - 1] == '5';
-    const exact: f128 = x;
-    const mid = if (tie) std.fmt.parseFloat(f128, short) catch unreachable else 0;
-    const text = if (tie and (@abs(exact) < @abs(mid) or (exact == mid and (short[e - 2] - '0') % 2 == 0)))
+    const text = if (tie and below(x, short, short[e - 2]))
         std.fmt.bufPrint(&nine, "{s}{s}", .{ short[0 .. e - 1], short[e..] }) catch unreachable
     else
         std.fmt.bufPrint(&nine, "{e:.8}", .{x}) catch unreachable;
     return std.fmt.parseFloat(f64, text) catch unreachable;
 }
+
+/// whether C rounds |x| down to the digits of `mid` without its last 5: x is below that midpoint, or on it with
+/// `kept` (the digit before the 5) even
+pub fn below(x: f64, mid: []const u8, kept: u8) bool {
+    // mid is d * 10^k, x is m * 2^e: both scaled by 2 and 5 to integers then compared
+    var d: u64 = 0;
+    var k: i32 = 0;
+    var dot = false;
+    for (mid, 0..) |c, i| switch (c) {
+        '0'...'9' => {
+            d = d * 10 + (c - '0');
+            k -= @intFromBool(dot);
+        },
+        '.' => dot = true,
+        'e' => {
+            k += std.fmt.parseInt(i32, mid[i + 1 ..], 10) catch unreachable;
+            break;
+        },
+        else => {},
+    };
+    const bits: u64 = @bitCast(@abs(x));
+    const biased: i32 = @intCast(bits >> 52);
+    const m = bits & (1 << 52) - 1 | @as(u64, @intFromBool(biased != 0)) << 52;
+    const e = @as(i32, @max(biased, 1)) - 1075;
+    var a: Big = .of(m);
+    var b: Big = .of(d);
+    if (k < 0) a.pow5(@intCast(-k)) else b.pow5(@intCast(k));
+    if (e > k) a.shl(@intCast(e - k)) else b.shl(@intCast(k - e));
+    return switch (a.order(b)) {
+        .lt => true,
+        .eq => (kept - '0') % 2 == 0,
+        .gt => false,
+    };
+}
+
+// an unsigned integer of up to 1024 bits, enough for any double or midpoint scaled as above
+const Big = struct {
+    limbs: [16]u64,
+
+    fn of(n: u64) Big {
+        var b: Big = .{ .limbs = @splat(0) };
+        b.limbs[0] = n;
+        return b;
+    }
+
+    fn mul(b: *Big, f: u64) void {
+        var carry: u64 = 0;
+        for (&b.limbs) |*l| {
+            const p = @as(u128, l.*) * f + carry;
+            l.* = @truncate(p);
+            carry = @intCast(p >> 64);
+        }
+        std.debug.assert(carry == 0);
+    }
+
+    fn pow5(b: *Big, n: u32) void {
+        var left = n;
+        while (left > 27) : (left -= 27) b.mul(comptime std.math.pow(u64, 5, 27));
+        b.mul(std.math.pow(u64, 5, left));
+    }
+
+    fn shl(b: *Big, n: u32) void {
+        const words = n / 64;
+        const bits: u7 = @intCast(n % 64);
+        var i: usize = b.limbs.len;
+        while (i > words) {
+            i -= 1;
+            const low = if (i > words) b.limbs[i - words - 1] else 0;
+            b.limbs[i] = @truncate((@as(u128, b.limbs[i - words]) << 64 | low) >> (64 - bits));
+        }
+        @memset(b.limbs[0..words], 0);
+    }
+
+    fn order(a: Big, b: Big) std.math.Order {
+        var i: usize = a.limbs.len;
+        while (i > 0) {
+            i -= 1;
+            if (a.limbs[i] != b.limbs[i]) return std.math.order(a.limbs[i], b.limbs[i]);
+        }
+        return .eq;
+    }
+};
 
 /// the chart's numbers as the official chart holds them: floats, and whole numbers a double holds exactly.
 /// `bad` once one doesn't fit

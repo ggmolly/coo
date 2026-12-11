@@ -163,9 +163,9 @@ pub fn parseJson(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Ch
     return chartOf(arena, &scanner) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => {
-            // the byte named is the value refused: an unknown key's is past its colon
-            var at: usize = @intCast(where.getByteOffset());
-            if (err == error.UnknownField) at = std.mem.findNonePos(u8, text, at, " \t\n\r:") orelse text.len;
+            // the byte named is the token refused: an unknown key's value is past its colon
+            const skip = if (err == error.UnknownField) " \t\n\r:" else " \t\n\r";
+            const at = std.mem.findNonePos(u8, text, @intCast(where.getByteOffset()), skip) orelse text.len;
             return diag.refusef(arena, "bad chart json at byte {d}", .{at});
         },
     };

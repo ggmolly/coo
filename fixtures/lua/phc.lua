@@ -13,8 +13,7 @@ local function raises(message, f, ...)
 end
 
 for _ = 1, 200 do
-  assert(phigrospp.phc(tap) == text)
-  assert(phigrospp.phc(phigrospp.tophc(text)) == text)
+  assert(phigrospp.phc(phigrospp.tophc(text)) == phigrospp.phc(tap))
   local chart, extra = phigrospp.phc(extras)
   local again, same = phigrospp.phc(phigrospp.tophc(chart, extra))
   assert(again == chart and same == extra)

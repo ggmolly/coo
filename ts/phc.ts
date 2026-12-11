@@ -16,7 +16,7 @@ const decoder = new TextDecoder();
 export function readChart(): RawChart {
   const floats = <T>(i: number, Kind: new (buffer: ArrayBufferLike, at: number, length: number) => T, size: number) => {
     const bytes = slot(i);
-    return new Kind(bytes.buffer, bytes.byteOffset, bytes.length / size);
+    return new Kind(bytes.buffer, bytes.length ? bytes.byteOffset : 0, bytes.length / size);
   };
   const head = floats(0, Float64Array, 8);
   const note = floats(1, Float64Array, 8);

@@ -4,7 +4,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
 const json = base.json;
-const libm = base.libm;
 const f = base.num.f32r;
 const judge = @import("root.zig");
 
@@ -134,8 +133,8 @@ const EASES = table: {
     for ([_]usize{ 1, 4, 7, 10 }) |g| {
         const p: f64 = g / 3 + 2;
         for (0..101) |k| {
-            table[g][k] = f(libm.pow(f(@as(f64, k) / 100), p));
-            table[g + 1][k] = f(1 - f(libm.pow(f(f(@as(f64, k) / -100) + 1), p)));
+            table[g][k] = f(std.math.pow(f64, f(@as(f64, k) / 100), p));
+            table[g + 1][k] = f(1 - f(std.math.pow(f64, f(f(@as(f64, k) / -100) + 1), p)));
         }
         for (0..100) |k| table[g + 2][k] =
             if (k < 50) f(table[g][2 * k] * 0.5) else f(f(table[g + 1][2 * (k - 50)] * 0.5) + 0.5);
@@ -194,8 +193,8 @@ pub fn blockPose(b: *const Block, t: f64, W: f64, H: f64) BlockPose {
             if (deg == 0) return;
             const a = s.world(anchor);
             const r = deg * 0.017453292;
-            const cos = libm.cos(r);
-            const sin = libm.sin(r);
+            const cos = @cos(r);
+            const sin = @sin(r);
             const dx = s.c.x - a.x;
             const dy = s.c.y - a.y;
             s.c = .{ .x = a.x + dx * cos - dy * sin, .y = a.y + dx * sin + dy * cos };
@@ -280,8 +279,8 @@ pub fn blocking(areas: []const Block, t: f64, drawn: f64, x: f64, y: f64, W: f64
         const r = (-p.rot * std.math.pi) / 180;
         const dx = x - p.x;
         const dy = y - p.y;
-        const lx = @abs((dx * libm.cos(r) - dy * libm.sin(r)) / p.w);
-        const ly = @abs((dx * libm.sin(r) + dy * libm.cos(r)) / p.h);
+        const lx = @abs((dx * @cos(r) - dy * @sin(r)) / p.w);
+        const ly = @abs((dx * @sin(r) + dy * @cos(r)) / p.h);
         if (lx <= 0.5 and ly <= 0.5) {
             if (b.isSubtract) subtract += 1 else normal = true;
         }

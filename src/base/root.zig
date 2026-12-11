@@ -1,9 +1,8 @@
-//! what every package shares: exact numbers, C's number formatting, one libm and the game's json reader
+//! what every package shares: exact numbers, C's number formatting and the game's json reader
 const std = @import("std");
 
 pub const num = @import("num.zig");
 pub const fmt = @import("fmt.zig");
-pub const libm = @import("libm.zig");
 pub const json = @import("json.zig");
 
 pub const Error = error{ Refused, OutOfMemory };
@@ -25,6 +24,5 @@ pub const Diagnostic = struct {
 test {
     _ = num;
     _ = fmt;
-    _ = libm;
     _ = json;
 }

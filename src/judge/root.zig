@@ -4,7 +4,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
 const json = base.json;
-const libm = base.libm;
 const phc = @import("phc");
 const replay = @import("replay");
 const rules = @import("rules");
@@ -667,9 +666,9 @@ pub const Judge = struct {
         for (self.lines, 0..) |line, i| {
             const a1 = f(f(line.theta / -180) * PI);
             const a2 = f(f(line.theta / 180) * PI);
-            const sin1 = f(libm.sin(a1));
-            const cos1 = f(libm.cos(a1));
-            const sin2 = f(libm.sin(a2));
+            const sin1 = f(@sin(a1));
+            const cos1 = f(@cos(a1));
+            const sin2 = f(@sin(a2));
             const xs = self.xsOf(@intCast(i));
             const ys = self.ysOf(@intCast(i));
             for (fingers, xs, ys) |finger, *x, *y| {

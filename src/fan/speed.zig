@@ -1,7 +1,6 @@
 //! rpe.lua's speed events: the height a line's notes have scrolled, as Phira makes it
 const std = @import("std");
 const base = @import("base");
-const libm = base.libm;
 const json = base.json;
 const Value = json.Value;
 const ease = @import("ease");
@@ -34,10 +33,10 @@ pub fn straight(s: f64, e: f64) ?Tween {
 
 /// the integrals of the in easings from 0 (Phira's INT_TWEEN_FUNCTIONS)
 fn elastic(x: f64) f64 {
-    const a = libm.log(2);
+    const a = std.math.ln2;
     const b = 2 * pi / 3;
     const v = (x * 10 - 10.75) * b;
-    return -(libm.pow(2, 10 * x - 10) / (10 * (a * a + b * b))) * (a * libm.sin(v) - b * libm.cos(v));
+    return -(std.math.pow(f64, 2, 10 * x - 10) / (10 * (a * a + b * b))) * (a * @sin(v) - b * @cos(v));
 }
 
 fn bounce(u: f64) f64 {
@@ -64,13 +63,13 @@ const Curve = enum { linear, sine, quad, cubic, quart, quint, expo, circ, back, 
 fn areas(curve: Curve, x: f64) f64 {
     return switch (curve) {
         .linear => unreachable,
-        .sine => x - libm.sin(x * pi / 2) * (2 / pi),
+        .sine => x - @sin(x * pi / 2) * (2 / pi),
         .quad => x * x * x / 3,
         .cubic => x * x * x * x / 4,
         .quart => x * x * x * x * x / 5,
         .quint => x * x * x * x * x * x / 6,
-        .expo => (libm.pow(2, 10 * x - 10) - libm.pow(2, -10)) / (10 * libm.log(2)),
-        .circ => x - 0.5 * (x * @sqrt(1 - x * x) + libm.asin(x)),
+        .expo => (std.math.pow(f64, 2, 10 * x - 10) - std.math.pow(f64, 2, -10)) / (10 * std.math.ln2),
+        .circ => x - 0.5 * (x * @sqrt(1 - x * x) + std.math.asin(x)),
         .back => (2.70158 * x / 4 - @as(f64, 1.70158) / 3) * x * x * x,
         .elastic => elastic(x) - elastic(0),
         .bounce => x - bounce(1) + bounce(1 - x),

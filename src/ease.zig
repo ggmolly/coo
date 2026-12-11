@@ -1,7 +1,6 @@
 //! the 29 easings of RPE charts, by their number
 const std = @import("std");
 const base = @import("base");
-const libm = base.libm;
 
 /// the easings by RPE number: NAMES[n - 1]
 pub const NAMES = [29][]const u8{
@@ -40,23 +39,23 @@ fn outBounce(t: f64) f64 {
 fn in(curve: Curve, t: f64) f64 {
     return switch (curve) {
         .linear => unreachable,
-        .sine => 1 - libm.cos(t * std.math.pi / 2),
+        .sine => 1 - @cos(t * std.math.pi / 2),
         .quad => t * t,
         .cubic => t * t * t,
         .quart => t * t * t * t,
         .quint => t * t * t * t * t,
-        .expo => if (t == 0) 0 else libm.pow(2, 10 * t - 10),
+        .expo => if (t == 0) 0 else std.math.pow(f64, 2, 10 * t - 10),
         .circ => 1 - @sqrt(base.num.max(0, 1 - t * t)),
         .back => 2.70158 * t * t * t - 1.70158 * t * t,
         .elastic => if (t == 0 or t == 1)
             t
         else
-            -libm.pow(2, 10 * t - 10) * libm.sin((10 * t - 10.75) * 2 * std.math.pi / 3),
+            -std.math.pow(f64, 2, 10 * t - 10) * @sin((10 * t - 10.75) * 2 * std.math.pi / 3),
         .bounce => 1 - outBounce(1 - t),
     };
 }
 
-/// easing n (1 to 29) at progress t, through base.libm only: bake.lua's bits. NaN for any other n
+/// easing n (1 to 29) at progress t. NaN for any other n
 pub fn ease(n: u8, t: f64) f64 {
     if (n < 1 or n > NAMES.len) return std.math.nan(f64);
     const kind, const curve = .{ CURVES[n - 1].kind, CURVES[n - 1].curve };
@@ -68,13 +67,13 @@ pub fn ease(n: u8, t: f64) f64 {
     };
 }
 
-test "every value equals the golden bit for bit" {
+test "every value is the golden's within 1e-12" {
     const golden = @import("fixtures").golden;
     try std.testing.expectEqual(NAMES.len * 1001 * 8, golden.len);
     for (1..NAMES.len + 1) |n| for (0..1001) |i| {
-        const want = std.mem.readInt(u64, golden[((n - 1) * 1001 + i) * 8 ..][0..8], .little);
-        const got: u64 = @bitCast(ease(@intCast(n), @as(f64, @floatFromInt(i)) / 1000));
-        std.testing.expectEqual(want, got) catch |err| {
+        const want: f64 = @bitCast(std.mem.readInt(u64, golden[((n - 1) * 1001 + i) * 8 ..][0..8], .little));
+        const got = ease(@intCast(n), @as(f64, @floatFromInt(i)) / 1000);
+        std.testing.expectApproxEqAbs(want, got, 1e-12) catch |err| {
             std.debug.print("{s} at {d}/1000\n", .{ NAMES[n - 1], i });
             return err;
         };

@@ -413,7 +413,7 @@ const Family = struct {
             const j = line[k];
             const cx, const cy = .{ curves.total(f.xs[j], t, left), curves.total(f.ys[j], t, left) };
             const r = angle * (@as(f64, std.math.pi) / 180.0);
-            const cos, const sin = .{ base.libm.cos(r), base.libm.sin(r) };
+            const cos, const sin = .{ @cos(r), @sin(r) };
             x, y = .{ x + cx * cos - cy * sin, y + cx * sin + cy * cos };
             if (k > 0) angle = f.turnOf(j, angle, t, left);
         }

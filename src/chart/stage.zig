@@ -5,7 +5,6 @@ const chart = @import("root.zig");
 const Segment = chart.Segment;
 const Track = chart.Track;
 const base = @import("base");
-const libm = base.libm;
 
 /// where a line's values are in a frame: line i (from 0) at i * stride, each field at its number, from 1
 /// as a lua table's keys: in a slice field f of line i is at i * stride + f - 1
@@ -170,7 +169,7 @@ pub const Stage = struct {
             o[F.brush - 1] = valueAt(&line.brush, t);
             o[F.gif - 1] = valueAt(&line.gif, t);
             o[F.text - 1] = if (line.text) |times| @floatFromInt(if (chart.steps(times, &line.said, t)) |step| step + 1 else 0) else nan;
-            o[F.tilt - 1] = if (chart.value(&line.incline, t)) |degrees| libm.sin(degrees * RAD) else nan;
+            o[F.tilt - 1] = if (chart.value(&line.incline, t)) |degrees| @sin(degrees * RAD) else nan;
             o[F.hidden - 1] = @floatFromInt(@intFromBool(chart.during(&line.hide, t) != null));
         }
         const t = if (self.lines.len > 0) now_seconds * self.lines[0].bpm / 1.875 else nan;

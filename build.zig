@@ -158,15 +158,18 @@ pub fn build(b: *Build) void {
     bench.addPassthruArgs();
     b.step("bench", "Run bench/bench.zig").dependOn(&bench.step);
 
-    var linked = Graph.init(b, .{ .target = target, .optimize = .fast, .strip = true, .pic = true, .lua = lua, .libc_file = libc });
-    const lib = b.addLibrary(.{ .name = "coo", .root_module = linked.get("lua") });
-    if (libc) |path| lib.setLibCFile(path);
-    b.step("lib", "Build zig-out/lib/libcoo.a").dependOn(&b.addInstallArtifact(lib, .{}).step);
-
     const ir = b.step("ir", "Write the release builds' LLVM IR to zig-out/ir");
     ir.dependOn(&b.addInstallFile(wasm.getEmittedLlvmIr(), "ir/wasm.ll").step);
-    ir.dependOn(&b.addInstallFile(lib.getEmittedLlvmIr(), "ir/lib.ll").step);
     ir.dependOn(&b.addInstallFile(cli.getEmittedLlvmIr(), "ir/cli.ll").step);
+
+    // without -Dlua-include the lib waits for lua, which zig fetches then runs this function again
+    if (lua != null) {
+        var linked = Graph.init(b, .{ .target = target, .optimize = .fast, .strip = true, .pic = true, .lua = lua, .libc_file = libc });
+        const lib = b.addLibrary(.{ .name = "coo", .root_module = linked.get("lua") });
+        if (libc) |path| lib.setLibCFile(path);
+        b.step("lib", "Build zig-out/lib/libcoo.a").dependOn(&b.addInstallArtifact(lib, .{}).step);
+        ir.dependOn(&b.addInstallFile(lib.getEmittedLlvmIr(), "ir/lib.ll").step);
+    }
 
     // temporary: the old lua and c next to the new, for the parity scripts
     const old = b.graph.cwdRelativePath("../mod");

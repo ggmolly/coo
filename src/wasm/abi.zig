@@ -7,6 +7,18 @@ const base = @import("base");
 /// what outlives a call: handles, and inputs js keeps
 pub const gpa = std.heap.wasm_allocator;
 
+// a decoded chart (coo_phc_decode, coo_rules_chart, coo_editor_bake) crosses packed, little-endian, no text to print
+// or parse for its numbers (src/wasm/phc.zig `give`, ts/phc.ts `readChart`):
+// slot 0, f64: formatVersion, offset, lines, the bytes of the block areas' text, then for each line
+//   bpm and the lengths of its speedEvents, notesAbove, notesBelow, move, rotate and disappear events
+// slot 1, f64: 6 for each note (type, time, positionX, holdTime, speed, floorPosition), a line's above then below
+// slot 2, f32: for each line 4 for each speed event (startTime, endTime, value, floorPosition), then 6 for each
+//   move, rotate and disappear event (startTime, endTime, start, end, start2, end2)
+// slot 3, text: the block areas as a mode 5 file stores them (`,"blockAreaList":[…]}`), then the extras' json
+// coo_phc_encode takes the same three arrays with what the text of a chart says by its keys: after offset and
+// lines the chart's shape (1 with numOfNotes, 2 with an empty blockAreaList) and its numOfNotes, after a line's 7
+// numbers 1 when it has its note counts and the 3 counts, after each event 1 when it has its floorPosition or
+// start2 and end2. the two texts are inputs of their own
 var call: std.heap.ArenaAllocator = .init(gpa);
 var slots: [4][]const u8 = @splat("");
 var file: []const u8 = "";

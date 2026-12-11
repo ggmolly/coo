@@ -151,7 +151,7 @@ test {
 const testing = std.testing;
 const fixtures = @import("fixtures");
 
-// as parity/fan.lua gives the cached .pez to the old path: its manifest and offset, no other file
+// as the old rpe.lua and pec.lua were given a .pez: its manifest and offset, no other file
 test "fixtures convert to the old path's charts" {
     const cases = [_][3][]const u8{
         .{ fixtures.rpe, fixtures.rpe_info, fixtures.rpe_golden },

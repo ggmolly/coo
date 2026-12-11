@@ -1,5 +1,5 @@
-//! `zig build bench -- <row>…`: each row of bench/baseline.json over the same inputs as parity/bench.lua and
-//! parity/bench.ts, printed as `row, milliseconds (best of 5), peak bytes`. without a row, all of them
+//! `zig build bench -- <row>…`: each row of bench/baseline.json (the old lua, c and ts timed on the same inputs),
+//! printed as `row, milliseconds (best of 5), peak bytes`. without a row, all of them
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -15,7 +15,7 @@ const ROUNDS = 5;
 const CHARTS = "../chart-codec/encoded";
 const PLAYS = "../saves";
 const UPLOADS = "../replay-analysis/replays";
-const PEZ = "parity/cache/pez";
+const PEZ = "bench/pez";
 const PROJECT = "../fan-charts/altale/project.json";
 
 const ROWS = .{
@@ -221,7 +221,7 @@ fn replayEncode(b: *Bench) !void {
     }.work);
 }
 
-/// a package of parity/cache/pez as unpack.ts wrote it
+/// a package of bench/pez as bench/unpack.ts wrote it
 const Pez = struct {
     io: std.Io,
     dir: []const u8,
@@ -249,7 +249,7 @@ fn fanConvert(b: *Bench) !void {
     var ids = std.mem.tokenizeScalar(u8, try b.read(PEZ ++ "/largest.txt"), '\n');
     var dirs: std.ArrayList([]const u8) = .empty;
     while (ids.next()) |id| try dirs.append(b.inputs, try b.inputs.print(PEZ ++ "/{s}", .{id}));
-    // a package is read again each time, as parity/bench.lua does: the 200 charts together would not fit
+    // a package is read again each time, as the old lua did: the 200 charts together would not fit
     try b.measure("fan.convert", dirs.items, struct {
         fn work(bench: *Bench, all: []const []const u8) !void {
             var arena_state: std.heap.ArenaAllocator = .init(bench.gpa());

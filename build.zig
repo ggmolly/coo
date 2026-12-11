@@ -170,14 +170,4 @@ pub fn build(b: *Build) void {
         b.step("lib", "Build zig-out/lib/libcoo.a").dependOn(&b.addInstallArtifact(lib, .{}).step);
         ir.dependOn(&b.addInstallFile(lib.getEmittedLlvmIr(), "ir/lib.ll").step);
     }
-
-    // temporary: the old lua and c next to the new, for the parity scripts
-    const old = b.graph.cwdRelativePath("../mod");
-    var compared = Graph.init(b, .{ .target = musl, .optimize = .fast, .libc = true, .lua = old.path(b, "vendor/lua") });
-    const plua = b.addExecutable(.{ .name = "plua", .root_module = compared.program("plua", "parity/plua.zig") });
-    addLua(plua.root_module, old.path(b, "vendor/lua"));
-    plua.root_module.addIncludePath(b.path("parity/shim"));
-    plua.root_module.addIncludePath(old.path(b, "vendor/tinf/src"));
-    plua.root_module.addCSourceFiles(.{ .root = old, .files = &.{ "phigrospp/phc.c", "vendor/tinf/src/tinflate.c" } });
-    b.step("parity", "Build zig-out/bin/plua").dependOn(&b.addInstallArtifact(plua, .{}).step);
 }

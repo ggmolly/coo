@@ -206,7 +206,7 @@ const HAVES = [6]Have{
     .{ .id = "b", .name = "B", .edited = 5, .count = 1, .n = 2, .dirty = false, .ahead = 0 },
 };
 
-// link.lua's outcome(HAVES[g], HAVES[w]) at g * 6 + w, from parity/editor-link.lua --table
+// the old link.lua's outcome(HAVES[g], HAVES[w]) at g * 6 + w
 const OUTCOMES = [36]Outcome{
     .{ .what = .live, .side = .none },
     .{ .what = .open, .side = .game },

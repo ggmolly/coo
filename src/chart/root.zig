@@ -121,7 +121,7 @@ fn bit(v: json.Value) u64 {
     return @bitCast(json.number(v).?);
 }
 
-// parity/chart.lua wrote what extras.lua answers: each sample is [t, find from 1, inside, value], asked in
+// the old extras.lua's answers: each sample is [t, find from 1, inside, value], asked in
 // that order then in `shuffled`'s without forgetting the event found last
 test "golden tracks in both orders" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

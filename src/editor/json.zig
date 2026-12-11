@@ -283,7 +283,7 @@ fn placed(doc: *const Doc) !void {
     }
 }
 
-// tick, secOf(tick), tickOf of that: model.lua's over altale's bpm, bits from parity/editor-doc.lua --goldens
+// tick, secOf(tick), tickOf of that: model.lua's over altale's bpm
 const TIMES = [20][3]u64{
     .{ 0x413b57c200000000, 0x404da0ec396e418f, 0x413b57c200000000 },
     .{ 0x413a07b700000000, 0x404c34c98c98c98d, 0x413a07b700000000 },

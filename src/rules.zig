@@ -170,7 +170,7 @@ fn float(v: json.Value) f64 {
     return json.number(v).?;
 }
 
-// rows written by parity/rules.lua (ratio, total, random, lanes) and parity/rules.ts (the rest)
+// rows of the old modifiers.lua (ratio, total, random, lanes) and modifiers.ts (the rest)
 test "golden" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

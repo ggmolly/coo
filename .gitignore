@@ -1,7 +1,6 @@
 .direnv/
 .zig-cache/
 zig-out/
-parity/out/
-parity/cache/
+bench/pez/
 node_modules/
 zig-pkg/

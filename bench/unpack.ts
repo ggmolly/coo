@@ -1,13 +1,13 @@
-// every .pez of the corpus as parity/cache/pez/<id>/: `chart` (its bytes untouched), `info.json` (the manifest
+// every .pez of the corpus as bench/pez/<id>/: `chart` (its bytes untouched), `info.json` (the manifest
 // phira.lua builds), `extra.json`, `names.txt` (the package's paths) and `files/` (what rpe's pkg.file is asked for).
-// from coo/: bun parity/unpack.ts [corpus]
+// from coo/: bun bench/unpack.ts [corpus]
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { files, paths } from "../../web/server/pez";
 
 const CORPUS = process.argv[2] ?? join(homedir(), "Documents/chartreux/data/fan/pez");
-const OUT = "parity/cache/pez";
+const OUT = "bench/pez";
 const LIMIT = 1 << 30;
 const WORKERS = 6;
 

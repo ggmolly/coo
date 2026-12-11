@@ -146,7 +146,7 @@ fn blocksOf(gpa: Allocator, tail: []const u8, inner: ?[]const u8) error{ Malform
         .list, .map => false,
     };
     if (falsy) return null;
-    // a truthy value of no list is refused (parity/DISAGREEMENTS.md)
+    // a truthy value of no list is refused, where the old ts kept it as the project's blocks
     if (list != .list) return error.Malformed;
     var out: Writer.Allocating = .init(gpa);
     errdefer out.deinit();

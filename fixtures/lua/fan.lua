@@ -25,6 +25,7 @@ for _ = 1, 200 do
   raises("string expected", phigrospp.fan.convert, {})
   raises("table expected", phigrospp.fan.convert, chart, 1)
   raises("number expected", phigrospp.fan.convert, chart, { offset = {} })
+  raises("string expected", phigrospp.fan.convert, chart, { extra = {} })
   raises("malformed", phigrospp.fan.convert, "{\"META\":")
   raises("bad chart json at byte", phigrospp.fan.convert, "{ } x")
   raises("has failed", phigrospp.fan.convert, textured, { info = {}, has = function() error("has failed") end })

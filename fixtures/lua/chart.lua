@@ -1,4 +1,5 @@
--- phigrospp.chart: a stage of two lines and two videos, one frame at 0.125 s, its control curves and effects
+-- phigrospp.chart: a stage of two lines and two videos, one frame at 0.125 s, its control curves and effects,
+-- then every function with a wrong argument type or a malformed table, over and over
 local F = phigrospp.chart.fields
 local function event(s, e, a, b) return { startTime = s, endTime = e, start = a, ["end"] = b } end
 
@@ -61,4 +62,14 @@ for _ = 1, 200 do
   raises("a uniform is 1, 2 or 4 floats", stage.shading, stage, { { start = 0, ["end"] = 1, uniforms = { { "c", 3, value = { 1, 2, 3 } } } } })
   raises("malformed", phigrospp.chart.stage, { lines = { {} } })
   raises("malformed", phigrospp.chart.stage, { lines = { { bpm = 1, alpha = { event(0, 1, 0) } } } })
+  raises("malformed", phigrospp.chart.stage, { lines = { { bpm = 1, color = { event(0, 1, { 0, 0 }, 1) } } } })
+  raises("malformed", stage.shading, stage, { { start = 0, ["end"] = 1, uniforms = { { "c", 2, events = { 1 } } } } })
+
+  raises("table expected", phigrospp.chart.stage, "x")
+  raises("number expected", stage.frame, stage, "x", out)
+  raises("table expected", stage.frame, stage, 0, 1)
+  raises("coo.stage expected", stage.frame, {}, 0, out)
+  raises("number expected", stage.control, stage, 1, {})
+  raises("table expected", stage.shading, stage, 1)
+  raises("number expected", stage.uniforms, stage, "x")
 end

@@ -251,15 +251,19 @@ fn roundTrip(comptime M: type, comptime adaptive: u5, comptime Mant: type) !void
     for (&calls) |*call| {
         const kind = random.uintLessThan(u2, 3);
         const n: u6 = if (kind == 0) random.uintLessThan(u6, 8) else random.intRangeAtMost(u6, 1, 32);
-        call.* = .{ .kind = kind, .n = n, .v = switch (kind) {
-            // bits lean to one side so the models leave even odds
-            0 => @intFromBool(random.uintLessThan(u8, 8) <= n),
-            1 => random.int(u32) >> @intCast(32 - @as(u7, n)),
-            else => value: {
-                const size = random.int(u64) >> random.intRangeAtMost(u6, 23, 63);
-                break :value if (random.boolean()) -@as(i64, @intCast(size)) else @intCast(size);
+        call.* = .{
+            .kind = kind,
+            .n = n,
+            .v = switch (kind) {
+                // bits lean to one side so the models leave even odds
+                0 => @intFromBool(random.uintLessThan(u8, 8) <= n),
+                1 => random.int(u32) >> @intCast(32 - @as(u7, n)),
+                else => value: {
+                    const size = random.int(u64) >> random.intRangeAtMost(u6, 23, 63);
+                    break :value if (random.boolean()) -@as(i64, @intCast(size)) else @intCast(size);
+                },
             },
-        } };
+        };
     }
 
     var out: std.ArrayList(u8) = .empty;

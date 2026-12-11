@@ -135,8 +135,8 @@ pub const Curves = std.AutoHashMapUnmanaged([3]i64, *const Bezier);
 
 /// the event lists of a layer or of a line's extended events
 pub const TIMED = [_][]const u8{
-    "alphaEvents", "moveXEvents",  "moveYEvents", "rotateEvents", "speedEvents", "scaleXEvents",
-    "scaleYEvents", "colorEvents", "textEvents",  "inclineEvents", "gifEvents",  "paintEvents",
+    "alphaEvents",  "moveXEvents", "moveYEvents", "rotateEvents",  "speedEvents", "scaleXEvents",
+    "scaleYEvents", "colorEvents", "textEvents",  "inclineEvents", "gifEvents",   "paintEvents",
 };
 
 /// a layer's (or a line's extended) event lists once timed(): null where the table has none

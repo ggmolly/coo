@@ -118,7 +118,7 @@ fn same(a: Value, b: Value) bool {
     if (a == .string and b == .string) return std.mem.eql(u8, a.string, b.string);
     const x, const y = .{ json.number(a), json.number(b) };
     if (x != null and y != null) return x.? == y.?;
-    return @intFromEnum(a) == @intFromEnum(b) and (a == .nil or a == .bool and a.bool == b.bool);
+    return @backingInt(a) == @backingInt(b) and (a == .nil or a == .bool and a.bool == b.bool);
 }
 
 /// text events as the steps of what the line says, keyed as the others ("" before the first), one a tick at most

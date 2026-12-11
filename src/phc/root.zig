@@ -187,14 +187,16 @@ fn wrapped(comptime mode: u8, comptime tail: []const u8) []const u8 {
 }
 
 test "fuzz: any bytes decode to a chart that survives encoding, or are refused" {
-    try testing.fuzz({}, fuzzBytes, .{ .corpus = &.{
-        comptime seed(fixtures.tap),
-        comptime seed(fixtures.patched),
-        comptime wrapped(5, "\x03\x01\x03\x00\xfc\xffabc"),
-        comptime wrapped(6, "\x02\x01\x02\x00\xfd\xff{}"),
-        // size 1, then a fixed block's literal and a stored block of 2 that std inflates in one call
-        comptime wrapped(5, "\x01\x4a\x04\x04\x02\x00\xfd\xff\x62\x63"),
-    } });
+    try testing.fuzz({}, fuzzBytes, .{
+        .corpus = &.{
+            comptime seed(fixtures.tap),
+            comptime seed(fixtures.patched),
+            comptime wrapped(5, "\x03\x01\x03\x00\xfc\xffabc"),
+            comptime wrapped(6, "\x02\x01\x02\x00\xfd\xff{}"),
+            // size 1, then a fixed block's literal and a stored block of 2 that std inflates in one call
+            comptime wrapped(5, "\x01\x4a\x04\x04\x02\x00\xfd\xff\x62\x63"),
+        },
+    });
 }
 
 fn fuzzFloat(smith: *testing.Smith) f32 {

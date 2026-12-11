@@ -26,7 +26,7 @@ fn pack(chart: *const phc.Chart) Allocator.Error!u32 {
     var e: usize = 0;
     for (chart.lines, 0..) |l, j| {
         head[HEAD + LINE * j ..][0..LINE].* = .{
-            l.bpm,                      @floatFromInt(l.speed.len), @floatFromInt(l.above.len),  @floatFromInt(l.below.len),
+            l.bpm,                     @floatFromInt(l.speed.len),  @floatFromInt(l.above.len), @floatFromInt(l.below.len),
             @floatFromInt(l.move.len), @floatFromInt(l.rotate.len), @floatFromInt(l.alpha.len),
         };
         for ([_][]const phc.Note{ l.above, l.below }) |list| for (list) |q| {

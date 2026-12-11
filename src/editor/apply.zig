@@ -67,7 +67,7 @@ pub const Dirty = std.AutoArrayHashMapUnmanaged(Id, void);
 const META_KEYS = [_]Key{ .title, .composer, .charter, .illustrator, .level, .difficulty, .bar, .audio, .cover };
 
 fn between(k: Key, first: Key, last: Key) bool {
-    return @intFromEnum(k) >= @intFromEnum(first) and @intFromEnum(k) <= @intFromEnum(last);
+    return @backingInt(k) >= @backingInt(first) and @backingInt(k) <= @backingInt(last);
 }
 
 // whether objects of that list have the key

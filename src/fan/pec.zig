@@ -297,7 +297,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
             for (command.sets, 0..) |set, k| {
                 const given = t[at + k];
                 if (!isNumber(given)) return malformed(diag);
-                const list = &owner.channels[@intFromEnum(set.channel)];
+                const list = &owner.channels[@backingInt(set.channel)];
                 try list.append(arena, .{
                     .n = @intCast(list.items.len),
                     .from = t[3],
@@ -322,7 +322,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
 
     const out = try arena.alloc(Value, lines.items.len);
     for (lines.items, out) |*l, *tree| {
-        const speeds = &l.channels[@intFromEnum(Channel.speedEvents)];
+        const speeds = &l.channels[@backingInt(Channel.speedEvents)];
         var first: Value = .{ .float = std.math.inf(f64) };
         for (speeds.items) |s| {
             if (!isNumber(s.from)) return malformed(diag);
@@ -338,10 +338,10 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
         });
         var baked: [5][]Baked = undefined;
         for (&l.channels, &baked, 0..) |*list, *b, k| {
-            const from: Value = if (k == @intFromEnum(Channel.speedEvents)) .{ .int = 0 } else .nil;
+            const from: Value = if (k == @backingInt(Channel.speedEvents)) .{ .int = 0 } else .nil;
             b.* = try events(arena, list.items, from, diag);
         }
-        const alphas = baked[@intFromEnum(Channel.alphaEvents)];
+        const alphas = baked[@backingInt(Channel.alphaEvents)];
         for (l.notes.items) |*n| {
             if (alphas.len == 0) break;
             // a single alpha's end may be anything: lua compares it with the note's beat
@@ -362,8 +362,8 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
         for (l.notes.items, notes) |n, *v| v.* = try table(arena, &.{
             "type", "startTime", "endTime", "positionX", "above", "isFake", "speed", "size", "visibleTime",
         }, &.{
-            .{ .int = n.type },         try beat(arena, n.start), try beat(arena, n.end), n.x, n.above, n.fake, n.speed,
-            n.size,                     if (n.visible) |s| .{ .float = s } else .nil,
+            .{ .int = n.type }, try beat(arena, n.start),                     try beat(arena, n.end), n.x, n.above, n.fake, n.speed,
+            n.size,             if (n.visible) |s| .{ .float = s } else .nil,
         });
         const layer_values = try arena.alloc(Value, 5);
         for (baked, layer_values) |list, *v| {

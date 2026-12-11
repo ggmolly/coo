@@ -22,9 +22,8 @@ fn pack(result: judge.Result) base.Error![]const u8 {
     const timeline = std.mem.sliceAsBytes(result.timeline);
     const out = try abi.arena().alignedAlloc(u8, .of(f64), 80 + hits.len + timeline.len);
     const head = [10]f64{
-        result.score,     result.maxcombo,                       result.perfect,                            result.good, result.bad,
-        result.miss,      result.early,                          result.late,                               @floatFromInt(result.hits.len),
-        @floatFromInt(result.timeline.len),
+        result.score, result.maxcombo, result.perfect, result.good,                    result.bad,
+        result.miss,  result.early,    result.late,    @floatFromInt(result.hits.len), @floatFromInt(result.timeline.len),
     };
     @memcpy(out[0..80], std.mem.asBytes(&head));
     @memcpy(out[80..][0..hits.len], hits);

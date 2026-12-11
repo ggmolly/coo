@@ -114,12 +114,13 @@ pub fn bake(arena: Allocator, doc: *const Doc, cache: *Cache) base.Error!phc.Cha
         cache.base = base_bpm;
     }
     const lines = try arena.alloc(phc.Line, doc.lines.items.len);
+    var curves: Curves = .{ .arena = arena };
     for (doc.lines.items, lines) |*line, *out| {
         if (cache.lines.get(line.id)) |hit| {
             out.* = hit;
             continue;
         }
-        out.* = try bakeLine(arena, cache.gpa, doc, line, marks, base_bpm);
+        out.* = try bakeLine(arena, &curves, cache.gpa, doc, line, marks, base_bpm);
         cache.lines.put(cache.gpa, line.id, out.*) catch |err| {
             cache.free(out.*);
             return err;
@@ -161,12 +162,39 @@ const Knot = struct { s: f64, e: f64, from: f64, to: f64, ease: f64 };
 // the values at its ends, or at its middle with `steps`, of up to two tracks
 const Span = struct { s: f64, e: f64, a: [2]f64, b: [2]f64 };
 
-fn value(p: Knot, k: f64) error{Refused}!f64 {
+// the eases of a bake by easing and length: charts repeat their phrases, so knots share them
+const Curves = struct {
+    arena: Allocator,
+    tables: std.AutoHashMapUnmanaged(struct { n: u8, d: u32 }, []f64) = .empty,
+
+    // the knot's table, null when its values are not kept (an easing not 1 to 29, a long or odd length)
+    fn of(self: *Curves, p: Knot) Allocator.Error!?[]f64 {
+        const d = p.e - p.s;
+        if (!eases(p) or !(d >= 1 and d <= 1 << 16) or @floor(d) != d) return null;
+        const got = try self.tables.getOrPut(self.arena, .{ .n = @trunc(p.ease), .d = @trunc(d) });
+        if (!got.found_existing) {
+            got.value_ptr.* = try self.arena.alloc(f64, @trunc(d));
+            @memset(got.value_ptr.*, std.math.nan(f64));
+        }
+        return got.value_ptr.*;
+    }
+};
+
+// CURVES[p.ease] of the lua is nil, and calling it raises, for anything but 1 to 29
+fn eases(p: Knot) bool {
+    return p.ease >= 1 and p.ease <= ease.NAMES.len and @floor(p.ease) == p.ease;
+}
+
+// curve is the knot's table: official ticks are integers, so k - p.s is one of its indexes
+fn value(p: Knot, curve: ?[]f64, k: f64) error{Refused}!f64 {
     if (k >= p.e) return p.to;
-    // CURVES[p.ease] of the lua is nil, and calling it raises, for anything but 1 to 29
-    if (!(p.ease >= 1 and p.ease <= ease.NAMES.len and @floor(p.ease) == p.ease)) return error.Refused;
-    const n: u8 = @trunc(p.ease);
-    return p.from + (p.to - p.from) * ease.ease(n, (k - p.s) / (p.e - p.s));
+    if (!eases(p)) return error.Refused;
+    const y = if (curve) |c| y: {
+        const slot = &c[@intFromFloat(k - p.s)];
+        if (std.math.isNan(slot.*)) slot.* = ease.ease(@trunc(p.ease), (k - p.s) / (p.e - p.s));
+        break :y slot.*;
+    } else ease.ease(@trunc(p.ease), (k - p.s) / (p.e - p.s));
+    return p.from + (p.to - p.from) * y;
 }
 
 fn same(x: []const f64, y: []const f64) bool {
@@ -176,9 +204,18 @@ fn same(x: []const f64, y: []const f64) bool {
     return true;
 }
 
+// a span as T: a Span, or the phc.Event of `n` tracks (a move event has start2 and end2, shape 1)
+fn make(comptime T: type, n: usize, s: f64, e: f64, a: [2]f64, b: [2]f64) error{Refused}!T {
+    if (T == Span) return .{ .s = s, .e = e, .a = a, .b = b };
+    return if (n > 1)
+        .{ .start = @floatCast(s), .end = @floatCast(e), .a = try float(a[0]), .b = try float(b[0]), .a2 = try float(a[1]), .b2 = try float(b[1]), .shape = 1 }
+    else
+        .{ .start = @floatCast(s), .end = @floatCast(e), .a = try float(a[0]), .b = try float(b[0]), .a2 = 0, .b2 = 0, .shape = 0 };
+}
+
 /// cuts [first, LAST] at every event start and end of the tracks, and every tick where one bends (eases, or changes
-/// at all with `steps`)
-fn spans(arena: Allocator, tracks: []const []const Knot, steps: bool, first: f64) base.Error![]Span {
+/// at all with `steps`). the spans are gpa's
+fn spans(comptime T: type, arena: Allocator, gpa: Allocator, curves: *Curves, tracks: []const []const Knot, steps: bool, first: f64) base.Error![]T {
     var bounds: std.ArrayList(f64) = .empty;
     try bounds.appendSlice(arena, &.{ first, LAST });
     for (tracks) |t| {
@@ -200,7 +237,11 @@ fn spans(arena: Allocator, tracks: []const []const Knot, steps: bool, first: f64
 
     const n = tracks.len;
     var at = [2]usize{ 0, 0 };
-    var out: std.ArrayList(Span) = .empty;
+    var out: std.ArrayList(T) = .empty;
+    errdefer out.deinit(gpa);
+    // the values of the last span
+    var last_a = [2]f64{ 0, 0 };
+    var last_b = [2]f64{ 0, 0 };
     for (ks[0 .. ks.len - 1], ks[1..]) |k0, k1| {
         // each track's event: the last started at or before k0 (later wins)
         var ps: [2]Knot = undefined;
@@ -211,28 +252,38 @@ fn spans(arena: Allocator, tracks: []const []const Knot, steps: bool, first: f64
             ps[j] = p;
             bends = bends or p.e > k0 and p.from != p.to and (steps or p.ease != 1);
         }
+        // a tick by tick walk keeps the eases it computes, a middle with `steps` being no table index
+        var cs: [2]?[]f64 = .{ null, null };
+        if (bends and !steps) for (ps[0..n], cs[0..n]) |p, *c| {
+            if (p.e > k0 and p.ease != 1) c.* = try curves.of(p);
+        };
+        // the values at s, those at the end of the span before
+        var a = [2]f64{ 0, 0 };
+        if (!steps) for (ps[0..n], cs[0..n], a[0..n]) |p, c, *v| {
+            v.* = num.f32r(try value(p, c, k0));
+        };
         var s = k0;
         while (s < k1) {
             const e = if (bends) num.min(s + 1, k1) else k1;
-            var a = [2]f64{ 0, 0 };
             var b = [2]f64{ 0, 0 };
-            for (ps[0..n], 0..) |p, j| {
-                a[j] = num.f32r(try value(p, if (steps) (s + e) / 2 else s));
-                b[j] = if (steps) a[j] else num.f32r(try value(p, e));
+            for (ps[0..n], cs[0..n], b[0..n]) |p, c, *v| {
+                v.* = num.f32r(try value(p, c, if (steps) (s + e) / 2 else e));
             }
-            if (out.items.len > 0) {
-                const prev = &out.items[out.items.len - 1];
-                if (same(prev.a[0..n], prev.b[0..n]) and same(prev.b[0..n], a[0..n]) and same(a[0..n], b[0..n])) {
-                    prev.e = e;
-                    s = e;
-                    continue;
-                }
+            if (steps) a = b;
+            defer a = b;
+            if (out.items.len > 0 and same(last_a[0..n], last_b[0..n]) and same(last_b[0..n], a[0..n]) and same(a[0..n], b[0..n])) {
+                const last = &out.items[out.items.len - 1];
+                if (T == Span) last.e = e else last.end = @floatCast(e);
+                s = e;
+                continue;
             }
-            try out.append(arena, .{ .s = s, .e = e, .a = a, .b = b });
+            try out.append(gpa, try make(T, n, s, e, a, b));
+            last_a = a;
+            last_b = b;
             s = e;
         }
     }
-    return out.items;
+    return out.toOwnedSlice(gpa);
 }
 
 // the line ---------------------------------------------------------------------------------------------------------
@@ -256,29 +307,21 @@ fn knots(arena: Allocator, line: *const doc_zig.Line, track: doc_zig.Track, ot: 
     return list;
 }
 
-fn segments(arena: Allocator, gpa: Allocator, line: *const doc_zig.Line, names: []const doc_zig.Track, ot: Clock) base.Error![]phc.Event {
+fn segments(arena: Allocator, curves: *Curves, gpa: Allocator, line: *const doc_zig.Line, names: []const doc_zig.Track, ot: Clock) base.Error![]phc.Event {
     var tracks: [2][]const Knot = undefined;
     for (names, 0..) |name, j| tracks[j] = try knots(arena, line, name, ot);
-    const gs = try spans(arena, tracks[0..names.len], false, FIRST);
-    const out = try gpa.alloc(phc.Event, gs.len);
-    errdefer gpa.free(out);
-    // a move event has start2 and end2 (shape 1), a rotate or alpha one not
-    for (gs, out) |g, *ev| ev.* = if (names.len > 1)
-        .{ .start = @floatCast(g.s), .end = @floatCast(g.e), .a = try float(g.a[0]), .b = try float(g.b[0]), .a2 = try float(g.a[1]), .b2 = try float(g.b[1]), .shape = 1 }
-    else
-        .{ .start = @floatCast(g.s), .end = @floatCast(g.e), .a = try float(g.a[0]), .b = try float(g.b[0]), .a2 = 0, .b2 = 0, .shape = 0 };
-    return out;
+    return spans(phc.Event, arena, gpa, curves, tracks[0..names.len], false, FIRST);
 }
 
 const Timed = struct { n: *const doc_zig.Note, time: f64, hold: f64 };
 const Floor = struct { s: f64, e: f64, v: f64, fp: f64 };
 
 /// one line in the official format, at `base_bpm`
-fn bakeLine(arena: Allocator, gpa: Allocator, doc: *const Doc, line: *const doc_zig.Line, marks: []const Mark, base_bpm: f64) base.Error!phc.Line {
+fn bakeLine(arena: Allocator, curves: *Curves, gpa: Allocator, doc: *const Doc, line: *const doc_zig.Line, marks: []const Mark, base_bpm: f64) base.Error!phc.Line {
     const ot: Clock = .{ .marks = marks, .base = base_bpm };
     const bpm32 = try float(base_bpm);
     // the game sums the scroll from the first speed event's start, which official charts put at 0
-    const speeds = try spans(arena, &.{try knots(arena, line, .speed, ot)}, true, 0);
+    const speeds = try spans(Span, arena, arena, curves, &.{try knots(arena, line, .speed, ot)}, true, 0);
     const speed_events = try gpa.alloc(phc.Event, speeds.len);
     errdefer gpa.free(speed_events);
     for (speeds, speed_events) |g, *ev| ev.* = .{ .start = @floatCast(g.s), .end = @floatCast(g.e), .a = try float(g.a[0]), .b = 0, .a2 = 0, .b2 = 0, .shape = 0 };
@@ -346,11 +389,11 @@ fn bakeLine(arena: Allocator, gpa: Allocator, doc: *const Doc, line: *const doc_
             down += 1;
         }
     }
-    const move = try segments(arena, gpa, line, &.{ .x, .y }, ot);
+    const move = try segments(arena, curves, gpa, line, &.{ .x, .y }, ot);
     errdefer gpa.free(move);
-    const rotate = try segments(arena, gpa, line, &.{.rotate}, ot);
+    const rotate = try segments(arena, curves, gpa, line, &.{.rotate}, ot);
     errdefer gpa.free(rotate);
-    const alpha = try segments(arena, gpa, line, &.{.alpha}, ot);
+    const alpha = try segments(arena, curves, gpa, line, &.{.alpha}, ot);
     return .{
         .bpm = bpm32,
         .counted = false,

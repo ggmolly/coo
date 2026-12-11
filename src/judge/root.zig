@@ -123,6 +123,11 @@ const Line = struct {
     x: f64 = 0,
     y: f64 = 0,
     theta: f64 = 0,
+    // sin and cos of the angles measure() last made of theta
+    trigOf: ?f64 = null,
+    sin1: f64 = 0,
+    cos1: f64 = 0,
+    sin2: f64 = 0,
 };
 
 const Finger = struct {
@@ -208,7 +213,10 @@ pub const Judge = struct {
     areaW: f64,
     notes: []Note,
     byTime: []u32,
+    // the notes of each kind that came within 2 seconds of now, by index, the judged ones left out
     queue: [4][]u32,
+    // byTime up to it went into the queues
+    queued: usize = 0,
     lines: []Line,
     areas: []blocks.Block,
     // fingerX and fingerY of every line, `measured` per line from `capacity`
@@ -383,12 +391,7 @@ pub const Judge = struct {
             sizes[note.type - 1] += 1;
         };
         var queue: [4][]u32 = undefined;
-        for (&queue, sizes) |*list, size| list.* = try kept.alloc(u32, size);
-        sizes = @splat(0);
-        for (notes, 0..) |note, k| if (note.type >= 1 and note.type <= 4) {
-            queue[note.type - 1][sizes[note.type - 1]] = @intCast(k);
-            sizes[note.type - 1] += 1;
-        };
+        for (&queue, sizes) |*list, size| list.* = (try kept.alloc(u32, size))[0..0];
         const byTime = try kept.alloc(u32, notes.len);
         for (byTime, 0..) |*index, k| index.* = @intCast(k);
         introsort.sort(u32, byTime, @as([]const Note, notes), byRealTime);
@@ -490,8 +493,16 @@ pub const Judge = struct {
     fn window(self: *const Judge, ahead: f64, behind: f64) [2]isize {
         const notes = self.notes;
         const byTime = self.byTime;
-        var end: isize = -1;
-        while (end + 1 < @as(isize, @intCast(byTime.len)) and notes[byTime[@intCast(end + 1)]].realTime < f(self.now + ahead)) end += 1;
+        // byTime is sorted with NaN first, which ends the game's walk before it starts
+        if (byTime.len == 0 or std.math.isNan(notes[byTime[0]].realTime)) return .{ -1, -1 };
+        const limit = f(self.now + ahead);
+        var lo: usize = 0;
+        var hi: usize = byTime.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (notes[byTime[mid]].realTime < limit) lo = mid + 1 else hi = mid;
+        }
+        const end = @as(isize, @intCast(lo)) - 1;
         var start = end;
         while (start >= 1 and notes[byTime[@intCast(start - 1)]].realTime > f(self.now + behind)) start -= 1;
         return .{ start, end };
@@ -633,11 +644,23 @@ pub const Judge = struct {
             }
         }
         // a judged note leaves its list, the others keep their order
+        const soon = f(now + 2);
+        while (self.queued < self.byTime.len) : (self.queued += 1) {
+            const n = self.byTime[self.queued];
+            const note = &self.notes[n];
+            if (note.realTime > soon) break;
+            if (note.type < 1 or note.type > 4) continue;
+            const list = &self.queue[note.type - 1];
+            list.len += 1;
+            var k = list.len - 1;
+            while (k > 0 and list.*[k - 1] > n) : (k -= 1) list.*[k] = list.*[k - 1];
+            list.*[k] = n;
+        }
         for (&self.queue) |*list| {
             var k: usize = 0;
             for (list.*) |n| {
                 const note = &self.notes[n];
-                if (!(note.realTime > f(now + 2)) and try self.judgeNote(note, P, G)) continue;
+                if (!(note.realTime > soon) and try self.judgeNote(note, P, G)) continue;
                 list.*[k] = n;
                 k += 1;
             }
@@ -663,12 +686,17 @@ pub const Judge = struct {
             self.capacity = capacity;
         }
         self.measured = fingers.len;
-        for (self.lines, 0..) |line, i| {
-            const a1 = f(f(line.theta / -180) * PI);
-            const a2 = f(f(line.theta / 180) * PI);
-            const sin1 = f(@sin(a1));
-            const cos1 = f(@cos(a1));
-            const sin2 = f(@sin(a2));
+        if (fingers.len == 0) return;
+        for (self.lines, 0..) |*line, i| {
+            if (line.trigOf == null or @as(u64, @bitCast(line.trigOf.?)) != @as(u64, @bitCast(line.theta))) {
+                line.trigOf = line.theta;
+                line.sin1 = f(@sin(f(f(line.theta / -180) * PI)));
+                line.cos1 = f(@cos(f(f(line.theta / -180) * PI)));
+                line.sin2 = f(@sin(f(f(line.theta / 180) * PI)));
+            }
+            const sin1 = line.sin1;
+            const cos1 = line.cos1;
+            const sin2 = line.sin2;
             const xs = self.xsOf(@intCast(i));
             const ys = self.ysOf(@intCast(i));
             for (fingers, xs, ys) |finger, *x, *y| {

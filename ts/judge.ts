@@ -89,7 +89,7 @@ export function createJudge(
   screen: Screen,
 ): { readonly result: Result; feed(chunk: Uint8Array): ReplayFrame[]; free(): void } {
   reset();
-  const handle = wasm.coo_judge_new!(
+  let handle = wasm.coo_judge_new!(
     ...bytes(phc),
     screen.mods,
     screen.seed,
@@ -117,7 +117,8 @@ export function createJudge(
       return framesOf(1, 2);
     },
     free() {
-      wasm.coo_judge_free!(handle);
+      if (handle) wasm.coo_judge_free!(handle);
+      handle = 0;
     },
   };
 }

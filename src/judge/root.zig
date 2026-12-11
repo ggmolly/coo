@@ -161,6 +161,16 @@ fn inOrder(list: anytype) bool {
     return true;
 }
 
+// a line without notes is measured only when its events, out of order, move it every frame. with bpm > 0 the
+// seconds keep the beats' order, so ascending beats spare converting events nothing reads
+fn unread(line: *const phc.Line) bool {
+    if (line.above.len + line.below.len > 0 or !(line.bpm > 0)) return false;
+    for ([2][]const phc.Event{ line.move, line.rotate }) |list| {
+        if (list.len > 1) for (list[0 .. list.len - 1], list[1..]) |a, b| if (!(a.end <= b.end)) return false;
+    }
+    return true;
+}
+
 const Finger = struct {
     id: i32,
     lastMove: [2]f64,
@@ -303,8 +313,9 @@ pub const Judge = struct {
         var count: usize = 0;
         var moved: usize = 0;
         var turned: usize = 0;
-        for (raw.lines) |line| {
+        for (raw.lines) |*line| {
             count += line.above.len + line.below.len;
+            if (unread(line)) continue;
             moved += line.move.len;
             turned += line.rotate.len;
         }
@@ -319,6 +330,10 @@ pub const Judge = struct {
         var freeTurns = turns;
         var made: usize = 0;
         for (raw.lines, lines, 0..) |*rawLine, *line, i| {
+            if (unread(rawLine)) {
+                line.* = .{ .move = &.{}, .rotate = &.{}, .sorted = true };
+                continue;
+            }
             const bpm = f(rawLine.bpm);
             const Sums = struct {
                 bpm: f64,

@@ -82,20 +82,28 @@ pub fn parse(arena: Allocator, text: []const u8) json.Error!Value {
 }
 
 /// a json number as f64, null for anything else. one too long for i64 or f64 (1e999) is a number_string
-pub fn number(v: Value) ?f64 {
+pub inline fn number(v: Value) ?f64 {
+    // inline: an optional float returned through memory stalls the caller reading it back
     return switch (v) {
         .integer => |i| @floatFromInt(i),
         .float => |f| f,
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
+        .number_string => |s| huge(s),
         else => null,
     };
 }
 
+fn huge(s: []const u8) ?f64 {
+    return std.fmt.parseFloat(f64, s) catch null;
+}
+
 /// lua arithmetic: a number, or a string tonumber reads (a C string: one holding a NUL is none)
-pub fn arith(v: Value) ?f64 {
-    if (v != .string) return number(v);
-    if (std.mem.findScalar(u8, v.string, 0) != null) return null;
-    return switch (num.tonumber(v.string) orelse return null) {
+pub inline fn arith(v: Value) ?f64 {
+    return if (v == .string) written(v.string) else number(v);
+}
+
+fn written(s: []const u8) ?f64 {
+    if (std.mem.findScalar(u8, s, 0) != null) return null;
+    return switch (num.tonumber(s) orelse return null) {
         .int => |i| @floatFromInt(i),
         .float => |f| f,
     };

@@ -245,14 +245,14 @@ const POW10 = pow10: {
 };
 
 // the text of a non-integer float, kept by its bits: a value often comes again (an event starts where the last ended)
-const Seen = struct { bits: u32 = std.math.maxInt(u32), len: usize = 0, text: [24]u8 = undefined };
+const Seen = [256]struct { bits: u32 = std.math.maxInt(u32), len: u8 = 0, text: [24]u8 = undefined };
 
 const Text = struct {
     buf: []u8,
     n: usize = 0,
-    seen: *[16]Seen,
+    seen: *Seen,
 
-    fn begin(w: *Writer, seen: *[16]Seen) Writer.Error!Text {
+    fn begin(w: *Writer, seen: *Seen) Writer.Error!Text {
         return .{ .buf = try w.writableSliceGreedy(ITEM), .seen = seen };
     }
 
@@ -305,7 +305,7 @@ const Text = struct {
         if (std.math.signbit(x)) t.put("-");
         if (a < 1 << 24 and a == @floor(a)) return t.digits(@intFromFloat(a), 0);
         const bits: u32 = @bitCast(a);
-        const seen = &t.seen[bits *% 0x9E3779B1 >> 28];
+        const seen = &t.seen[bits *% 0x9E3779B1 >> 24];
         if (seen.bits == bits) {
             t.buf[t.n..][0..24].* = seen.text;
             t.n += seen.len;
@@ -316,7 +316,7 @@ const Text = struct {
         if (d.exponent < 0 and d.exponent > -16) {
             const from = t.n;
             t.digits(d.mantissa, @intCast(-d.exponent));
-            seen.* = .{ .bits = bits, .len = t.n - from, .text = t.buf[from..][0..24].* };
+            seen.* = .{ .bits = bits, .len = @intCast(t.n - from), .text = t.buf[from..][0..24].* };
             return;
         }
         t.n += (std.fmt.float.render(t.buf[t.n..], a, .{ .mode = .decimal }) catch unreachable).len;
@@ -324,7 +324,7 @@ const Text = struct {
 };
 
 // with all the keys of its kind, the game reads 0 for the floorPosition or start2/end2 an event doesn't have
-fn putTimed(w: *Writer, seen: *[16]Seen, comptime key: []const u8, list: []const Event, comptime speed: bool) Writer.Error!void {
+fn putTimed(w: *Writer, seen: *Seen, comptime key: []const u8, list: []const Event, comptime speed: bool) Writer.Error!void {
     try w.writeAll(",\"" ++ key ++ "\":[");
     for (list, 0..) |e, i| {
         var t: Text = try .begin(w, seen);
@@ -354,7 +354,7 @@ fn putTimed(w: *Writer, seen: *[16]Seen, comptime key: []const u8, list: []const
     try w.writeByte(']');
 }
 
-fn putNotes(w: *Writer, seen: *[16]Seen, comptime key: []const u8, list: []const Note) Writer.Error!void {
+fn putNotes(w: *Writer, seen: *Seen, comptime key: []const u8, list: []const Note) Writer.Error!void {
     try w.writeAll(",\"" ++ key ++ "\":[");
     for (list, 0..) |q, i| {
         var t: Text = try .begin(w, seen);
@@ -385,7 +385,7 @@ pub fn writeJson(chart: *const Chart, w: *Writer) Writer.Error!void {
     var items: usize = 0;
     for (chart.lines) |*l| items += 2 + l.speed.len + l.above.len + l.below.len + l.move.len + l.rotate.len + l.alpha.len;
     _ = try w.writableSliceGreedy(64 * items);
-    var seen: [16]Seen = @splat(.{});
+    var seen: Seen = @splat(.{});
     var t: Text = try .begin(w, &seen);
     t.put("{\"formatVersion\":");
     t.int(chart.version);

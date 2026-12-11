@@ -68,8 +68,8 @@ fn tableKey(cx: Ctx, v: Value, i: usize) Error![]const u8 {
     };
 }
 
-/// a linear segment from va at a to vb at b, n values each (n of its bake), with the slopes a merged run allows
-pub const Seg = struct { a: f64, b: f64, va: [4]f64, vb: [4]f64, lo: [4]f64 = @splat(0), hi: [4]f64 = @splat(0) };
+/// a linear segment from va at a to vb at b, n values each (n of its bake)
+pub const Seg = struct { a: f64, b: f64, va: [4]f64, vb: [4]f64 };
 pub const Segs = struct { list: []Seg, n: usize };
 
 fn lessThan(_: void, a: f64, b: f64) bool {
@@ -86,6 +86,9 @@ pub fn bake(cx: Ctx, f: anytype, n: usize, times: []f64, tol: [4]f64, relative: 
         tol: [4]f64,
         relative: bool,
         segs: std.ArrayList(Seg) = .empty,
+        // the slopes the last segment's merged run allows
+        lo: [4]f64 = undefined,
+        hi: [4]f64 = undefined,
         budget: f64,
 
         fn room(b: *const @This(), i: usize, v: f64) f64 {
@@ -111,17 +114,18 @@ pub fn bake(cx: Ctx, f: anytype, n: usize, times: []f64, tol: [4]f64, relative: 
                     // the slopes from x passing within room / 4 of every point the run has merged, so a long run
                     // can't drift
                     const near = b.room(i, p.vb[i]) / 4;
-                    p.lo[i] = max(p.lo[i], (p.vb[i] - near - x) / (p.b - p.a));
-                    p.hi[i] = min(p.hi[i], (p.vb[i] + near - x) / (p.b - p.a));
+                    b.lo[i] = max(b.lo[i], (p.vb[i] - near - x) / (p.b - p.a));
+                    b.hi[i] = min(b.hi[i], (p.vb[i] + near - x) / (p.b - p.a));
                     const slope = (vb[i] - x) / (bb - p.a);
-                    fits = fits and @abs(p.vb[i] - va[i]) <= near and p.lo[i] <= slope and slope <= p.hi[i];
+                    fits = fits and @abs(p.vb[i] - va[i]) <= near and b.lo[i] <= slope and slope <= b.hi[i];
                 }
                 if (fits) {
                     p.b, p.vb = .{ bb, vb };
                     return;
                 }
             }
-            try b.segs.append(b.cx.arena, .{ .a = a, .b = bb, .va = va, .vb = vb, .lo = @splat(-std.math.inf(f64)), .hi = @splat(std.math.inf(f64)) });
+            try b.segs.append(b.cx.arena, .{ .a = a, .b = bb, .va = va, .vb = vb });
+            b.lo, b.hi = .{ @splat(-std.math.inf(f64)), @splat(std.math.inf(f64)) };
         }
 
         // [a, b] with f's values at its ends and at m, its middle, halved until each part follows f. a part's

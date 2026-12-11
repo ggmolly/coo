@@ -66,7 +66,8 @@ pub const Map = struct {
         var i = m.entries.len;
         while (i > 0) {
             i -= 1;
-            if (std.mem.eql(u8, m.entries[i].key, key)) return m.entries[i].value;
+            const k = m.entries[i].key;
+            if (k.len == key.len and std.mem.eql(u8, k, key)) return m.entries[i].value;
         }
         return null;
     }

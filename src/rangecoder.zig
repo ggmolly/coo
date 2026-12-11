@@ -21,20 +21,16 @@ pub fn Model(comptime bits: u5, comptime floor: u16) type {
 
         const ONE: u32 = 1 << bits;
 
-        inline fn bound(m: *const @This(), range: u32) u32 {
-            return (range >> bits) * m.p;
+        inline fn bound(p: u32, range: u32) u32 {
+            return (range >> bits) * p;
         }
 
-        // the n-th bit moves the probability by 1 / (n + 2), so a model learns fast then settles. without branches,
-        // as a bit that can't be guessed would make the cpu throw work away
-        inline fn update(m: *@This(), b: u1) void {
-            const p: u32 = m.p;
-            const mask = 0 -% @as(u32, b);
-            const delta = over(((ONE - p) & ~mask) | (p & mask), RECIPROCALS[m.n]);
-            // delta negated for a 1
-            const next = p +% ((delta ^ mask) -% mask);
+        // the n-th bit moves the probability by 1 / (n + 2), so a model learns fast then settles
+        inline fn update(m: *@This(), p: u32, b: u1) void {
+            const delta = over(if (b == 0) ONE - p else p, RECIPROCALS[m.n]);
+            const next = if (b == 0) p + delta else p - delta;
             m.p = @intCast(if (floor == 0) next else std.math.clamp(next, floor, ONE - floor));
-            m.n = @min(m.n + 1, RATE_LIMIT);
+            m.n += @intFromBool(m.n < RATE_LIMIT);
         }
     };
 }
@@ -48,11 +44,6 @@ const RECIPROCALS = reciprocals: {
 
 inline fn over(x: u32, r: u64) u32 {
     return @intCast(x * r >> 32);
-}
-
-// the range left by a bit: bound for a 0, range - bound for a 1
-inline fn split(range: u32, bound: u32, mask: u32) u32 {
-    return bound +% ((range -% bound -% bound) & mask);
 }
 
 pub fn Coder(comptime dir: Direction, comptime M: type) type {
@@ -73,7 +64,7 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
                 return .{ .out = out, .gpa = gpa };
             }
 
-            fn shift(self: *Self) void {
+            inline fn shift(self: *Self) void {
                 if (self.low < 0xFF000000 or self.low >> 32 != 0) {
                     const carry: u8 = @truncate(self.low >> 32);
                     const held: usize = @intCast(self.held);
@@ -96,29 +87,35 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
             }
 
             /// one adaptive bit, bound = (range >> bits) * p
-            pub fn bit(self: *Self, noalias m: *M, b: u1) u1 {
-                const bound = m.bound(self.range);
-                const mask = 0 -% @as(u32, b);
-                self.low += bound & mask;
-                self.range = split(self.range, bound, mask);
+            pub inline fn bit(self: *Self, noalias m: *M, b: u1) u1 {
+                return self.bitOf(m, m.p, b);
+            }
+
+            /// `bit` with m.p read already
+            pub inline fn bitOf(self: *Self, noalias m: *M, p: u32, b: u1) u1 {
+                const bound = M.bound(p, self.range);
+                // selects, not branches: a bit that can't be guessed would make the cpu throw work away
+                self.low += if (b == 1) bound else 0;
+                self.range = if (b == 1) self.range - bound else bound;
                 self.normalize();
-                m.update(b);
+                m.update(p, b);
                 return b;
             }
 
             /// n raw bits, most significant first
             pub fn direct(self: *Self, n: u6, v: u64) u64 {
-                var out: u64 = 0;
                 var k = n;
                 while (k > 0) {
                     k -= 1;
                     self.range >>= 1;
-                    const b = v >> k & 1;
-                    if (b != 0) self.low += self.range;
-                    out = out * 2 + b;
-                    self.normalize();
+                    self.low += self.range & -%@as(u32, @truncate(v >> k & 1));
+                    // a halved range is 2^23 at least: one shift brings it back
+                    if (self.range < TOP) {
+                        self.range <<= 8;
+                        self.shift();
+                    }
                 }
-                return out;
+                return v & (@as(u64, 1) << n) - 1;
             }
 
             /// 5 shifts. an allocation that failed while coding is reported here
@@ -156,14 +153,17 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
                 }
             }
 
-            pub fn bit(self: *Self, noalias m: *M, _: u1) u1 {
-                const bound = m.bound(self.range);
+            pub inline fn bit(self: *Self, noalias m: *M, b: u1) u1 {
+                return self.bitOf(m, m.p, b);
+            }
+
+            pub inline fn bitOf(self: *Self, noalias m: *M, p: u32, _: u1) u1 {
+                const bound = M.bound(p, self.range);
                 const b = @intFromBool(self.code >= bound);
-                const mask = 0 -% @as(u32, b);
-                self.code -= bound & mask;
-                self.range = split(self.range, bound, mask);
+                self.code -= if (b == 1) bound else 0;
+                self.range = if (b == 1) self.range - bound else bound;
                 self.normalize();
-                m.update(b);
+                m.update(p, b);
                 return b;
             }
 
@@ -171,10 +171,13 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
                 var out: u64 = 0;
                 for (0..n) |_| {
                     self.range >>= 1;
-                    const b = @intFromBool(self.code >= self.range);
-                    if (b != 0) self.code -= self.range;
+                    const b: u32 = @intFromBool(self.code >= self.range);
+                    self.code -= self.range & -%b;
                     out = out * 2 + b;
-                    self.normalize();
+                    if (self.range < TOP) {
+                        self.range <<= 8;
+                        self.next();
+                    }
                 }
                 return out;
             }
@@ -192,38 +195,61 @@ pub fn Mantissa(comptime M: type, comptime adaptive: u5) type {
     return struct {
         models: [64 << adaptive]M = @splat(.{}),
 
-        pub inline fn at(self: *@This(), n: u6, m: u32) *M {
-            return &self.models[@as(usize, n) << adaptive | m];
+        pub inline fn kids(self: *@This(), n: u6, m: u32) *[2]M {
+            return self.models[@as(usize, n) << adaptive | 2 * m ..][0..2];
         }
     };
 }
 
 /// a signed integer: its bit length through a 6-level tree (nodes 1..63 of `tree`), a sign (tree[0]), `adaptive`
-/// bits under the leading one through mant(n, m) (m starts at 1), the rest direct.
-/// `coder` is a pointer to a `Coder`, `tree` a `*[64]M`, and `mant` anything with `fn at(mant, n: u6, m: u32) *M`:
-/// n is the bit length (1 to 63), m the bits read so far under a leading 1 (1 <= m < 2^adaptive), and the model
-/// it returns must stay the same for the same (n, m). `Mantissa` is the dense one. the least integer codes as 0
+/// bits under the leading one, the rest direct. `coder` is a pointer to a `Coder`, `tree` a `*[64]M`, and `mant`
+/// anything with `fn kids(mant, n: u6, m: u32) *[2]M`: the models of the bits after m and its next bit, m the
+/// bits read so far under a leading 1 (0 is before it, whose kids[1] codes nothing yet) and n the bit length (1 to
+/// 63). kids(n, m) is asked for m = 0 then each m the last one with a bit more, and must give the same models for
+/// the same (n, m). `Mantissa` is the dense one. the least integer codes as 0
 pub fn residual(coder: anytype, tree: anytype, comptime adaptive: u5, mant: anytype, v: i64) i64 {
+    // the coder's state held in registers: through the pointer, every model store would reload it
+    var local = coder.*;
+    defer coder.* = local;
+    const rc = &local;
+    // a decoder knows a bit only once it's read: the models that bit picks between are read before it
+    const decoding = @hasField(@TypeOf(local), "code");
     const a: u64 = @abs(v);
     // 64 for the least integer, which the tree's 6 bits turn into 0 as both references do
     const length: u6 = @truncate(64 - @as(u7, @clz(a)));
     var node: u32 = 1;
+    var p: u32 = tree[1].p;
     comptime var k: u6 = 6;
     inline while (k > 0) {
         k -= 1;
-        node = node * 2 + coder.bit(&tree[node], @truncate(length >> k));
+        // both children's probabilities are read before the bit that picks one is known
+        const children: [2]u32 = if (decoding and k > 0) .{ tree[node * 2].p, tree[node * 2 + 1].p } else undefined;
+        const b = rc.bitOf(&tree[node], p, @truncate(length >> k));
+        node = node * 2 + b;
+        if (k > 0) p = if (!decoding) tree[node].p else if (b == 1) children[1] else children[0];
     }
     const n: u6 = @intCast(node - 64);
     if (n == 0) return 0;
-    const negative = coder.bit(&tree[0], @intFromBool(v < 0));
+    const negative = rc.bit(&tree[0], @intFromBool(v < 0));
     const below = n - 1;
     const top: u6 = @min(adaptive, below);
     var m: u64 = 1;
-    for (1..@as(usize, top) + 1) |i| {
-        m = m * 2 + coder.bit(mant.at(n, @intCast(m)), @truncate(a >> (below - @as(u6, @intCast(i)))));
+    if (top > 0) {
+        var model = &mant.kids(n, 0)[1];
+        p = model.p;
+        for (1..@as(usize, top) + 1) |i| {
+            const last = i == top;
+            const kids = if (last) undefined else mant.kids(n, @intCast(m));
+            const pair: [2]u32 = if (decoding and !last) .{ kids[0].p, kids[1].p } else undefined;
+            const b = rc.bitOf(model, p, @truncate(a >> (below - @as(u6, @intCast(i)))));
+            m = m * 2 + b;
+            if (last) break;
+            model = &kids[b];
+            p = if (!decoding) model.p else if (b == 1) pair[1] else pair[0];
+        }
     }
     const rest = below - top;
-    if (rest > 0) m = m << rest | coder.direct(rest, a);
+    if (rest > 0) m = m << rest | rc.direct(rest, a);
     const value: i64 = @intCast(m);
     return if (negative == 1) -value else value;
 }
@@ -231,12 +257,23 @@ pub fn residual(coder: anytype, tree: anytype, comptime adaptive: u5, mant: anyt
 // the mantissa models of a large `adaptive`, made when first asked for as replays do
 fn Sparse(comptime M: type) type {
     return struct {
-        models: std.AutoHashMapUnmanaged(u32, M) = .empty,
+        // boxed: a pair stays where it is while others are made
+        models: std.AutoHashMapUnmanaged(u32, *[2]M) = .empty,
 
-        fn at(self: *@This(), n: u6, m: u32) *M {
-            const found = self.models.getOrPut(std.testing.allocator, @as(u32, n) << 16 | m) catch @panic("oom");
-            if (!found.found_existing) found.value_ptr.* = .{};
-            return found.value_ptr;
+        fn kids(self: *@This(), n: u6, m: u32) *[2]M {
+            const gpa = std.testing.allocator;
+            const found = self.models.getOrPut(gpa, @as(u32, n) << 16 | m) catch @panic("oom");
+            if (!found.found_existing) {
+                found.value_ptr.* = gpa.create([2]M) catch @panic("oom");
+                found.value_ptr.*.* = @splat(.{});
+            }
+            return found.value_ptr.*;
+        }
+
+        fn deinit(self: *@This()) void {
+            var pairs = self.models.valueIterator();
+            while (pairs.next()) |pair| std.testing.allocator.destroy(pair.*);
+            self.models.deinit(std.testing.allocator);
         }
     };
 }
@@ -282,13 +319,13 @@ fn roundTrip(comptime M: type, comptime adaptive: u5, comptime Mant: type) !void
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     var writing: State = .{};
-    defer if (Mant == Sparse(M)) writing.mant.models.deinit(gpa);
+    defer if (Mant == Sparse(M)) writing.mant.deinit();
     var encoder: Coder(.encode, M) = .init(&out, gpa);
     for (calls) |call| try std.testing.expectEqual(call.v, writing.run(&encoder, call));
     try encoder.finish();
 
     var reading: State = .{};
-    defer if (Mant == Sparse(M)) reading.mant.models.deinit(gpa);
+    defer if (Mant == Sparse(M)) reading.mant.deinit();
     var decoder: Coder(.decode, M) = .init(out.items);
     for (calls) |call| try std.testing.expectEqual(call.v, reading.run(&decoder, .{ .kind = call.kind, .n = call.n, .v = 0 }));
     try std.testing.expect(!decoder.overrun());

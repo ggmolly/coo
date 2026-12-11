@@ -84,8 +84,8 @@ pub const MODELS = AT.size;
 const Mant = struct {
     models: [*]M,
 
-    pub inline fn at(self: Mant, n: u6, m: u32) *M {
-        return &self.models[@as(usize, n) << 2 | m];
+    pub inline fn kids(self: Mant, n: u6, m: u32) *[2]M {
+        return self.models[@as(usize, n) << 2 | 2 * m ..][0..2];
     }
 };
 

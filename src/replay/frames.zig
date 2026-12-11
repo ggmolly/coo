@@ -98,31 +98,38 @@ inline fn slot(comptime name: Name, variant: usize) usize {
 // a context's models: the tree of bit lengths with the sign, and for each length where its mantissa models start
 const Context = struct { tree: [64]M = @splat(.{}), roots: [64]u32 = @splat(0) };
 
-// a mantissa model and those of the next bit after a 0 and a 1 (indices in `Models.nodes` plus one, 0 for none):
-// the lua keys them by length and bits read so far, which is the path here
-const Node = struct { model: M = .{}, next: [2]u32 = .{ 0, 0 } };
+// the mantissa models of the bits after some bits read and their next one, and where those after each of them are
+// (indices in `Models.kids`, 0 for none): the lua keys them by length and bits read so far, which is the path here
+const Kids = struct { models: [2]M = @splat(.{}), next: [2]u32 = .{ 0, 0 } };
 
 /// every model of one coding, made when first used as the lua's tables are
 const Models = struct {
     gpa: Allocator,
     slots: [CONTEXTS]u16 = @splat(0),
     contexts: std.ArrayList(Context) = .empty,
-    nodes: std.ArrayList(Node) = .empty,
+    // kids 0 stands for none, so a link is an index
+    kids: std.ArrayList(Kids) = .empty,
     regular: M = .{},
     moved: [PHASES * 4]M = @splat(.{}),
     focus: [2]M = @splat(.{}),
     // an allocation failed: the coding goes on with these and is thrown away at its end
     failed: bool = false,
     spare: Context = .{},
-    spare_node: Node = .{},
+    spare_kids: Kids = .{},
+
+    fn init(gpa: Allocator) Allocator.Error!Models {
+        var self: Models = .{ .gpa = gpa };
+        try self.kids.append(gpa, .{});
+        return self;
+    }
 
     fn deinit(self: *Models) void {
         self.contexts.deinit(self.gpa);
-        self.nodes.deinit(self.gpa);
+        self.kids.deinit(self.gpa);
     }
 
     // valid until the next call
-    fn context(self: *Models, at: usize) *Context {
+    inline fn context(self: *Models, at: usize) *Context {
         if (self.slots[at] == 0) {
             self.contexts.append(self.gpa, .{}) catch {
                 self.failed = true;
@@ -134,27 +141,30 @@ const Models = struct {
     }
 };
 
-// rangecoder.residual asks for the model of (n, m) with m = 1 first, then each m the last one with a bit more
+// rangecoder.residual's kids(n, m), asked for with m = 0 then each m the last one with a bit more. the room for an
+// integer's is made before it, so the models given stay where they are while it is coded
 const Mantissa = struct {
     models: *Models,
     roots: *[64]u32,
     last: u32 = 0,
 
-    pub fn at(self: *Mantissa, n: u6, m: u32) *M {
-        const models = self.models;
-        if (models.failed) return &models.spare_node.model;
-        const nodes = &models.nodes;
-        var found = if (m == 1) self.roots[n] else nodes.items[self.last - 1].next[m & 1];
-        if (found == 0) {
-            nodes.append(models.gpa, .{}) catch {
-                models.failed = true;
-                return &models.spare_node.model;
-            };
-            found = @intCast(nodes.items.len);
-            if (m == 1) self.roots[n] = found else nodes.items[self.last - 1].next[m & 1] = found;
+    pub inline fn kids(self: *Mantissa, n: u6, m: u32) *[2]M {
+        const all = &self.models.kids;
+        const link = if (m == 0) &self.roots[n] else &all.items[self.last].next[m & 1];
+        if (link.* == 0) {
+            if (all.items.len == all.capacity) {
+                // only after the room failed. kids 0, whose links nothing reads, stands for the spare
+                self.last = 0;
+                return &self.models.spare_kids.models;
+            }
+            all.appendAssumeCapacity(.{});
+            link.* = @intCast(all.items.len - 1);
         }
-        self.last = found;
-        return &nodes.items[found - 1].model;
+        self.last = link.*;
+        const found = &all.items[self.last];
+        // those of the next bit: fetched while this one is coded
+        for (found.next) |next| @prefetch(&all.items[next], .{});
+        return &found.models;
     }
 };
 
@@ -167,19 +177,23 @@ fn Pass(comptime dir: rangecoder.Direction) type {
         const Self = @This();
 
         // a signed integer in a context: the value when encoding, what was read when decoding
-        fn int(self: *Self, at: usize, v: i64) i64 {
-            const context = self.models.context(at);
-            var mant: Mantissa = .{ .models = self.models, .roots = &context.roots };
+        inline fn int(self: *Self, at: usize, v: i64) i64 {
+            const models = self.models;
+            const context = models.context(at);
+            models.kids.ensureUnusedCapacity(models.gpa, MANT) catch {
+                models.failed = true;
+            };
+            var mant: Mantissa = .{ .models = models, .roots = &context.roots };
             return rangecoder.residual(&self.c, &context.tree, MANT, &mant, v);
         }
 
         // a f32 coded as the floats between it and a prediction
-        fn float(self: *Self, at: usize, predicted: f32, v: f32) Error!f32 {
+        inline fn float(self: *Self, at: usize, predicted: f32, v: f32) Error!f32 {
             const o = ordf(predicted);
             return unordf(o +% self.int(at, ordf(v) -% o), self.diag);
         }
 
-        fn phase(self: *Self, at: usize, v: u8) Error!u8 {
+        inline fn phase(self: *Self, at: usize, v: u8) Error!u8 {
             return std.math.cast(u8, self.int(at, v)) orelse self.diag.refuse(MALFORMED);
         }
 
@@ -514,7 +528,7 @@ pub fn write(gpa: Allocator, source: *const Source, out: *std.ArrayList(u8), dia
     for (source.frames) |frame| {
         if (frame.count > MAX or frame.first > source.touches.len or frame.count > source.touches.len - frame.first) return diag.refuse(MALFORMED);
     }
-    var models: Models = .{ .gpa = gpa };
+    var models: Models = try .init(gpa);
     defer models.deinit();
     var pass: Pass(.encode) = .{ .c = .init(out, gpa), .models = &models, .diag = diag };
     try code(.encode, &pass, source);
@@ -524,7 +538,7 @@ pub fn write(gpa: Allocator, source: *const Source, out: *std.ArrayList(u8), dia
 
 /// the frames and events of `data`, a replay after its header
 pub fn read(arena: Allocator, data: []const u8, diag: *Diagnostic) Error!Body {
-    var models: Models = .{ .gpa = arena };
+    var models: Models = try .init(arena);
     defer models.deinit();
     var sink: Sink = .{ .arena = arena };
     var pass: Pass(.decode) = .{ .c = .init(data), .models = &models, .diag = diag };

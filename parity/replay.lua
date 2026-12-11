@@ -269,10 +269,10 @@ if mode == "--fixtures" or mode == "--scrub" then
     return ('{"header":{%s},\n"frames":[\n%s],\n"events":[%s]}\n'):format(table.concat(out, ","), table.concat(frames, ",\n"),
       table.concat(happened, ","))
   end
-  -- a file as the old encoder writes it, naming no device. a judged one keeps its screen: the judgement depends on it
+  -- a file as the old encoder writes it, naming no device or mod. a judged one keeps its screen: the judgement depends on it
   local function scrub(data, judged)
     local h, list, events = file.decode(data)
-    h.device, h.os = "test", "test"
+    h.device, h.os, h.files = "test", "test", ""
     if not judged then h.width, h.height, h.dpi = 1920, 1080, 320.0 end
     local out = file.encode(h, list, events)
     assert(out:byte(7) == h.version and record(list, events):encode(h) == out, "the encoders differ")

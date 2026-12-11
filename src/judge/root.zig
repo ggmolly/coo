@@ -84,12 +84,12 @@ fn jsRem(a: f64, b: f64) f64 {
     return @rem(a, b);
 }
 
-// the game's ChartNote, with its control's state
+// the game's ChartNote, with its control's state. its times and positions are f32 roundings, kept exactly
 const Note = struct {
     type: u8,
-    realTime: f64,
-    holdTime: f64,
-    positionX: f64,
+    realTime: f32,
+    holdTime: f32,
+    positionX: f32,
     line: u32,
     isJudged: bool = false,
     isJudgedForFlick: bool = false,
@@ -106,17 +106,18 @@ const Note = struct {
         over: bool = false,
         perfect: bool = false,
         safe: i32 = 0,
-        at: f64 = 0,
-        head: f64 = 0,
+        at: f32 = 0,
+        head: f32 = 0,
     } = .{},
 };
 
 // every value is an f32 rounding, so f32 keeps it exactly at half the room
-const Segment = struct { startTime: f32, endTime: f32, start: f32, end: f32, start2: f32, end2: f32 };
+const Turn = struct { startTime: f32, endTime: f32, start: f32, end: f32 };
+const Move = struct { startTime: f32, endTime: f32, start: f32, end: f32, start2: f32, end2: f32 };
 
 const Line = struct {
-    move: []const Segment,
-    rotate: []const Segment,
+    move: []const Move,
+    rotate: []const Turn,
     moveIndex: usize = 0,
     rotateIndex: usize = 0,
     // the line's state from the last update, which this frame's fingers are measured against
@@ -154,7 +155,7 @@ const Line = struct {
     }
 };
 
-fn inOrder(list: []const Segment) bool {
+fn inOrder(list: anytype) bool {
     if (list.len < 2) return true;
     for (list[0 .. list.len - 1], list[1..]) |a, b| if (!(a.endTime <= b.endTime)) return false;
     return true;
@@ -171,12 +172,12 @@ const Finger = struct {
 };
 
 // extrapolated past the segment's ends like the game
-fn lerp(e: *const Segment, now: f64, from: f64, to: f64) f64 {
+fn lerp(e: anytype, now: f64, from: f64, to: f64) f64 {
     return f(f(f(f(to - from) * f(now - e.startTime)) / f(e.endTime - e.startTime)) + from);
 }
 
 // the first event ending after now, moved from where it was last frame (UpdateJudgeLineEventIndex)
-fn eventIndex(list: []const Segment, index: usize, now: f64) usize {
+fn eventIndex(list: anytype, index: usize, now: f64) usize {
     var i = index;
     while (i + 1 < list.len and !(list[i].endTime > now)) i += 1;
     while (i > 0 and list[i - 1].endTime > now) i -= 1;
@@ -245,7 +246,8 @@ pub const Judge = struct {
     queued: usize = 0,
     lines: []Line,
     // the move and rotate events of every line, sliced by them
-    segments: []Segment,
+    moves: []Move,
+    turns: []Turn,
     // the lines that move every frame, their events out of order
     unsorted: []u32,
     areas: []blocks.Block,
@@ -299,17 +301,22 @@ pub const Judge = struct {
         const narrow = layout <= C;
 
         var count: usize = 0;
-        var events: usize = 0;
+        var moved: usize = 0;
+        var turned: usize = 0;
         for (raw.lines) |line| {
             count += line.above.len + line.below.len;
-            events += line.move.len + line.rotate.len;
+            moved += line.move.len;
+            turned += line.rotate.len;
         }
         const notes = try kept.alloc(Note, count);
         const lines = try kept.alloc(Line, raw.lines.len);
         // apart from the arena, which would reserve half as much again
-        const segments = try gpa.alloc(Segment, events);
-        errdefer gpa.free(segments);
-        var free = segments;
+        const moves = try gpa.alloc(Move, moved);
+        errdefer gpa.free(moves);
+        const turns = try gpa.alloc(Turn, turned);
+        errdefer gpa.free(turns);
+        var freeMoves = moves;
+        var freeTurns = turns;
         var made: usize = 0;
         for (raw.lines, lines, 0..) |*rawLine, *line, i| {
             const bpm = f(rawLine.bpm);
@@ -390,9 +397,9 @@ pub const Judge = struct {
                     if (layout < C) positionX = f(f(layout / C2) * positionX);
                     notes[made] = .{
                         .type = note.type,
-                        .realTime = f(f(f(@floatFromInt(note.time)) * 1.875) / bpm),
-                        .holdTime = f(f(f(@trunc(f(f(note.hold) + 9.999999747378752e-5))) * 1.875) / bpm),
-                        .positionX = positionX,
+                        .realTime = @floatCast(f(f(@floatFromInt(note.time)) * 1.875) / bpm),
+                        .holdTime = @floatCast(f(f(@trunc(f(f(note.hold) + 9.999999747378752e-5))) * 1.875) / bpm),
+                        .positionX = @floatCast(positionX),
                         .line = @intCast(i),
                         .below = below,
                         .index = index,
@@ -402,9 +409,10 @@ pub const Judge = struct {
                 }
             }
 
-            const move = free[0..rawLine.move.len];
-            const rotate = free[move.len..][0..rawLine.rotate.len];
-            free = free[move.len + rotate.len ..];
+            const move = freeMoves[0..rawLine.move.len];
+            const rotate = freeTurns[0..rawLine.rotate.len];
+            freeMoves = freeMoves[move.len..];
+            freeTurns = freeTurns[rotate.len..];
             for (rawLine.move, move) |e, *s| {
                 s.startTime = sums.toSec(e.start);
                 s.endTime = sums.toSec(e.end);
@@ -427,8 +435,6 @@ pub const Judge = struct {
                 .endTime = sums.toSec(e.end),
                 .start = if (mirror) -e.a else e.a,
                 .end = if (mirror) -e.b else e.b,
-                .start2 = 0,
-                .end2 = 0,
             };
             line.* = .{ .move = move, .rotate = rotate, .sorted = inOrder(move) and inOrder(rotate) };
         }
@@ -465,7 +471,8 @@ pub const Judge = struct {
             .byTime = byTime,
             .queue = queue,
             .lines = lines,
-            .segments = segments,
+            .moves = moves,
+            .turns = turns,
             .unsorted = unsorted,
             .areas = areas,
             .total = f(@floatFromInt(notes.len)),
@@ -480,7 +487,8 @@ pub const Judge = struct {
         self.blocked.deinit(self.gpa);
         self.hits.deinit(self.gpa);
         self.timeline.deinit(self.gpa);
-        self.gpa.free(self.segments);
+        self.gpa.free(self.moves);
+        self.gpa.free(self.turns);
         self.arena.deinit();
     }
 
@@ -896,13 +904,13 @@ pub const Judge = struct {
                         if (@abs(d) < P) {
                             c.judged = true;
                             c.perfect = true;
-                            c.at = d;
-                            c.head = now;
+                            c.at = @floatCast(d);
+                            c.head = @floatCast(now);
                         } else if (@abs(d) < G) {
                             c.judged = true;
                             c.perfect = false;
-                            c.at = d;
-                            c.head = now;
+                            c.at = @floatCast(d);
+                            c.head = @floatCast(now);
                         } else note.isJudged = false;
                     } else if (d < -G) {
                         note.isJudged = true;

@@ -24,13 +24,15 @@ pub const Cache = struct {
     key: std.ArrayList(doc_zig.Bpm) = .empty,
     base: f64 = 0,
     lines: std.AutoHashMapUnmanaged(Id, phc.Line) = .empty,
+    curves: Curves,
 
     pub fn init(gpa: Allocator) Cache {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .curves = .{ .arena = .init(gpa) } };
     }
 
     pub fn deinit(self: *Cache) void {
         forget(self, null);
+        self.curves.arena.deinit();
         self.lines.deinit(self.gpa);
         self.key.deinit(self.gpa);
     }
@@ -114,13 +116,16 @@ pub fn bake(arena: Allocator, doc: *const Doc, cache: *Cache) base.Error!phc.Cha
         cache.base = base_bpm;
     }
     const lines = try arena.alloc(phc.Line, doc.lines.items.len);
-    var curves: Curves = .{ .arena = arena };
+    if (cache.curves.size > Curves.LIMIT) {
+        _ = cache.curves.arena.reset(.free_all);
+        cache.curves = .{ .arena = cache.curves.arena };
+    }
     for (doc.lines.items, lines) |*line, *out| {
         if (cache.lines.get(line.id)) |hit| {
             out.* = hit;
             continue;
         }
-        out.* = try bakeLine(arena, &curves, cache.gpa, doc, line, marks, base_bpm);
+        out.* = try bakeLine(arena, &cache.curves, cache.gpa, doc, line, marks, base_bpm);
         cache.lines.put(cache.gpa, line.id, out.*) catch |err| {
             cache.free(out.*);
             return err;
@@ -162,19 +167,27 @@ const Knot = struct { s: f64, e: f64, from: f64, to: f64, ease: f64 };
 // the values at its ends, or at its middle with `steps`, of up to two tracks
 const Span = struct { s: f64, e: f64, a: [2]f64, b: [2]f64 };
 
-// the eases of a bake by easing and length: charts repeat their phrases, so knots share them
+// eases by easing and length, kept across bakes: charts repeat their phrases, and edits re-bake the same knots
 const Curves = struct {
-    arena: Allocator,
+    /// values held before the next bake drops them all
+    const LIMIT = 1 << 17;
+    arena: std.heap.ArenaAllocator,
     tables: std.AutoHashMapUnmanaged(struct { n: u8, d: u32 }, []f64) = .empty,
+    size: usize = 0,
 
     // the knot's table, null when its values are not kept (an easing not 1 to 29, a long or odd length)
     fn of(self: *Curves, p: Knot) Allocator.Error!?[]f64 {
         const d = p.e - p.s;
         if (!eases(p) or !(d >= 1 and d <= 1 << 16) or @floor(d) != d) return null;
-        const got = try self.tables.getOrPut(self.arena, .{ .n = @trunc(p.ease), .d = @trunc(d) });
+        const arena = self.arena.allocator();
+        const got = try self.tables.getOrPut(arena, .{ .n = @trunc(p.ease), .d = @trunc(d) });
         if (!got.found_existing) {
-            got.value_ptr.* = try self.arena.alloc(f64, @trunc(d));
+            got.value_ptr.* = arena.alloc(f64, @trunc(d)) catch |err| {
+                self.tables.removeByPtr(got.key_ptr);
+                return err;
+            };
             @memset(got.value_ptr.*, std.math.nan(f64));
+            self.size += got.value_ptr.len;
         }
         return got.value_ptr.*;
     }

@@ -370,6 +370,8 @@ const Family = struct {
     ys: [][]Channel,
     rot: [][]Channel,
     fathers: []?usize,
+    /// rotateWithFather of each line
+    follows: []bool,
 
     /// the line and the lines above it, the root last
     fn chain(f: *const Family, cx: Ctx, i: usize) Error![]usize {
@@ -388,7 +390,7 @@ const Family = struct {
     // a line's angle as turn() makes it, its parent's added when it turns with it
     fn turnOf(f: *const Family, j: usize, above: ?f64, t: f64, left: bool) f64 {
         const own = curves.total(f.rot[j], t, left);
-        if (above) |father| if (truthy(get(f.lines[j].v, "rotateWithFather"))) return own + father;
+        if (above) |father| if (f.follows[j]) return own + father;
         return own;
     }
 
@@ -407,6 +409,7 @@ const Family = struct {
         var k = line.len - 1;
         var x = curves.total(f.xs[line[k]], t, left);
         var y = curves.total(f.ys[line[k]], t, left);
+        if (k == 0) return .{ x, y };
         var angle = f.turnOf(line[k], null, t, left);
         while (k > 0) {
             k -= 1;
@@ -543,6 +546,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
         .ys = try arena.alloc([]Channel, lines.len),
         .rot = try arena.alloc([]Channel, lines.len),
         .fathers = try arena.alloc(?usize, lines.len),
+        .follows = try arena.alloc(bool, lines.len),
     };
     const fathers = try arena.alloc(f64, lines.len);
     for (lines, 0..) |*l, i| {
@@ -552,6 +556,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
         family.rot[i] = try cv.channels(l, "rotateEvents", -1);
         // as Phira, a line without one has none
         fathers[i] = try cx.num(clock.either(get(l.v, "father"), .{ .int = -1 })) + 1;
+        family.follows[i] = truthy(get(l.v, "rotateWithFather"));
     }
     // as Phira, a parent must be a line and no line may be its own parent's parent
     const walked = try arena.alloc(usize, lines.len);

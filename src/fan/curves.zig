@@ -191,17 +191,28 @@ pub fn layersOf(cx: Ctx, l: Value) Error![]const Value {
 /// a time of no beat (n / 0) is NaN or never to Phira, so what is at one is left out
 pub fn timed(cx: Ctx, list: Value) Error![]const Value {
     const all = try clock.ipairs(cx, list);
-    const out = try cx.arena.alloc(Value, all.len);
-    var n: usize = 0;
-    for (all) |e| {
-        const start = try clock.field(cx, e, "startTime");
-        if (clock.is(try clock.index(cx, start, 3), 0)) continue;
-        const end = clock.either(try clock.field(cx, e, "endTime"), start);
-        if (clock.is(try clock.index(cx, end, 3), 0)) continue;
-        out[n] = e;
-        n += 1;
+    // most lists keep every event: they are copied from the first one left out only
+    for (all, 0..) |e, i| {
+        if (try timeless(cx, e)) {
+            const out = try cx.arena.alloc(Value, all.len - 1);
+            @memcpy(out[0..i], all[0..i]);
+            var n = i;
+            for (all[i + 1 ..]) |f| {
+                if (try timeless(cx, f)) continue;
+                out[n] = f;
+                n += 1;
+            }
+            return out[0..n];
+        }
     }
-    return out[0..n];
+    return all;
+}
+
+fn timeless(cx: Ctx, e: Value) Error!bool {
+    const start = try clock.field(cx, e, "startTime");
+    if (clock.is(try clock.index(cx, start, 3), 0)) return true;
+    const end = clock.either(try clock.field(cx, e, "endTime"), start);
+    return clock.is(try clock.index(cx, end, 3), 0);
 }
 
 fn bezierOn(e: Value) bool {
@@ -352,23 +363,26 @@ pub fn extraChannel(cx: Ctx, events: []const Value, clk: Clock, c: ?usize, lead:
 /// later than t, the first when none. with `left`, as t is neared from before
 pub fn cursor(ev: anytype, t: f64, left: bool) usize {
     const keys = ev.keys;
+    const past = struct {
+        fn past(k: anytype, time: f64, l: bool) bool {
+            return k.top < time or k.top == time and !l;
+        }
+    }.past;
     var lo: usize = 0;
     var hi: usize = keys.len - 1;
-    const h = ev.hint;
-    // the key of the last call is most often the one again, or the next
-    var top = keys[h].top;
-    if (top < t or top == t and !left) {
-        if (h + 1 >= keys.len) return h;
-        const n = keys[h + 1].top;
-        if (n > t or n == t and left) return h;
-        lo = h + 1;
+    var h = ev.hint;
+    // the key of the last call is most often the one again or a near one: steps from it double until past t
+    var step: usize = 1;
+    if (past(keys[h], t, left)) {
+        while (h + step <= hi and past(keys[h + step], t, left)) : (step *= 2) h += step;
+        lo, hi = .{ h, @min(hi, h + step - 1) };
     } else {
-        hi = if (h == 0) 0 else h - 1;
+        while (h >= step and !past(keys[h - step], t, left)) : (step *= 2) h -= step;
+        lo, hi = .{ if (h >= step) h - step else 0, if (h == 0) 0 else h - 1 };
     }
     while (lo < hi) {
         const mid = (lo + hi + 1) / 2;
-        top = keys[mid].top;
-        if (top < t or top == t and !left) lo = mid else hi = mid - 1;
+        if (past(keys[mid], t, left)) lo = mid else hi = mid - 1;
     }
     ev.hint = lo;
     return lo;

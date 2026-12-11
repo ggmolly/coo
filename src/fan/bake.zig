@@ -425,6 +425,18 @@ const Family = struct {
             try curves.stamps(cx, f.xs[j], times);
         }
     }
+
+    /// line i's moves, turns and parent as convert reads them
+    fn read(f: *const Family, cv: *Convert, i: usize, fathers: []f64) Error!void {
+        const l = &f.lines[i];
+        f.xs[i] = try cv.channels(l, "moveXEvents", 1);
+        f.ys[i] = try cv.channels(l, "moveYEvents", 1);
+        // RPE turns clockwise, the official format counterclockwise
+        f.rot[i] = try cv.channels(l, "rotateEvents", -1);
+        // as Phira, a line without one has none
+        fathers[i] = try cv.cx.num(clock.either(get(l.v, "father"), .{ .integer = -1 })) + 1;
+        f.follows[i] = truthy(get(l.v, "rotateWithFather"));
+    }
 };
 
 const Move = struct {
@@ -457,14 +469,49 @@ fn layer(cx: Ctx, holder: Value) Error!Layer {
     return out;
 }
 
+// a line's bezier easings added to the chart's, then the latest end of its moves, turns, fades, scales and texts
+fn early(cx: Ctx, bez: *curves.Curves, l: *const Line, clk: Clock, ends: *f64) Error!void {
+    try curves.beziers(cx, bez, l);
+    for (l.layers) |*ly| {
+        inline for (.{ "alphaEvents", "moveXEvents", "moveYEvents", "rotateEvents" }) |key| {
+            for (ly.events(key)) |e| ends.* = max(ends.*, try clk.sec(get(e, "endTime"), cx.diag));
+        }
+    }
+    inline for (.{ "scaleXEvents", "scaleYEvents", "textEvents" }) |key| {
+        for (l.ext.events(key)) |e| ends.* = max(ends.*, try clk.sec(get(e, "endTime"), cx.diag));
+    }
+}
+
 /// rpe.lua's M.convert: the chart (RPE json, decoded) as the official chart with its extras' json, null for none.
 /// `pkg` is the .pez it came in (none when its `info` is nil), its `offset` added to the chart's
 pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *base.Diagnostic) base.Error!phc.Chart {
     const cx: Ctx = .{ .arena = arena, .diag = diag };
     const bpmList = try curves.timed(cx, try clock.field(cx, chart, "BPMList"));
     const all = try clock.ipairs(cx, get(chart, "judgeLineList"));
+    // the lua reads the clock after the lines, both refusing only "malformed": which comes first can't show
+    const clk = try clock.newClock(arena, base.list(bpmList), diag);
+    const marks = clk.marks;
     const lines = try arena.alloc(Line, all.len);
-    for (all, lines) |l, *line| {
+    var bez: curves.Curves = .empty;
+    var cv: Convert = .{ .cx = cx, .clk = clk, .curves = &bez, .tick = undefined, .maxTime = undefined };
+    const family: Family = .{
+        .lines = lines,
+        .xs = try arena.alloc([]Channel, lines.len),
+        .ys = try arena.alloc([]Channel, lines.len),
+        .rot = try arena.alloc([]Channel, lines.len),
+        .fathers = try arena.alloc(?usize, lines.len),
+        .follows = try arena.alloc(bool, lines.len),
+    };
+    const fathers = try arena.alloc(f64, lines.len);
+    var finish: f64 = 0;
+    var real = false;
+    // the latest end of a move, turn, fade, scale or text
+    var ends = -std.math.inf(f64);
+    // a line's events are read once while they are in cache. what the lua reads of them later only refuses as
+    // "malformed" where it does: late before the end of the chart, later before the parents
+    var late = false;
+    var later = false;
+    for (all, lines, 0..) |l, *line, i| {
         // the lua writes the timed notes back into the line
         if (l != .object and l != .array) return cx.malformed();
         const own = get(l, "notes");
@@ -474,16 +521,18 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
         for (holders, layers) |h, *out| out.* = try layer(cx, h);
         const ext = get(l, "extended");
         line.* = .{ .v = l, .notes = timedNotes, .layers = layers, .ext = try layer(cx, if (truthy(ext)) ext else base.list(&.{})) };
-    }
-    const clk = try clock.newClock(arena, base.list(bpmList), diag);
-    const marks = clk.marks;
-    var finish: f64 = 0;
-    var real = false;
-    for (lines) |*l| {
-        for (l.notes) |n| {
+        for (line.notes) |n| {
             finish = max(finish, try clk.sec(get(n, "endTime"), diag));
             real = real or !clock.is(get(n, "isFake"), 1);
         }
+        if (!late) early(cx, &bez, line, clk, &ends) catch |err| switch (err) {
+            error.Refused => late = true,
+            else => |e| return e,
+        };
+        if (!late and !later) family.read(&cv, i, fathers) catch |err| switch (err) {
+            error.Refused => later = true,
+            else => |e| return e,
+        };
     }
     if (!real) return diag.refuse("This chart has no notes");
     // the game bursts a held note every half beat of its line's bpm, so lines get the song's longest-lasting bpm,
@@ -506,7 +555,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     const own = truthy(pkg.info);
     const has: Has = .{ .files = if (own) pkg.files else null };
 
-    const bez = try curves.beziers(cx, lines);
+    if (late) return cx.malformed();
     // Phira eases an RPE chart's speed events only when the package asks, the speed itself from RPE 1.7 on and the
     // height before
     const info: Value = if (own) pkg.info else .null;
@@ -514,44 +563,16 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     const meta = get(chart, "META");
     if (meta != .object and meta != .string and meta != .array) return cx.malformed();
     const modern = clock.version(get(meta, "RPEVersion")) >= 170;
-    // Phira's end of the chart (max_time): a second past the last note, move, turn, fade, scale or text
-    var maxTime = finish;
-    for (lines) |*l| {
-        for (l.layers) |*ly| {
-            inline for (.{ "alphaEvents", "moveXEvents", "moveYEvents", "rotateEvents" }) |key| {
-                for (ly.events(key)) |e| maxTime = max(maxTime, try clk.sec(get(e, "endTime"), diag));
-            }
-        }
-        inline for (.{ "scaleXEvents", "scaleYEvents", "textEvents" }) |key| {
-            for (l.ext.events(key)) |e| maxTime = max(maxTime, try clk.sec(get(e, "endTime"), diag));
-        }
-    }
-    maxTime = maxTime + 1;
+    // Phira's end of the chart (max_time): a second past the last note, move, turn, fade, scale or text. lua's
+    // math.max keeps the first of its largest, as max(finish, ends) of the same events does
+    const maxTime = max(finish, ends) + 1;
     var top: Out = .init(arena);
     var effects: extra.Keys = .{};
     if (own) if (pkg.extra) |source| {
         effects = try extra.extraKeys(cx, source, tick, has, maxTime);
     };
-
-    var cv: Convert = .{ .cx = cx, .clk = clk, .curves = &bez, .tick = tick, .maxTime = maxTime };
-    const family: Family = .{
-        .lines = lines,
-        .xs = try arena.alloc([]Channel, lines.len),
-        .ys = try arena.alloc([]Channel, lines.len),
-        .rot = try arena.alloc([]Channel, lines.len),
-        .fathers = try arena.alloc(?usize, lines.len),
-        .follows = try arena.alloc(bool, lines.len),
-    };
-    const fathers = try arena.alloc(f64, lines.len);
-    for (lines, 0..) |*l, i| {
-        family.xs[i] = try cv.channels(l, "moveXEvents", 1);
-        family.ys[i] = try cv.channels(l, "moveYEvents", 1);
-        // RPE turns clockwise, the official format counterclockwise
-        family.rot[i] = try cv.channels(l, "rotateEvents", -1);
-        // as Phira, a line without one has none
-        fathers[i] = try cx.num(clock.either(get(l.v, "father"), .{ .integer = -1 })) + 1;
-        family.follows[i] = truthy(get(l.v, "rotateWithFather"));
-    }
+    cv.tick, cv.maxTime = .{ tick, maxTime };
+    if (later) return cx.malformed();
     // as Phira, a parent must be a line and no line may be its own parent's parent
     const walked = try arena.alloc(usize, lines.len);
     @memset(walked, std.math.maxInt(usize));

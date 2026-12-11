@@ -225,29 +225,26 @@ fn points(e: Value) Value {
     return clock.either(get(e, "bezierPoints"), base.list(&.{ .{ .integer = 0 }, .{ .integer = 0 }, .{ .integer = 0 }, .{ .integer = 0 } }));
 }
 
-/// the chart's bezier easings by key, the first event of a key giving its curve to every other (get_bezier_map)
-pub fn beziers(cx: Ctx, lines: []const Line) Error!Curves {
-    var curves: Curves = .empty;
+/// a line's bezier easings added to the chart's by key, the first event of a key giving its curve to every other
+/// (get_bezier_map)
+pub fn beziers(cx: Ctx, all: *Curves, l: *const Line) Error!void {
     const add = struct {
-        fn add(c: Ctx, all: *Curves, events: []const Value) Error!void {
+        fn add(c: Ctx, into: *Curves, events: []const Value) Error!void {
             for (events) |e| {
                 if (!bezierOn(e)) continue;
                 const p = points(e);
                 const key = try bezierKey(c, p);
-                const slot = try all.getOrPut(c.arena, key);
+                const slot = try into.getOrPut(c.arena, key);
                 if (!slot.found_existing) slot.value_ptr.* = try bezier(c, p);
             }
         }
     }.add;
-    for (lines) |*l| {
-        for (l.layers) |*layer| {
-            inline for (.{ "alphaEvents", "moveXEvents", "moveYEvents", "rotateEvents" }) |key| try add(cx, &curves, layer.events(key));
-        }
-        inline for (.{ "paintEvents", "scaleXEvents", "scaleYEvents", "gifEvents", "inclineEvents", "textEvents", "colorEvents" }) |key| {
-            try add(cx, &curves, l.ext.events(key));
-        }
+    for (l.layers) |*layer| {
+        inline for (.{ "alphaEvents", "moveXEvents", "moveYEvents", "rotateEvents" }) |key| try add(cx, all, layer.events(key));
     }
-    return curves;
+    inline for (.{ "paintEvents", "scaleXEvents", "scaleYEvents", "gifEvents", "inclineEvents", "textEvents", "colorEvents" }) |key| {
+        try add(cx, all, l.ext.events(key));
+    }
 }
 
 /// an event's easing as Phira picks it (RPEEvent::tween), y (null holds the start) then the number and the part

@@ -185,10 +185,9 @@ fn eases(p: Knot) bool {
     return p.ease >= 1 and p.ease <= ease.NAMES.len and @floor(p.ease) == p.ease;
 }
 
-// curve is the knot's table: official ticks are integers, so k - p.s is one of its indexes
-fn value(p: Knot, curve: ?[]f64, k: f64) error{Refused}!f64 {
+// curve is the knot's table: official ticks are integers, so k - p.s is one of its indexes. p eases
+fn value(p: Knot, curve: ?[]f64, k: f64) f64 {
     if (k >= p.e) return p.to;
-    if (!eases(p)) return error.Refused;
     const y = if (curve) |c| y: {
         const slot = &c[@intFromFloat(k - p.s)];
         if (std.math.isNan(slot.*)) slot.* = ease.ease(@trunc(p.ease), (k - p.s) / (p.e - p.s));
@@ -197,15 +196,15 @@ fn value(p: Knot, curve: ?[]f64, k: f64) error{Refused}!f64 {
     return p.from + (p.to - p.from) * y;
 }
 
-fn same(x: []const f64, y: []const f64) bool {
-    for (x, y) |v, w| {
-        if (v != w) return false;
+fn same(comptime n: usize, x: [2]f64, y: [2]f64) bool {
+    inline for (0..n) |j| {
+        if (x[j] != y[j]) return false;
     }
     return true;
 }
 
 // a span as T: a Span, or the phc.Event of `n` tracks (a move event has start2 and end2, shape 1)
-fn make(comptime T: type, n: usize, s: f64, e: f64, a: [2]f64, b: [2]f64) error{Refused}!T {
+fn make(comptime T: type, comptime n: usize, s: f64, e: f64, a: [2]f64, b: [2]f64) error{Refused}!T {
     if (T == Span) return .{ .s = s, .e = e, .a = a, .b = b };
     return if (n > 1)
         .{ .start = @floatCast(s), .end = @floatCast(e), .a = try float(a[0]), .b = try float(b[0]), .a2 = try float(a[1]), .b2 = try float(b[1]), .shape = 1 }
@@ -215,7 +214,7 @@ fn make(comptime T: type, n: usize, s: f64, e: f64, a: [2]f64, b: [2]f64) error{
 
 /// cuts [first, LAST] at every event start and end of the tracks, and every tick where one bends (eases, or changes
 /// at all with `steps`). the spans are gpa's
-fn spans(comptime T: type, arena: Allocator, gpa: Allocator, curves: *Curves, tracks: []const []const Knot, steps: bool, first: f64) base.Error![]T {
+fn spans(comptime T: type, comptime n: usize, arena: Allocator, gpa: Allocator, curves: *Curves, tracks: [n][]const Knot, steps: bool, first: f64) base.Error![]T {
     var bounds: std.ArrayList(f64) = .empty;
     try bounds.appendSlice(arena, &.{ first, LAST });
     for (tracks) |t| {
@@ -235,8 +234,7 @@ fn spans(comptime T: type, arena: Allocator, gpa: Allocator, curves: *Curves, tr
     }
     const ks = bounds.items[0..unique];
 
-    const n = tracks.len;
-    var at = [2]usize{ 0, 0 };
+    var at: [n]usize = @splat(0);
     var out: std.ArrayList(T) = .empty;
     errdefer out.deinit(gpa);
     // the values of the last span
@@ -244,34 +242,35 @@ fn spans(comptime T: type, arena: Allocator, gpa: Allocator, curves: *Curves, tr
     var last_b = [2]f64{ 0, 0 };
     for (ks[0 .. ks.len - 1], ks[1..]) |k0, k1| {
         // each track's event: the last started at or before k0 (later wins)
-        var ps: [2]Knot = undefined;
+        var ps: [n]Knot = undefined;
         var bends = false;
-        for (tracks, 0..) |t, j| {
-            while (at[j] + 1 < t.len and t[at[j] + 1].s <= k0) at[j] += 1;
-            const p = t[at[j]];
-            ps[j] = p;
+        inline for (&tracks, &ps, &at) |t, *p, *i| {
+            while (i.* + 1 < t.len and t[i.* + 1].s <= k0) i.* += 1;
+            p.* = t[i.*];
+            // the lua raises at the first value it takes inside the knot
+            if (!(p.e <= k0) and !eases(p.*)) return error.Refused;
             bends = bends or p.e > k0 and p.from != p.to and (steps or p.ease != 1);
         }
         // a tick by tick walk keeps the eases it computes, a middle with `steps` being no table index
-        var cs: [2]?[]f64 = .{ null, null };
-        if (bends and !steps) for (ps[0..n], cs[0..n]) |p, *c| {
+        var cs: [n]?[]f64 = @splat(null);
+        if (bends and !steps) inline for (ps, &cs) |p, *c| {
             if (p.e > k0 and p.ease != 1) c.* = try curves.of(p);
         };
         // the values at s, those at the end of the span before
         var a = [2]f64{ 0, 0 };
-        if (!steps) for (ps[0..n], cs[0..n], a[0..n]) |p, c, *v| {
-            v.* = num.f32r(try value(p, c, k0));
+        if (!steps) inline for (ps, cs, 0..) |p, c, j| {
+            a[j] = num.f32r(value(p, c, k0));
         };
         var s = k0;
         while (s < k1) {
             const e = if (bends) num.min(s + 1, k1) else k1;
             var b = [2]f64{ 0, 0 };
-            for (ps[0..n], cs[0..n], b[0..n]) |p, c, *v| {
-                v.* = num.f32r(try value(p, c, if (steps) (s + e) / 2 else e));
+            inline for (ps, cs, 0..) |p, c, j| {
+                b[j] = num.f32r(value(p, c, if (steps) (s + e) / 2 else e));
             }
             if (steps) a = b;
             defer a = b;
-            if (out.items.len > 0 and same(last_a[0..n], last_b[0..n]) and same(last_b[0..n], a[0..n]) and same(a[0..n], b[0..n])) {
+            if (out.items.len > 0 and same(n, last_a, last_b) and same(n, last_b, a) and same(n, a, b)) {
                 const last = &out.items[out.items.len - 1];
                 if (T == Span) last.e = e else last.end = @floatCast(e);
                 s = e;
@@ -307,10 +306,10 @@ fn knots(arena: Allocator, line: *const doc_zig.Line, track: doc_zig.Track, ot: 
     return list;
 }
 
-fn segments(arena: Allocator, curves: *Curves, gpa: Allocator, line: *const doc_zig.Line, names: []const doc_zig.Track, ot: Clock) base.Error![]phc.Event {
-    var tracks: [2][]const Knot = undefined;
-    for (names, 0..) |name, j| tracks[j] = try knots(arena, line, name, ot);
-    return spans(phc.Event, arena, gpa, curves, tracks[0..names.len], false, FIRST);
+fn segments(arena: Allocator, curves: *Curves, gpa: Allocator, line: *const doc_zig.Line, comptime names: []const doc_zig.Track, ot: Clock) base.Error![]phc.Event {
+    var tracks: [names.len][]const Knot = undefined;
+    inline for (names, &tracks) |name, *t| t.* = try knots(arena, line, name, ot);
+    return spans(phc.Event, names.len, arena, gpa, curves, tracks, false, FIRST);
 }
 
 const Timed = struct { n: *const doc_zig.Note, time: f64, hold: f64 };
@@ -321,7 +320,7 @@ fn bakeLine(arena: Allocator, curves: *Curves, gpa: Allocator, doc: *const Doc, 
     const ot: Clock = .{ .marks = marks, .base = base_bpm };
     const bpm32 = try float(base_bpm);
     // the game sums the scroll from the first speed event's start, which official charts put at 0
-    const speeds = try spans(Span, arena, arena, curves, &.{try knots(arena, line, .speed, ot)}, true, 0);
+    const speeds = try spans(Span, 1, arena, arena, curves, .{try knots(arena, line, .speed, ot)}, true, 0);
     const speed_events = try gpa.alloc(phc.Event, speeds.len);
     errdefer gpa.free(speed_events);
     for (speeds, speed_events) |g, *ev| ev.* = .{ .start = @floatCast(g.s), .end = @floatCast(g.e), .a = try float(g.a[0]), .b = 0, .a2 = 0, .b2 = 0, .shape = 0 };

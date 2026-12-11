@@ -30,3 +30,7 @@ nix-shell --run 'zig build test && zig build wasm && bun test ts'
 - `src/phc/`, `src/replay/`, `src/rules.zig`, `src/judge/`, `src/fan/`, `src/chart/`, `src/editor/`: one package each.
 - `src/lua/`: the Lua bindings. `src/wasm/`: the WebAssembly exports, read by `ts/`.
 - `fixtures/`: the tests' inputs and the results they must give.
+
+## License
+
+Released under the [AGPL-3.0](LICENSE). Lua, fetched by `build.zig.zon` for the bindings, keeps its own license.

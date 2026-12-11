@@ -1,6 +1,7 @@
 {
   "name": "coo",
   "private": true,
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "imports": {
     "#coo-wasm": {

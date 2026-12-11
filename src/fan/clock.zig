@@ -186,6 +186,13 @@ pub const Mark = struct {
 /// the bpm list's marks, and beats to seconds through them
 pub const Clock = struct {
     marks: []const Mark,
+    /// whether the marks' beats only grow, so the last one at or before a beat is found by halving
+    sorted: bool,
+
+    pub fn of(marks: []const Mark) Clock {
+        for (1..marks.len) |i| if (!(marks[i - 1].beat <= marks[i].beat)) return .{ .marks = marks, .sorted = false };
+        return .{ .marks = marks, .sorted = true };
+    }
 
     /// clock(t): "malformed" for a beat lua can't do arithmetic on, then as at()
     pub fn sec(self: Clock, t: Value, diag: *Diagnostic) Error!f64 {
@@ -196,7 +203,15 @@ pub const Clock = struct {
     pub fn at(self: Clock, b: f64, diag: *Diagnostic) Error!f64 {
         if (self.marks.len == 0) return diag.refuse("malformed");
         var mark = self.marks[0];
-        for (self.marks) |m| {
+        if (self.sorted) {
+            var lo: usize = 0;
+            var hi = self.marks.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (self.marks[mid].beat <= b) lo = mid + 1 else hi = mid;
+            }
+            if (lo > 0) mark = self.marks[lo - 1];
+        } else for (self.marks) |m| {
             if (m.beat <= b) mark = m;
         }
         return mark.sec + (b - mark.beat) * 60 / try mark.tempo(diag);
@@ -213,5 +228,5 @@ pub fn newClock(arena: Allocator, bpms: Value, diag: *Diagnostic) Error!Clock {
         const bpm = get(b, "bpm");
         m.* = .{ .beat = at, .sec = sec, .bpm = bpm, .num = json.arith(bpm) };
     }
-    return .{ .marks = marks };
+    return .of(marks);
 }

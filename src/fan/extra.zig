@@ -183,7 +183,7 @@ pub fn extraKeys(cx: Ctx, text: []const u8, tick: f64, has: bake.Has, maxTime: f
         marks = try cx.arena.alloc(clock.Mark, 1);
         marks[0] = .{ .beat = 0, .sec = 0, .bpm = bpm, .num = json.number(bpm).? };
     }
-    x.clk = .{ .marks = marks };
+    x.clk = .of(marks);
 
     var fx: Out = .init(cx.arena);
     var one: Out = .init(cx.arena);

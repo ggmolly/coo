@@ -15,7 +15,7 @@ pub const Map = struct {
         var i = self.keys.len;
         while (i > 0) {
             i -= 1;
-            if (std.mem.eql(u8, self.keys[i], key)) return self.values[i];
+            if (self.keys[i].len == key.len and std.mem.eql(u8, self.keys[i], key)) return self.values[i];
         }
         return .nil;
     }
@@ -89,6 +89,7 @@ pub fn string(w: *Writer, text: []const u8) Writer.Error!void {
 
 // lua's tonumber(text) reads a C string: a NUL inside is never a number
 fn numeral(text: []const u8) ?Value {
+    if (plain(text, 0)) |got| if (got[1] == text.len) return got[0];
     if (std.mem.indexOfScalar(u8, text, 0) != null) return null;
     return switch (num.tonumber(text) orelse return null) {
         .int => |i| .{ .int = i },
@@ -96,9 +97,55 @@ fn numeral(text: []const u8) ?Value {
     };
 }
 
+/// 10^k, exact as a double
+pub const POW10 = pow: {
+    var p: [23]f64 = undefined;
+    for (&p, 0..) |*v, k| v.* = if (k == 0) 1 else p[k - 1] * 10;
+    break :pow p;
+};
+
+// what tonumber reads of a json number -?d*(.d*)? from `from` and where it stops, when its digits fit a double
+// so that one division rounds it exactly as strtod does. null leaves it to tonumber
+fn plain(text: []const u8, from: usize) ?struct { Value, usize } {
+    const neg = from < text.len and text[from] == '-';
+    var m: u64 = 0;
+    var digits: usize = 0;
+    var point: ?usize = null;
+    var i = from + @intFromBool(neg);
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '.' and point == null) {
+            point = digits;
+        } else if (c >= '0' and c <= '9') {
+            if (digits == 18) return null;
+            m = m * 10 + (c - '0');
+            digits += 1;
+        } else break;
+    }
+    if (digits == 0) return null;
+    const whole = point orelse {
+        const n: i64 = @intCast(m);
+        return .{ .{ .int = if (neg) -n else n }, i };
+    };
+    if (m > 1 << 53 or digits - whole >= POW10.len) return null;
+    const x = @as(f64, @floatFromInt(m)) / POW10[digits - whole];
+    return .{ .{ .float = if (neg) -x else x }, i };
+}
+
 // lua's %s
 fn space(ch: u8) bool {
     return ch == ' ' or (ch >= '\t' and ch <= '\r');
+}
+
+// the bytes a word ends at
+fn ends(ch: u8) bool {
+    return ch == ',' or ch == '}' or ch == ']' or space(ch);
+}
+
+// append, the call only made when the list is full
+fn push(comptime T: type, list: *std.ArrayList(T), arena: Allocator, item: T) Allocator.Error!void {
+    if (list.items.len == list.capacity) try list.ensureUnusedCapacity(arena, 1);
+    list.appendAssumeCapacity(item);
 }
 
 // tonumber(text, 16) of lbaselib.c (l_str2int), then what utf8.char takes: null where lua raises
@@ -197,17 +244,25 @@ const Parser = struct {
         var at = try self.skip(from);
         const c = text[at];
         if (c == '"') {
+            // most strings have no escape: their end is the next quote
+            const quote = std.mem.indexOfScalarPos(u8, text, at + 1, '"') orelse return error.Json;
+            if (std.mem.indexOfScalar(u8, text[at + 1 .. quote], '\\') == null) {
+                self.at = quote + 1;
+                return .{ .string = text[at + 1 .. quote] };
+            }
             const end, const len = try unescape(text, at + 1, null);
             self.at = end + 1;
-            // every escape is longer than what it stands for
-            if (len == end - at - 1) return .{ .string = text[at + 1 .. end] };
             const out = try self.arena.alloc(u8, len);
             _ = unescape(text, at + 1, out) catch unreachable;
             return .{ .string = out };
         }
         if (c != '{' and c != '[') {
+            if (plain(text, at)) |got| if (got[1] == text.len or ends(text[got[1]])) {
+                self.at = got[1];
+                return got[0];
+            };
             var end = at;
-            while (end < text.len and text[end] != ',' and text[end] != '}' and text[end] != ']' and !space(text[end])) end += 1;
+            while (end < text.len and !ends(text[end])) end += 1;
             // lua reads no word and loses its place: false at the top, an error in any container
             if (end == at) return if (depth == 0) .{ .bool = false } else error.Json;
             self.at = end;
@@ -227,11 +282,11 @@ const Parser = struct {
                 if (close == '}') {
                     const key = try self.value(at + 1, depth + 1);
                     if (key != .string) return error.Json;
-                    try self.keys.append(self.arena, key.string);
+                    try push([]const u8, &self.keys, self.arena, key.string);
                     at = std.mem.indexOfScalarPos(u8, text, self.at, ':') orelse return error.Json;
                 }
                 const item = try self.value(at + 1, depth + 1);
-                try self.values.append(self.arena, item);
+                try push(Value, &self.values, self.arena, item);
                 at = try self.skip(self.at);
                 if (text[at] != ',') break;
             }
@@ -323,6 +378,21 @@ test "json reads as net.lua does" {
     try std.testing.expectEqual(16, arith(map.get("b")));
     try std.testing.expectEqual(null, arith(.{ .string = "x" }));
     try std.testing.expectEqual(null, arith(map.get("c")));
+    for ([_][]const u8{ "-0", "-0.0", "5.", "-.5", ".5", "0.1", "-123.456", "999999999999999999", "9007199254740993.5", "0.0000000000000000000001", "1.7976931348623157", "123456789.123456789" }) |text| {
+        const want = num.tonumber(text).?;
+        const got = (plain(text, 0) orelse continue)[0];
+        try std.testing.expect(same(got, switch (want) {
+            .int => |i| .{ .int = i },
+            .float => |f| .{ .float = f },
+        }));
+    }
+    var prng: std.Random.DefaultPrng = .init(1);
+    const r = prng.random();
+    for (0..100_000) |_| {
+        var buf: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{d}.{d}", .{ r.intRangeAtMost(i32, -99999, 99999), r.int(u32) >> r.int(u5) });
+        try std.testing.expectEqual(num.tonumber(text).?.float, plain(text, 0).?[0].float);
+    }
 
     var buffer: [64]u8 = undefined;
     var w: Writer = .fixed(&buffer);

@@ -43,6 +43,10 @@ pub const Out = struct {
 
     /// %.9g
     pub fn g9(o: *Out, x: f64) Error!void {
+        if (Nine.of(x)) |g| {
+            var buf: [24]u8 = undefined;
+            return o.s(g.text(&buf));
+        }
         fmt.g(&o.a.writer, x, 9) catch return error.OutOfMemory;
     }
 
@@ -126,18 +130,24 @@ pub const Text = struct {
 
     /// %.9g, read back as a float
     pub fn float(t: *Text, x: f64) f32 {
-        var buf: [32]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        fmt.g(&w, x, 9) catch unreachable;
-        const text = w.buffered();
-        // "inf" and "nan" stop the reader where they start, "-inf" and "-nan" where they end
-        if (!std.math.isFinite(x)) {
-            t.mark(if (text[0] == '-') t.pos + text.len else t.pos);
+        const back = if (Nine.of(x)) |g| fast: {
+            t.pos += g.len();
+            break :fast g.value();
+        } else slow: {
+            var buf: [32]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            fmt.g(&w, x, 9) catch unreachable;
+            const text = w.buffered();
+            // "inf" and "nan" stop the reader where they start, "-inf" and "-nan" where they end
+            if (!std.math.isFinite(x)) {
+                t.mark(if (text[0] == '-') t.pos + text.len else t.pos);
+                t.pos += text.len;
+                return 0;
+            }
             t.pos += text.len;
-            return 0;
-        }
-        const f: f32 = @floatCast(std.fmt.parseFloat(f64, text) catch unreachable);
-        t.pos += text.len;
+            break :slow std.fmt.parseFloat(f64, text) catch unreachable;
+        };
+        const f: f32 = @floatCast(back);
         if (!std.math.isFinite(f)) t.mark(t.pos);
         return f;
     }
@@ -163,3 +173,125 @@ pub const Text = struct {
         return @floatCast(@as(f64, @floatFromInt(v)));
     }
 };
+
+// 10^k times a, one rounding: 10^k is exact up to 22
+fn scale(a: f64, k: i32) f64 {
+    return if (k >= 0) a * json.POW10[@intCast(k)] else a / json.POW10[@intCast(-k)];
+}
+
+/// x as %.9g writes it, when rounding it to 9 digits is sure without musl's exact ones: the digits s (d of them,
+/// trailing zeros dropped) start at 10^e
+const Nine = struct {
+    neg: bool,
+    s: u32,
+    d: u8,
+    e: i32,
+
+    fn of(x: f64) ?Nine {
+        const neg = std.math.signbit(x);
+        if (x == 0) return .{ .neg = neg, .s = 0, .d = 1, .e = 0 };
+        const a = @abs(x);
+        if (!(a >= 1e-13 and a < 1e30)) return null;
+        // the decimal exponent is this floor of a's binary one's, or one more
+        const exp2: i32 = @as(i32, @intCast(@as(u64, @bitCast(a)) >> 52)) - 1023;
+        var e: i32 = @intFromFloat(@floor(@as(f64, @floatFromInt(exp2)) * 0.30102999566398120));
+        var y = scale(a, 8 - e);
+        if (y >= 1e9) {
+            e += 1;
+            y = scale(a, 8 - e);
+        }
+        const whole = @floor(y);
+        // y is off by an ulp of 1e9 at most: a near tie is left to the exact digits
+        if (@abs(y - whole - 0.5) < 1e-6) return null;
+        var s: u32 = @intFromFloat(whole);
+        if (y - whole > 0.5) s += 1;
+        if (s == 1_000_000_000) {
+            s = 100_000_000;
+            e += 1;
+        }
+        var d: u8 = 9;
+        while (s % 10 == 0) : (d -= 1) s /= 10;
+        return .{ .neg = neg, .s = s, .d = d, .e = e };
+    }
+
+    fn scientific(g: Nine) bool {
+        return g.e < -4 or g.e >= 9;
+    }
+
+    /// what the text reads back as: its 9 digits (exact) scaled once, as a reader rounds them
+    fn value(g: Nine) f64 {
+        const v = scale(@as(f64, @floatFromInt(g.s)) * json.POW10[9 - g.d], g.e - 8);
+        return if (g.neg) -v else v;
+    }
+
+    fn len(g: Nine) usize {
+        const d: i32 = g.d;
+        const n = if (g.scientific())
+            d + @intFromBool(d > 1) + 4
+        else if (g.e < 0) 1 - g.e + d else @max(d, g.e + 1) + @intFromBool(d > g.e + 1);
+        return @as(usize, @intCast(n)) + @intFromBool(g.neg);
+    }
+
+    fn text(g: Nine, buf: *[24]u8) []const u8 {
+        var digits: [9]u8 = undefined;
+        var s = g.s;
+        var i: usize = g.d;
+        while (i > 0) : (s /= 10) {
+            i -= 1;
+            digits[i] = '0' + @as(u8, @intCast(s % 10));
+        }
+        const d = digits[0..g.d];
+        var n: usize = 0;
+        const put = struct {
+            fn put(b: *[24]u8, at: *usize, bytes: []const u8) void {
+                @memcpy(b[at.*..][0..bytes.len], bytes);
+                at.* += bytes.len;
+            }
+        }.put;
+        if (g.neg) put(buf, &n, "-");
+        if (g.scientific()) {
+            put(buf, &n, d[0..1]);
+            if (d.len > 1) {
+                put(buf, &n, ".");
+                put(buf, &n, d[1..]);
+            }
+            // of 2 digits: of() takes no exponent past them
+            const e: u8 = @intCast(@abs(g.e));
+            put(buf, &n, if (g.e < 0) "e-" else "e+");
+            put(buf, &n, &.{ '0' + e / 10, '0' + e % 10 });
+        } else if (g.e < 0) {
+            put(buf, &n, "0.0000"[0..@intCast(1 - g.e)]);
+            put(buf, &n, d);
+        } else {
+            const int: usize = @intCast(g.e + 1);
+            put(buf, &n, d[0..@min(d.len, int)]);
+            if (d.len > int) {
+                put(buf, &n, ".");
+                put(buf, &n, d[int..]);
+            } else put(buf, &n, "00000000"[0 .. int - d.len]);
+        }
+        return buf[0..n];
+    }
+};
+
+test "Nine writes and reads as fmt.g and parseFloat" {
+    var prng: std.Random.DefaultPrng = .init(9);
+    const r = prng.random();
+    const edges = [_]f64{ 0, -0.0, 0.5, 1, 1e8, 1e9, 999999999.5, 999999999.4, 99999999.95, 123456789.5, 1e-5, 1e-4, 0.0001234, 1e-13, 9.99999999e29, 9.999999999e29, -999999, 1000000000, 1.5e-7, 0.1, 0.3, 2.5e-5 };
+    for (0..200_000) |k| {
+        const x = if (k < edges.len) edges[k] else switch (k % 3) {
+            0 => (r.float(f64) - 0.5) * std.math.pow(f64, 10, @floatFromInt(r.intRangeAtMost(i32, -14, 30))),
+            1 => @as(f64, @floatFromInt(r.intRangeAtMost(i64, -1_000_000, 1_000_000))) / 1000,
+            else => @as(f64, @floatFromInt(r.int(u32))) / 255,
+        };
+        const g = Nine.of(x) orelse continue;
+        var fast: [24]u8 = undefined;
+        var slow: [32]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&slow);
+        try fmt.g(&w, x, 9);
+        try std.testing.expectEqualStrings(w.buffered(), g.text(&fast));
+        try std.testing.expectEqual(w.buffered().len, g.len());
+        const back = try std.fmt.parseFloat(f64, w.buffered());
+        try std.testing.expectEqual(@as(u64, @bitCast(back)), @as(u64, @bitCast(g.value())));
+    }
+}

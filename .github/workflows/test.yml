@@ -6,9 +6,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      # zig's version comes from build.zig.zon, its cache is kept between runs
+      - uses: mlugg/setup-zig@v2
         with:
-          submodules: false
-      - uses: cachix/install-nix-action@v31
-      - run: nix-shell --run 'zig build test && zig build wasm && bun test ts'
-      - run: nix-shell --run 'zig build ir && awk -f .github/switches.awk zig-out/ir/*.ll'
+          cache-size-limit: 4096
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      # one build so the steps compile in parallel
+      - run: zig build test wasm ir
+      - run: bun test ts
+      - run: awk -f .github/switches.awk zig-out/ir/*.ll

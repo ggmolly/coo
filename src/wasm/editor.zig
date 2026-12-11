@@ -162,10 +162,16 @@ fn final(w: *Writer, doc: *const Doc, id: Id) Writer.Error!void {
 
 // project.ts's Meta, its optional keys left out when absent
 fn writeMeta(w: *Writer, meta: *const editor.Meta) Writer.Error!void {
-    inline for (.{ "title", "composer", "charter", "illustrator", "level" }, 0..) |key, i| {
-        try w.writeAll((if (i == 0) "[\"m\",{\"" else ",\"") ++ key ++ "\":");
-        try json.string(w, @field(meta, key));
+    try w.writeAll("[\"m\",{");
+    inline for (.{ "title", "composer", "charter", "illustrator" }) |key| {
+        if (@field(meta, key)) |held| {
+            try w.writeAll("\"" ++ key ++ "\":");
+            try json.string(w, held);
+            try w.writeByte(',');
+        }
     }
+    try w.writeAll("\"level\":");
+    try json.string(w, meta.level);
     try w.writeAll(",\"difficulty\":");
     try fmt.shortest(w, meta.difficulty);
     try w.writeAll(",\"bar\":");

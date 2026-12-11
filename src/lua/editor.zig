@@ -172,7 +172,11 @@ fn pushLine(L: ?*State, doc: *const Doc, line: *const editor.Line) void {
 
 /// writes every key of meta into the table on top
 fn fillMeta(L: ?*State, meta: *const editor.Meta) void {
-    inline for (.{ "title", "composer", "charter", "illustrator", "level" }) |key| setText(L, key, @field(meta, key));
+    inline for (.{ "title", "composer", "charter", "illustrator", "cover" }) |key| {
+        if (@field(meta, key)) |held| api.pushBytes(L, held) else c.lua_pushnil(L);
+        c.lua_setfield(L, -2, key);
+    }
+    setText(L, "level", meta.level);
     setNumber(L, "difficulty", meta.difficulty);
     setNumber(L, "bar", meta.bar);
     if (meta.audio) |audio| {
@@ -182,8 +186,6 @@ fn fillMeta(L: ?*State, meta: *const editor.Meta) void {
         setText(L, "type", audio.type);
     } else c.lua_pushnil(L);
     c.lua_setfield(L, -2, "audio");
-    if (meta.cover) |cover| api.pushBytes(L, cover) else c.lua_pushnil(L);
-    c.lua_setfield(L, -2, "cover");
 }
 
 fn setBlocks(L: ?*State, arena: Allocator, doc: *const Doc) Fail!void {

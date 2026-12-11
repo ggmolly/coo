@@ -103,11 +103,10 @@ fn fits(k: Key, v: json.Value) bool {
     return switch (k) {
         .type => if (json.number(v)) |n| noteType(n) else false,
         .above => v == .bool,
-        .title, .composer, .charter, .illustrator => v == .string,
+        .title, .composer, .charter, .illustrator, .cover => v == .nil or v == .string,
         .level => v == .string and level(v.string) != null,
         .audio => v == .nil or (v == .map and v.map.get("hash") == .string and
             json.number(v.map.get("size")) != null and v.map.get("type") == .string),
-        .cover => v == .nil or v == .string,
         .blocks => v == .nil or v == .list,
         .meta => v == .map and for (META_KEYS) |key| {
             if (!fits(key, v.map.get(@tagName(key)))) break false;
@@ -370,8 +369,7 @@ const Run = struct {
                 const values = try self.values.dupe(json.Value, &.{ .{ .string = try self.keep(audio.hash) }, .{ .float = audio.size }, .{ .string = try self.keep(audio.type) } });
                 break :map .{ .map = .{ .keys = keys, .values = values } };
             } else .nil,
-            .cover => if (meta.cover) |cover| .{ .string = try self.keep(cover) } else .nil,
-            inline .title, .composer, .charter, .illustrator => |key| .{ .string = try self.keep(@field(meta, @tagName(key))) },
+            inline .title, .composer, .charter, .illustrator, .cover => |key| if (@field(meta, @tagName(key))) |held| .{ .string = try self.keep(held) } else .nil,
             else => unreachable,
         };
     }
@@ -398,12 +396,7 @@ const Run = struct {
                 }
                 meta.audio = audio;
             },
-            .cover => {
-                const cover = if (v == .string) try gpa.dupe(u8, v.string) else null;
-                if (meta.cover) |old| gpa.free(old);
-                meta.cover = cover;
-            },
-            inline .title, .composer, .charter, .illustrator => |key| try doc.keep(&@field(meta, @tagName(key)), v.string),
+            inline .title, .composer, .charter, .illustrator, .cover => |key| try doc.hold(&@field(meta, @tagName(key)), if (v == .string) v.string else null),
             else => unreachable,
         }
     }

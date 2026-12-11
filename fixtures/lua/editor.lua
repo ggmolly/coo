@@ -148,6 +148,14 @@ for _ = 1, 200 do
   raises("table expected", E.apply, doc, "x")
   raises("malformed", E.apply, doc, { { op = "x" } })
   raises("refused", E.apply, doc, { { op = "set", id = "meta", k = "level", v = "XX" } })
+
+  -- a credit the old editors left out stays out until it is set, and goes again when that is undone
+  local bare = E.doc([[{"v":1,"id":"p","meta":{"title":"","level":"IN","difficulty":0,"bar":4},"offset":0,"bpm":[],"lines":[]}]])
+  assert(bare.meta.illustrator == nil and bare.meta.title == "" and not E.json(bare):find("illustrator"))
+  local back = E.apply(bare, { { op = "set", id = "meta", k = "illustrator", v = "x" } })
+  assert(bare.meta.illustrator == "x" and back[1].v == nil and E.json(bare):find([["illustrator":"x","level"]], 1, true))
+  E.apply(bare, back)
+  assert(bare.meta.illustrator == nil and E.json(bare):find([[{"title":"","level":"IN",]], 1, true))
   raises("function expected", E.session, doc, print, 1)
   raises("malformed", S.preview, { { op = "put" } })
   raises("boom", S.preview, function() error("boom") end)

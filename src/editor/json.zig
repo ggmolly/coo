@@ -40,8 +40,10 @@ fn fresh(doc: *Doc, v: json.Map) (Malformed || Allocator.Error)!Id {
 fn fill(doc: *Doc, arena: Allocator, root: json.Value) (Malformed || Allocator.Error || Writer.Error)!void {
     const project = try map(root);
     const meta = try map(project.get("meta"));
-    inline for (.{ "title", "composer", "charter", "illustrator" }) |key| {
-        try doc.keep(&@field(doc.meta, key), try string(meta.get(key)));
+    // the old editors read a project without one of these, and wrote it back without
+    inline for (.{ "title", "composer", "charter", "illustrator", "cover" }) |key| {
+        const v = meta.get(key);
+        try doc.hold(&@field(doc.meta, key), if (v == .nil) null else try string(v));
     }
     const level = try string(meta.get("level"));
     doc.meta.level = for (doc_zig.LEVELS) |known| {
@@ -57,7 +59,6 @@ fn fill(doc: *Doc, arena: Allocator, root: json.Value) (Malformed || Allocator.E
         errdefer doc.gpa.free(hash);
         doc.meta.audio = .{ .hash = hash, .size = size, .type = try doc.gpa.dupe(u8, kind) };
     }
-    if (meta.get("cover") != .nil) doc.meta.cover = try doc.gpa.dupe(u8, try string(meta.get("cover")));
     doc.offset = try number(project.get("offset"));
 
     for (try list(project.get("bpm"))) |item| {
@@ -169,11 +170,14 @@ fn quoted(w: *Writer, comptime key: []const u8, s: []const u8) Writer.Error!void
 pub fn write(doc: *const Doc, w: *Writer) Writer.Error!void {
     const meta = &doc.meta;
     try quoted(w, "{\"v\":1,\"id\":", doc.id);
-    try quoted(w, ",\"meta\":{\"title\":", meta.title);
-    try quoted(w, ",\"composer\":", meta.composer);
-    try quoted(w, ",\"charter\":", meta.charter);
-    try quoted(w, ",\"illustrator\":", meta.illustrator);
-    try quoted(w, ",\"level\":", meta.level);
+    try w.writeAll(",\"meta\":{");
+    inline for (.{ "title", "composer", "charter", "illustrator" }) |key| {
+        if (@field(meta, key)) |held| {
+            try quoted(w, "\"" ++ key ++ "\":", held);
+            try w.writeByte(',');
+        }
+    }
+    try quoted(w, "\"level\":", meta.level);
     try field(w, ",\"difficulty\":", meta.difficulty);
     try field(w, ",\"bar\":", meta.bar);
     if (meta.audio) |audio| {

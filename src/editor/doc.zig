@@ -28,12 +28,13 @@ pub const Head = struct { id: Id, z: f64 };
 
 pub const Audio = struct { hash: []const u8, size: f64, type: []const u8 };
 
-/// strings are owned by the document, but level: it is one of LEVELS itself
+/// strings are owned by the document, but level: it is one of LEVELS itself. a null string is a key the project
+/// lacks, as the old editors left it once set to nothing: it stays out of what is written
 pub const Meta = struct {
-    title: []const u8 = "",
-    composer: []const u8 = "",
-    charter: []const u8 = "",
-    illustrator: []const u8 = "",
+    title: ?[]const u8 = "",
+    composer: ?[]const u8 = "",
+    charter: ?[]const u8 = "",
+    illustrator: ?[]const u8 = "",
     level: []const u8 = "IN",
     difficulty: f64 = 0,
     bar: f64 = 4,
@@ -105,12 +106,13 @@ pub const Doc = struct {
         self.names.deinit(gpa);
         self.ids.deinit(gpa);
         self.texts.deinit();
-        for ([_][]const u8{ self.meta.title, self.meta.composer, self.meta.charter, self.meta.illustrator }) |owned| gpa.free(owned);
+        for ([_]?[]const u8{ self.meta.title, self.meta.composer, self.meta.charter, self.meta.illustrator, self.meta.cover }) |owned| {
+            if (owned) |held| gpa.free(held);
+        }
         if (self.meta.audio) |audio| {
             gpa.free(audio.hash);
             gpa.free(audio.type);
         }
-        if (self.meta.cover) |cover| gpa.free(cover);
         if (self.blocks) |blocks| gpa.free(blocks);
         gpa.free(self.id);
         self.* = undefined;
@@ -125,6 +127,13 @@ pub const Doc = struct {
     pub fn keep(self: *Doc, slot: *[]const u8, value: []const u8) Allocator.Error!void {
         const copy = try self.gpa.dupe(u8, value);
         self.gpa.free(slot.*);
+        slot.* = copy;
+    }
+
+    /// the same for a meta string that may be absent
+    pub fn hold(self: *Doc, slot: *?[]const u8, value: ?[]const u8) Allocator.Error!void {
+        const copy = if (value) |v| try self.gpa.dupe(u8, v) else null;
+        if (slot.*) |old| self.gpa.free(old);
         slot.* = copy;
     }
 

@@ -55,6 +55,10 @@ pub fn outcome(mine: Have, theirs: Have) Outcome {
     return .{ .what = .ask, .side = .none };
 }
 
+fn held(text: ?[]const u8) json.Value {
+    return if (text) |s| .{ .string = s } else .nil;
+}
+
 /// the whole project as ops that build it from an empty one
 pub fn snapshot(arena: Allocator, doc: *const Doc) Allocator.Error![]Op {
     var count: usize = 2 + doc.bpm.items.len + doc.lines.items.len + @intFromBool(doc.blocks != null);
@@ -70,9 +74,9 @@ pub fn snapshot(arena: Allocator, doc: *const Doc) Allocator.Error![]Op {
         .values = try arena.dupe(json.Value, &.{ .{ .string = a.hash }, .{ .float = a.size }, .{ .string = a.type } }),
     } } else .nil;
     const values = try arena.dupe(json.Value, &.{
-        .{ .string = meta.title },       .{ .string = meta.composer }, .{ .string = meta.charter },
-        .{ .string = meta.illustrator }, .{ .string = meta.level },    .{ .float = meta.difficulty },
-        .{ .float = meta.bar },          audio,                        if (meta.cover) |cover| .{ .string = cover } else .nil,
+        held(meta.title),       held(meta.composer),       held(meta.charter),
+        held(meta.illustrator), .{ .string = meta.level }, .{ .float = meta.difficulty },
+        .{ .float = meta.bar }, audio,                     held(meta.cover),
     });
     const keys = &.{ "title", "composer", "charter", "illustrator", "level", "difficulty", "bar", "audio", "cover" };
     ops.appendAssumeCapacity(.{ .set = .{ .id = .root, .k = .meta, .v = .{ .map = .{ .keys = keys, .values = values } } } });

@@ -79,7 +79,8 @@ const Verifier = struct {
 };
 
 // String.prototype.trim() gives "": only the white space and line ends of ECMAScript
-fn blank(text: []const u8) bool {
+fn blank(held: ?[]const u8) bool {
+    const text = held orelse return true;
     const view = std.unicode.Utf8View.init(text) catch return false;
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| switch (cp) {

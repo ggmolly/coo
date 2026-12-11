@@ -207,11 +207,9 @@ pub fn import(gpa: Allocator, chart: *const phc.Chart, meta: *const doc_zig.Meta
         if (std.mem.eql(u8, known, meta.level)) break known;
     } else return diag.refuse("malformed");
     doc.meta = .{ .level = level, .difficulty = meta.difficulty, .bar = meta.bar };
-    doc.meta.title = try gpa.dupe(u8, meta.title);
-    doc.meta.composer = try gpa.dupe(u8, meta.composer);
-    doc.meta.charter = try gpa.dupe(u8, meta.charter);
-    doc.meta.illustrator = try gpa.dupe(u8, meta.illustrator);
-    if (meta.cover) |cover| doc.meta.cover = try gpa.dupe(u8, cover);
+    inline for (.{ "title", "composer", "charter", "illustrator", "cover" }) |key| {
+        try doc.hold(&@field(doc.meta, key), @field(meta, key));
+    }
     if (meta.audio) |audio| {
         const hash = try gpa.dupe(u8, audio.hash);
         errdefer gpa.free(hash);

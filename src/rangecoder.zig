@@ -25,11 +25,12 @@ pub fn Model(comptime bits: u5, comptime floor: u16) type {
             return (range >> bits) * p;
         }
 
-        // the n-th bit moves the probability by 1 / (n + 2), so a model learns fast then settles
+        // the n-th bit moves the probability by 1 / (n + 2), so a model learns fast then settles. x, the odds of
+        // the other bit, shrinks the same way for both bits and the clamp only ever stops it at the floor
         inline fn update(m: *@This(), p: u32, b: u1) void {
-            const delta = over(if (b == 0) ONE - p else p, RECIPROCALS[m.n]);
-            const next = if (b == 0) p + delta else p - delta;
-            m.p = @intCast(if (floor == 0) next else std.math.clamp(next, floor, ONE - floor));
+            const x = if (b == 1) p else ONE - p;
+            const y = @max(x - over(x, RECIPROCALS[m.n]), floor);
+            m.p = @intCast(if (b == 1) y else ONE - y);
             m.n += @intFromBool(m.n < RATE_LIMIT);
         }
     };
@@ -95,9 +96,10 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
             /// `bit` with m.p read already
             pub inline fn bitOf(self: *Self, noalias m: *M, p: u32, b: u1) u1 {
                 const bound = M.bound(p, self.range);
-                // selects, not branches: a bit that can't be guessed would make the cpu throw work away
-                self.low += if (b == 1) bound else 0;
-                self.range = if (b == 1) self.range - bound else bound;
+                if (b == 1) {
+                    self.low += bound;
+                    self.range -= bound;
+                } else self.range = bound;
                 self.normalize();
                 m.update(p, b);
                 return b;

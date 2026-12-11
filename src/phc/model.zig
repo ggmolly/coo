@@ -93,25 +93,40 @@ fn capped(r: i64, cap: u32) u32 {
     return @min(num.bitlen(r), cap);
 }
 
-// lagrange extrapolation at t through the last order+1 knots, in f64 (codec.py's _predict)
-// lane j holds knot j's term and takes its factors in the order the scalar loop did
-fn predict(ht: *const [4]f64, hv: *const [4]f64, hn: usize, t: f64, comptime order: usize) f64 {
-    const n = order + 1;
-    const V = @Vector(n, f64);
-    const kt: V = ht[hn - n ..][0..n].*;
-    inline for (0..n) |j| inline for (j + 1..n) |m| if (kt[j] == kt[m]) return hv[hn - 1];
-    var w: V = hv[hn - n ..][0..n].*;
-    inline for (0..order) |step| {
-        const others = @shuffle(f64, kt, undefined, others: {
-            var mask: [n]i32 = undefined;
-            for (&mask, 0..) |*i, j| i.* = if (step < j) step else step + 1;
-            break :others mask;
-        });
-        w = w * ((@as(V, @splat(t)) - others) / (kt - others));
+const V4 = @Vector(4, f64);
+const I4 = @Vector(4, i64);
+
+// the lagrange extrapolations at t of orders 0 to 3 through the last order+1 knots (codec.py's _predict), as
+// ordf(toBits(x)). the hn knots end at lane 3 and are never equal, each being past the one before
+fn predict(kt: V4, kv: V4, hn: usize, t: f64) I4 {
+    // ratios[d - 1][j] = (t - k_m) / (k_j - k_m) for m = (j + d) % 4, the factors all orders share
+    var ratios: [3]V4 = undefined;
+    inline for (&ratios, 1..) |*r, d| {
+        const m = @shuffle(f64, kt, undefined, [4]i32{ d % 4, (d + 1) % 4, (d + 2) % 4, (d + 3) % 4 });
+        r.* = (@as(V4, @splat(t)) - m) / (kt - m);
     }
-    var s: f64 = 0;
-    inline for (0..n) |j| s = s + w[j];
-    return s;
+    var pr: V4 = @splat(kv[3]);
+    inline for (1..4) |o| {
+        // lane j takes its factors in the order the scalar loop did: the other knots from first to last
+        var w = kv;
+        inline for (0..o) |step| {
+            var f: V4 = @splat(1);
+            inline for (3 - o..4) |j| {
+                const m = 3 - o + step + @intFromBool(3 - o + step >= j);
+                f[j] = ratios[(m + 4 - j) % 4 - 1][j];
+            }
+            w = w * f;
+        }
+        var s: f64 = 0;
+        inline for (3 - o..4) |j| s = s + w[j];
+        pr[o] = if (o >= hn) pr[o - 1] else s;
+    }
+    // toBits (0 for what is not a finite f32) then ordf
+    const U4 = @Vector(4, u32);
+    const exponent: U4 = @splat(0x7f800000);
+    const b: U4 = @bitCast(@as(@Vector(4, f32), @floatCast(pr)));
+    const i: @Vector(4, i32) = @bitCast(@select(u32, b & exponent == exponent, @as(U4, @splat(0)), b));
+    return @intCast(i ^ (i >> @splat(31) & @as(@Vector(4, i32), @splat(0x7fffffff))));
 }
 
 // the line's floor position at `tick`, integrating its speed events from t = 0 (codec.py's speed_floor)
@@ -182,10 +197,9 @@ fn Codec(comptime Coder: type) type {
             var dflag: u1 = 1;
             var shp: u1 = 0;
             var dctx: u32 = 0;
-            var ht: [2][4]f64 = @splat(@splat(0));
-            var hv: [2][4]f64 = @splat(@splat(0));
-            var last: [2][4]f64 = @splat(@splat(0));
-            var pr: [4]f64 = undefined;
+            var ht: [2]V4 = @splat(@splat(0));
+            var hv: [2]V4 = @splat(@splat(0));
+            var last: [2][4]u64 = @splat(@splat(0));
             var hn = [2]usize{ 0, 0 };
             var vctx = [2]u32{ 0, 0 };
             var vsign = [2]u32{ 0, 0 };
@@ -252,41 +266,31 @@ fn Codec(comptime Coder: type) type {
                     const kt = &ht[c];
                     const kv = &hv[c];
                     if (hn[c] == 0) {
-                        kt[0] = ts;
-                        kv[0] = float(va);
+                        kt[3] = ts;
+                        kv[3] = float(va);
                         hn[c] = 1;
                     }
-                    const k = hn[c];
-                    pr[0] = kv[k - 1];
-                    inline for (1..4) |o| pr[o] = if (o >= k) pr[o - 1] else predict(kt, kv, k, te, o);
+                    const ob: [4]i64 = predict(kt.*, kv.*, hn[c], te);
                     const errs = &last[c];
                     var best: u32 = 0;
                     for (1..4) |o| {
                         if (errs[o] < errs[best]) best = @intCast(o);
                     }
-                    const pb = toBits(pr[best]);
-                    const r = s.res(AT.val[kind][c], (best * CAP + vctx[c]) * 2 + vsign[c], ordf(if (c == 1) b2 else b) - ordf(pb));
-                    const vb = unordf(ordf(pb) +% r);
+                    const r = s.res(AT.val[kind][c], (best * CAP + vctx[c]) * 2 + vsign[c], ordf(if (c == 1) b2 else b) - ob[best]);
+                    const vb = unordf(ob[best] +% r);
                     vctx[c] = capped(r, CAP - 1);
                     vsign[c] = @intFromBool(r < 0);
-                    for (0..4) |o| errs[o] = @abs(@as(f64, @floatFromInt(ordf(vb) - ordf(toBits(pr[o])))));
+                    errs.* = @abs(@as(I4, @splat(ordf(vb))) - ob);
                     const y: f64 = float(vb);
-                    if (!(te > kt[hn[c] - 1])) {
-                        kt[0] = te;
-                        kv[0] = y;
+                    if (!(te > kt[3])) {
                         hn[c] = 1;
                     } else {
-                        if (hn[c] == 4) {
-                            for (0..3) |m| {
-                                kt[m] = kt[m + 1];
-                                kv[m] = kv[m + 1];
-                            }
-                            hn[c] = 3;
-                        }
-                        kt[hn[c]] = te;
-                        kv[hn[c]] = y;
-                        hn[c] += 1;
+                        kt.* = std.simd.shiftElementsLeft(kt.*, 1, 0);
+                        kv.* = std.simd.shiftElementsLeft(kv.*, 1, 0);
+                        hn[c] = @min(hn[c] + 1, 4);
                     }
+                    kt[3] = te;
+                    kv[3] = y;
                     prev_v[c] = vb;
                     if (c == 0) {
                         a = va;

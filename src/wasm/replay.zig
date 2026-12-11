@@ -55,8 +55,8 @@ pub fn json(head: *const replay.Header, diag: *base.Diagnostic) base.Error![]con
         w.writeAll((if (i == 0) "{\"" else ",\"") ++ name ++ "\":") catch return error.OutOfMemory;
         (if (@TypeOf(value) == []const u8) text: {
             if (!std.unicode.utf8ValidateSlice(value)) return diag.refuse(replay.MALFORMED);
-            break :text base.json.string(w, value);
-        } else base.fmt.int(w, value)) catch return error.OutOfMemory;
+            break :text std.json.Stringify.encodeJsonString(value, .{}, w);
+        } else w.print("{d}", .{value})) catch return error.OutOfMemory;
     };
     w.writeByte('}') catch return error.OutOfMemory;
     return out.written();
@@ -86,18 +86,19 @@ export fn coo_replay_decode(ptr: u32, len: u32, signed: u32) u32 {
 // the header as `json` writes it, as headers.gather's source
 const Object = struct {
     floats: []const u8,
-    map: base.json.Map,
+    map: std.json.Value,
 
     pub fn get(self: Object, comptime name: [:0]const u8) headers.Given {
         if (comptime isFloat(name))
             return .{ .float = @bitCast(std.mem.readInt(u64, self.floats[comptime floatAt(name)..][0..8], .little)) };
-        return switch (self.map.get(name)) {
-            .int => |v| .{ .int = v },
-            .float => |v| .{ .float = v },
-            .string => |v| .{ .text = v },
-            .nil => .{ .other = "nil" },
+        const v = base.get(self.map, name);
+        return switch (v) {
+            .integer => |x| .{ .int = x },
+            .float, .number_string => .{ .float = base.number(v).? },
+            .string => |x| .{ .text = x },
+            .null => .{ .other = "nil" },
             .bool => .{ .other = "boolean" },
-            .list, .map => .{ .other = "table" },
+            .array, .object => .{ .other = "table" },
         };
     }
 };
@@ -117,9 +118,9 @@ export fn coo_replay_encode(header_ptr: u32, header_len: u32, frames_ptr: u32, f
     var diag: base.Diagnostic = .{};
     const given = abi.input(header_ptr, header_len);
     if (given.len < FLOATS) return abi.refuse(replay.MALFORMED);
-    const tree = base.json.parse(arena, given[FLOATS..]) catch return abi.refuse(replay.MALFORMED);
-    if (tree != .map) return abi.refuse(replay.MALFORMED);
-    const head = headers.gather(arena, Object{ .floats = given[0..FLOATS], .map = tree.map }, &diag) catch |err| return abi.fail(err, &diag);
+    const tree = base.parse(arena, given[FLOATS..]) catch return abi.refuse(replay.MALFORMED);
+    if (tree != .object) return abi.refuse(replay.MALFORMED);
+    const head = headers.gather(arena, Object{ .floats = given[0..FLOATS], .map = tree }, &diag) catch |err| return abi.fail(err, &diag);
     const frames = structs(replay.Frame, frames_ptr, frames_len) orelse return abi.refuse(replay.MALFORMED);
     const touches = structs(replay.Touch, touches_ptr, touches_len) orelse return abi.refuse(replay.MALFORMED);
     // a byte js wrote is not a bool

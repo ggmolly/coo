@@ -3,10 +3,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const base = @import("base");
-const json = base.json;
-const fmt = base.fmt;
+const Value = std.json.Value;
 const doc_zig = @import("doc.zig");
-const project = @import("json.zig");
 const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
 const List = doc_zig.List;
@@ -51,7 +49,7 @@ pub const Key = enum {
 pub const Op = union(enum) {
     put: struct { list: List, in: ?Id, v: Item },
     del: Id,
-    set: struct { id: Id, k: Key, v: json.Value },
+    set: struct { id: Id, k: Key, v: Value },
 };
 
 /// an object of a list and where it is (or was) at that moment
@@ -99,19 +97,19 @@ fn noteType(v: f64) bool {
 }
 
 // whether v is a value of the key
-fn fits(k: Key, v: json.Value) bool {
+fn fits(k: Key, v: Value) bool {
     return switch (k) {
-        .type => if (json.number(v)) |n| noteType(n) else false,
+        .type => if (base.number(v)) |n| noteType(n) else false,
         .above => v == .bool,
-        .title, .composer, .charter, .illustrator, .cover => v == .nil or v == .string,
+        .title, .composer, .charter, .illustrator, .cover => v == .null or v == .string,
         .level => v == .string and level(v.string) != null,
-        .audio => v == .nil or (v == .map and v.map.get("hash") == .string and
-            json.number(v.map.get("size")) != null and v.map.get("type") == .string),
-        .blocks => v == .nil or v == .list,
-        .meta => v == .map and for (META_KEYS) |key| {
-            if (!fits(key, v.map.get(@tagName(key)))) break false;
+        .audio => v == .null or (v == .object and base.get(v, "hash") == .string and
+            base.number(base.get(v, "size")) != null and base.get(v, "type") == .string),
+        .blocks => v == .null or v == .array,
+        .meta => v == .object and for (META_KEYS) |key| {
+            if (!fits(key, base.get(v, @tagName(key)))) break false;
         } else true,
-        else => json.number(v) != null,
+        else => base.number(v) != null,
     };
 }
 
@@ -140,7 +138,7 @@ fn idOf(v: Item) Id {
 }
 
 // the value of an object's key as an op carries it. the object has the key
-fn read(item: Item, k: Key) json.Value {
+fn read(item: Item, k: Key) Value {
     return switch (item) {
         inline else => |o| switch (k) {
             inline else => |key| if (!@hasField(@TypeOf(o), @tagName(key))) unreachable else {
@@ -156,15 +154,15 @@ fn read(item: Item, k: Key) json.Value {
 }
 
 // v fits the key, which the object has
-fn write(item: *Item, k: Key, v: json.Value) void {
+fn write(item: *Item, k: Key, v: Value) void {
     switch (item.*) {
         inline else => |*o| switch (k) {
             inline else => |key| if (!@hasField(@TypeOf(o.*), @tagName(key))) unreachable else {
                 const slot = &@field(o.*, @tagName(key));
                 slot.* = switch (@TypeOf(slot.*)) {
                     bool => v.bool,
-                    u8 => @trunc(json.number(v).?),
-                    else => json.number(v).?,
+                    u8 => @trunc(base.number(v).?),
+                    else => base.number(v).?,
                 };
             },
         },
@@ -321,14 +319,14 @@ const Run = struct {
         if (from) |l| try self.touch(l);
     }
 
-    fn set(self: *Run, id: Id, k: Key, v: json.Value) base.Error!void {
+    fn set(self: *Run, id: Id, k: Key, v: Value) base.Error!void {
         const doc = self.doc;
         const w = doc.where(id) orelse return;
         if (!owns(w.list, k)) return error.Refused;
         var item = self.itemAt(w);
         const old = read(item, k);
         try self.give(.{ .set = .{ .id = id, .k = k, .v = old } });
-        if (if (old == .bool) old.bool == v.bool else old.float == json.number(v).?) return;
+        if (if (old == .bool) old.bool == v.bool else old.float == base.number(v).?) return;
         const line = if (w.list == .lines) id else if (w.list == .bpm) null else self.lineOf(w);
         write(&item, k, v);
         // its place in the list may depend on the key
@@ -360,37 +358,36 @@ const Run = struct {
     }
 
     // a meta key's value as an op carries it, its strings copied
-    fn metaValue(self: *Run, k: Key) Allocator.Error!json.Value {
+    fn metaValue(self: *Run, k: Key) Allocator.Error!Value {
         const meta = &self.doc.meta;
         return switch (k) {
             .level => .{ .string = meta.level },
             .difficulty => .{ .float = meta.difficulty },
             .bar => .{ .float = meta.bar },
-            .audio => if (meta.audio) |audio| map: {
-                const keys = try self.values.dupe([]const u8, &.{ "hash", "size", "type" });
-                const values = try self.values.dupe(json.Value, &.{ .{ .string = try self.keep(audio.hash) }, .{ .float = audio.size }, .{ .string = try self.keep(audio.type) } });
-                break :map .{ .map = .{ .keys = keys, .values = values } };
-            } else .nil,
-            inline .title, .composer, .charter, .illustrator, .cover => |key| if (@field(meta, @tagName(key))) |held| .{ .string = try self.keep(held) } else .nil,
+            .audio => if (meta.audio) |audio|
+                try base.object(self.values, &.{ "hash", "size", "type" }, &.{ .{ .string = try self.keep(audio.hash) }, .{ .float = audio.size }, .{ .string = try self.keep(audio.type) } })
+            else
+                .null,
+            inline .title, .composer, .charter, .illustrator, .cover => |key| if (@field(meta, @tagName(key))) |held| .{ .string = try self.keep(held) } else .null,
             else => unreachable,
         };
     }
 
     // v fits k
-    fn writeMeta(self: *Run, k: Key, v: json.Value) Allocator.Error!void {
+    fn writeMeta(self: *Run, k: Key, v: Value) Allocator.Error!void {
         const doc = self.doc;
         const gpa = doc.gpa;
         const meta = &doc.meta;
         switch (k) {
             .level => meta.level = level(v.string).?,
-            .difficulty => meta.difficulty = json.number(v).?,
-            .bar => meta.bar = json.number(v).?,
+            .difficulty => meta.difficulty = base.number(v).?,
+            .bar => meta.bar = base.number(v).?,
             .audio => {
                 var audio: ?doc_zig.Audio = null;
-                if (v == .map) {
-                    const hash = try gpa.dupe(u8, v.map.get("hash").string);
+                if (v == .object) {
+                    const hash = try gpa.dupe(u8, base.get(v, "hash").string);
                     errdefer gpa.free(hash);
-                    audio = .{ .hash = hash, .size = json.number(v.map.get("size")).?, .type = try gpa.dupe(u8, v.map.get("type").string) };
+                    audio = .{ .hash = hash, .size = base.number(base.get(v, "size")).?, .type = try gpa.dupe(u8, base.get(v, "type").string) };
                 }
                 if (meta.audio) |old| {
                     gpa.free(old.hash);
@@ -403,32 +400,32 @@ const Run = struct {
         }
     }
 
-    fn setMeta(self: *Run, k: Key, v: json.Value) Allocator.Error!void {
+    fn setMeta(self: *Run, k: Key, v: Value) Allocator.Error!void {
         try self.give(.{ .set = .{ .id = .meta, .k = k, .v = try self.metaValue(k) } });
         try self.writeMeta(k, v);
         try self.note(.{ .meta = k });
     }
 
-    fn setRoot(self: *Run, k: Key, v: json.Value) Allocator.Error!void {
+    fn setRoot(self: *Run, k: Key, v: Value) Allocator.Error!void {
         const doc = self.doc;
         const arena = self.values;
         switch (k) {
             .offset => {
                 try self.give(.{ .set = .{ .id = .root, .k = k, .v = .{ .float = doc.offset } } });
-                doc.offset = json.number(v).?;
+                doc.offset = base.number(v).?;
             },
             .blocks => {
                 // the parsed value points into the text it reads
-                const old: json.Value = if (doc.blocks) |text| json.parse(arena, try self.keep(text)) catch |err| switch (err) {
+                const old: Value = if (doc.blocks) |text| base.parse(arena, try self.keep(text)) catch |err| switch (err) {
                     error.Json => unreachable,
                     error.OutOfMemory => return error.OutOfMemory,
-                } else .nil;
+                } else .null;
                 try self.give(.{ .set = .{ .id = .root, .k = k, .v = old } });
                 var blocks: ?[]const u8 = null;
-                if (v == .list) {
+                if (v == .array) {
                     var out: Writer.Allocating = .init(doc.gpa);
                     errdefer out.deinit();
-                    project.value(&out.writer, v) catch return error.OutOfMemory;
+                    std.json.Stringify.value(v, .{}, &out.writer) catch return error.OutOfMemory;
                     blocks = try out.toOwnedSlice();
                 }
                 if (doc.blocks) |text| doc.gpa.free(text);
@@ -436,16 +433,16 @@ const Run = struct {
             },
             .meta => {
                 var keys: std.ArrayList([]const u8) = try .initCapacity(arena, META_KEYS.len);
-                var values: std.ArrayList(json.Value) = try .initCapacity(arena, META_KEYS.len);
+                var values: std.ArrayList(Value) = try .initCapacity(arena, META_KEYS.len);
                 inline for (META_KEYS) |key| {
                     const was = try self.metaValue(key);
-                    if (was != .nil) {
+                    if (was != .null) {
                         keys.appendAssumeCapacity(@tagName(key));
                         values.appendAssumeCapacity(was);
                     }
                 }
-                try self.give(.{ .set = .{ .id = .root, .k = k, .v = .{ .map = .{ .keys = keys.items, .values = values.items } } } });
-                inline for (META_KEYS) |key| try self.writeMeta(key, v.map.get(@tagName(key)));
+                try self.give(.{ .set = .{ .id = .root, .k = k, .v = try base.object(arena, keys.items, values.items) } });
+                inline for (META_KEYS) |key| try self.writeMeta(key, base.get(v, @tagName(key)));
             },
             else => unreachable,
         }
@@ -484,21 +481,21 @@ pub fn apply(doc: *Doc, values: Allocator, ops: []const Op, inv: *std.ArrayList(
 }
 
 // a set's value copied into the arena
-fn own(arena: Allocator, v: json.Value) Allocator.Error!json.Value {
+fn own(arena: Allocator, v: Value) Allocator.Error!Value {
     return switch (v) {
-        .nil, .bool, .int, .float => v,
+        .null, .bool, .integer, .float => v,
         .string => |text| .{ .string = try arena.dupe(u8, text) },
-        .list => |items| list: {
-            const out = try arena.alloc(json.Value, items.len);
-            for (items, out) |item, *slot| slot.* = try own(arena, item);
-            break :list .{ .list = out };
+        .number_string => |text| .{ .number_string = try arena.dupe(u8, text) },
+        .array => |list| list: {
+            const out = try arena.alloc(Value, list.items.len);
+            for (list.items, out) |item, *slot| slot.* = try own(arena, item);
+            break :list base.list(out);
         },
-        .map => |m| map: {
-            const keys = try arena.alloc([]const u8, m.keys.len);
-            const out = try arena.alloc(json.Value, m.values.len);
-            for (m.keys, keys) |key, *slot| slot.* = try arena.dupe(u8, key);
-            for (m.values, out) |item, *slot| slot.* = try own(arena, item);
-            break :map .{ .map = .{ .keys = keys, .values = out } };
+        .object => |m| map: {
+            var map: std.json.ObjectMap = .empty;
+            try map.ensureTotalCapacity(arena, m.count());
+            for (m.keys(), m.values()) |key, item| map.putAssumeCapacity(try arena.dupe(u8, key), try own(arena, item));
+            break :map .{ .object = map };
         },
     };
 }
@@ -515,64 +512,62 @@ pub fn copy(arena: Allocator, ops: []const Op) Allocator.Error![]Op {
 // what readOps calls malformed
 const Malformed = error{Malformed};
 
-fn number(v: json.Value) Malformed!f64 {
-    return json.number(v) orelse error.Malformed;
+fn number(v: Value) Malformed!f64 {
+    return base.number(v) orelse error.Malformed;
 }
 
-fn string(v: json.Value) Malformed![]const u8 {
+fn string(v: Value) Malformed![]const u8 {
     return if (v == .string) v.string else error.Malformed;
 }
 
-fn readItem(doc: *Doc, list: List, v: json.Value) (Malformed || Allocator.Error)!Item {
-    if (v != .map) return error.Malformed;
-    const m = v.map;
-    const id = try doc.intern(try string(m.get("id")));
+fn readItem(doc: *Doc, list: List, m: Value) (Malformed || Allocator.Error)!Item {
+    if (m != .object) return error.Malformed;
+    const id = try doc.intern(try string(base.get(m, "id")));
     return switch (list) {
-        .lines => .{ .line = .{ .id = id, .z = try number(m.get("z")) } },
-        .bpm => .{ .bpm = .{ .id = id, .beat = try number(m.get("beat")), .bpm = try number(m.get("bpm")) } },
+        .lines => .{ .line = .{ .id = id, .z = try number(base.get(m, "z")) } },
+        .bpm => .{ .bpm = .{ .id = id, .beat = try number(base.get(m, "beat")), .bpm = try number(base.get(m, "bpm")) } },
         .notes => note: {
-            const kind = try number(m.get("type"));
-            const above = m.get("above");
+            const kind = try number(base.get(m, "type"));
+            const above = base.get(m, "above");
             if (!noteType(kind) or above != .bool) return error.Malformed;
             break :note .{ .note = .{
                 .id = id,
                 .type = @trunc(kind),
-                .beat = try number(m.get("beat")),
-                .hold = try number(m.get("hold")),
-                .x = try number(m.get("x")),
+                .beat = try number(base.get(m, "beat")),
+                .hold = try number(base.get(m, "hold")),
+                .x = try number(base.get(m, "x")),
                 .above = above.bool,
-                .speed = try number(m.get("speed")),
+                .speed = try number(base.get(m, "speed")),
             } };
         },
         .x, .y, .rotate, .alpha, .speed => .{ .ev = .{
             .id = id,
-            .start = try number(m.get("start")),
-            .end = try number(m.get("end")),
-            .from = try number(m.get("from")),
-            .to = try number(m.get("to")),
-            .ease = try number(m.get("ease")),
+            .start = try number(base.get(m, "start")),
+            .end = try number(base.get(m, "end")),
+            .from = try number(base.get(m, "from")),
+            .to = try number(base.get(m, "to")),
+            .ease = try number(base.get(m, "ease")),
         } },
     };
 }
 
-fn readOp(doc: *Doc, v: json.Value) (Malformed || Allocator.Error)!Op {
-    if (v != .map) return error.Malformed;
-    const m = v.map;
-    const kind = try string(m.get("op"));
+fn readOp(doc: *Doc, m: Value) (Malformed || Allocator.Error)!Op {
+    if (m != .object) return error.Malformed;
+    const kind = try string(base.get(m, "op"));
     const op: Op = if (std.mem.eql(u8, kind, "put")) put: {
-        const list = std.meta.stringToEnum(List, try string(m.get("list"))) orelse return error.Malformed;
-        const in: ?Id = switch (m.get("in")) {
-            .nil => null,
+        const list = std.meta.stringToEnum(List, try string(base.get(m, "list"))) orelse return error.Malformed;
+        const in: ?Id = switch (base.get(m, "in")) {
+            .null => null,
             .string => |text| try doc.intern(text),
-            .bool, .int, .float, .list, .map => return error.Malformed,
+            else => return error.Malformed,
         };
-        break :put .{ .put = .{ .list = list, .in = in, .v = try readItem(doc, list, m.get("v")) } };
+        break :put .{ .put = .{ .list = list, .in = in, .v = try readItem(doc, list, base.get(m, "v")) } };
     } else if (std.mem.eql(u8, kind, "del"))
-        .{ .del = try doc.intern(try string(m.get("id"))) }
+        .{ .del = try doc.intern(try string(base.get(m, "id"))) }
     else if (std.mem.eql(u8, kind, "set")) .{ .set = .{
-        .id = try doc.intern(try string(m.get("id"))),
-        .k = std.meta.stringToEnum(Key, try string(m.get("k"))) orelse return error.Malformed,
-        .v = m.get("v"),
+        .id = try doc.intern(try string(base.get(m, "id"))),
+        .k = std.meta.stringToEnum(Key, try string(base.get(m, "k"))) orelse return error.Malformed,
+        .v = base.get(m, "v"),
     } } else return error.Malformed;
     return if (shape(op)) op else error.Malformed;
 }
@@ -580,13 +575,13 @@ fn readOp(doc: *Doc, v: json.Value) (Malformed || Allocator.Error)!Op {
 /// ops as the json the two hosts and the link exchange: a list of `{ op, list, in, id, k, v }`. ids are interned
 /// in the document, a malformed op refuses the whole text. values live in the arena and the text
 pub fn readOps(arena: std.mem.Allocator, doc: *Doc, text: []const u8, diag: *base.Diagnostic) base.Error![]Op {
-    const root = json.parse(arena, text) catch |err| switch (err) {
+    const root = base.parse(arena, text) catch |err| switch (err) {
         error.Json => return diag.refuse("malformed"),
         error.OutOfMemory => return error.OutOfMemory,
     };
-    if (root != .list) return diag.refuse("malformed");
-    const ops = try arena.alloc(Op, root.list.len);
-    for (root.list, ops) |item, *op| op.* = readOp(doc, item) catch |err| switch (err) {
+    if (root != .array) return diag.refuse("malformed");
+    const ops = try arena.alloc(Op, root.array.items.len);
+    for (root.array.items, ops) |item, *op| op.* = readOp(doc, item) catch |err| switch (err) {
         error.Malformed => return diag.refuse("malformed"),
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -595,12 +590,12 @@ pub fn readOps(arena: std.mem.Allocator, doc: *Doc, text: []const u8, diag: *bas
 
 fn field(w: *Writer, comptime key: []const u8, x: f64) Writer.Error!void {
     try w.writeAll("," ++ key ++ ":");
-    try fmt.shortest(w, x);
+    try base.writeNumber(w, x);
 }
 
 fn writeItem(doc: *const Doc, v: Item, w: *Writer) Writer.Error!void {
     try w.writeAll("{\"id\":");
-    try json.string(w, doc.text(idOf(v)));
+    try std.json.Stringify.encodeJsonString(doc.text(idOf(v)), .{}, w);
     switch (v) {
         .line => |o| try field(w, "\"z\"", o.z),
         .bpm => |o| {
@@ -634,24 +629,24 @@ pub fn writeOp(doc: *const Doc, op: Op, w: *Writer) Writer.Error!void {
             try w.writeAll(@tagName(p.list));
             if (p.in) |in| {
                 try w.writeAll("\",\"in\":");
-                try json.string(w, doc.text(in));
+                try std.json.Stringify.encodeJsonString(doc.text(in), .{}, w);
                 try w.writeAll(",\"v\":");
             } else try w.writeAll("\",\"v\":");
             try writeItem(doc, p.v, w);
         },
         .del => |id| {
             try w.writeAll("{\"op\":\"del\",\"id\":");
-            try json.string(w, doc.text(id));
+            try std.json.Stringify.encodeJsonString(doc.text(id), .{}, w);
         },
         .set => |s| {
             try w.writeAll("{\"op\":\"set\",\"id\":");
-            try json.string(w, doc.text(s.id));
+            try std.json.Stringify.encodeJsonString(doc.text(s.id), .{}, w);
             try w.writeAll(",\"k\":\"");
             try w.writeAll(@tagName(s.k));
             try w.writeByte('"');
-            if (s.v != .nil) {
+            if (s.v != .null) {
                 try w.writeAll(",\"v\":");
-                try project.value(w, s.v);
+                try std.json.Stringify.value(s.v, .{}, w);
             }
         },
     }

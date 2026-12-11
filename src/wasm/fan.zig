@@ -1,7 +1,6 @@
 //! fan for the site
 const std = @import("std");
 const base = @import("base");
-const json = base.json;
 const fan = @import("fan");
 const phc = @import("phc");
 const abi = @import("abi.zig");
@@ -26,19 +25,19 @@ fn read(_: *anyopaque, name: []const u8, _: std.mem.Allocator) ?[]const u8 {
 export fn coo_fan_convert(src_ptr: u32, src_len: u32, pkg_json_ptr: u32, pkg_json_len: u32) u32 {
     const arena = abi.arena();
     var diag: base.Diagnostic = .{};
-    const given = json.parse(arena, abi.input(pkg_json_ptr, pkg_json_len)) catch return abi.refuse("bad package json");
-    if (given != .map) return abi.refuse("bad package json");
-    const extra = given.map.get("extra");
+    const given = base.parse(arena, abi.input(pkg_json_ptr, pkg_json_len)) catch return abi.refuse("bad package json");
+    if (given != .object) return abi.refuse("bad package json");
+    const extra = base.get(given, "extra");
     // the wrapper's host answers, for the callbacks the package has: no context
     const files: fan.Files = .{
         .ctx = undefined,
-        .has = if (given.map.get("has") == .bool and given.map.get("has").bool) has else null,
-        .read = if (given.map.get("file") == .bool and given.map.get("file").bool) read else null,
+        .has = if (base.get(given, "has") == .bool and base.get(given, "has").bool) has else null,
+        .read = if (base.get(given, "file") == .bool and base.get(given, "file").bool) read else null,
     };
     const pkg: fan.Package = .{
-        .pec = given.map.get("pec") == .bool and given.map.get("pec").bool,
-        .offset = json.number(given.map.get("offset")),
-        .info = given.map.get("info"),
+        .pec = base.get(given, "pec") == .bool and base.get(given, "pec").bool,
+        .offset = base.number(base.get(given, "offset")),
+        .info = base.get(given, "info"),
         .extra = if (extra == .string) extra.string else null,
         .files = &files,
     };
@@ -60,7 +59,7 @@ fn writeNames(w: *std.Io.Writer, names: []const []const u8) std.Io.Writer.Error!
     try w.writeByte('[');
     for (names, 0..) |name, i| {
         if (i > 0) try w.writeByte(',');
-        try json.string(w, name);
+        try std.json.Stringify.encodeJsonString(name, .{}, w);
     }
     try w.writeByte(']');
 }

@@ -115,10 +115,9 @@ pub fn speedAt(speed: *SpeedTrack, t: f64) f64 {
     return speed.events[seek(Speed, speed.events, &speed.hint, t) orelse return 0].v;
 }
 
-const json = base.json;
 
-fn bit(v: json.Value) u64 {
-    return @bitCast(json.number(v).?);
+fn bit(v: std.json.Value) u64 {
+    return @bitCast(base.number(v).?);
 }
 
 // the old extras.lua's answers: each sample is [t, find from 1, inside, value], asked in
@@ -126,25 +125,25 @@ fn bit(v: json.Value) u64 {
 test "golden tracks in both orders" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const golden = try json.parse(arena.allocator(), @import("fixtures").golden);
-    const tracks = json.items(golden.map.get("tracks"));
+    const golden = try base.parse(arena.allocator(), @import("fixtures").golden);
+    const tracks = base.items(base.get(golden, "tracks"));
     try std.testing.expectEqual(3, tracks.len);
     for (tracks) |entry| {
-        const list = json.items(entry.map.get("segments"));
+        const list = base.items(base.get(entry, "segments"));
         const segments = try arena.allocator().alloc(Segment, list.len);
         for (segments, list) |*segment, from| {
-            const n = json.items(from);
-            segment.* = .{ .s = json.number(n[0]).?, .e = json.number(n[1]).?, .a = json.number(n[2]).?, .b = json.number(n[3]).? };
+            const n = base.items(from);
+            segment.* = .{ .s = base.number(n[0]).?, .e = base.number(n[1]).?, .a = base.number(n[2]).?, .b = base.number(n[3]).? };
         }
         var track: Track = .{ .segments = segments };
         for ([_][]const u8{ "samples", "shuffled" }) |order| {
-            const samples = json.items(entry.map.get(order));
+            const samples = base.items(base.get(entry, order));
             try std.testing.expectEqual(40, samples.len);
             for (samples) |sample| {
-                const n = json.items(sample);
-                const t = json.number(n[0]).?;
+                const n = base.items(sample);
+                const t = base.number(n[0]).?;
                 try std.testing.expectEqual(bit(n[1]), @as(u64, @bitCast(@as(f64, @floatFromInt(find(&track, t).? + 1)))));
-                try std.testing.expectEqual(json.number(n[2]).? == 1, during(&track, t) != null);
+                try std.testing.expectEqual(base.number(n[2]).? == 1, during(&track, t) != null);
                 try std.testing.expectEqual(bit(n[3]), @as(u64, @bitCast(value(&track, t).?)));
             }
         }

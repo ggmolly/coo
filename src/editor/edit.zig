@@ -5,8 +5,6 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const base = @import("base");
 const num = base.num;
-const json = base.json;
-const fmt = base.fmt;
 const easing = @import("ease");
 const js = @import("js.zig");
 const doc_zig = @import("doc.zig");
@@ -119,7 +117,7 @@ fn items(gpa: Allocator, doc: *const Doc, sel: []const Id) Allocator.Error!std.A
     return found;
 }
 
-fn value(x: anytype) json.Value {
+fn value(x: anytype) std.json.Value {
     return switch (@TypeOf(x)) {
         bool => .{ .bool = x },
         u8 => .{ .float = @floatFromInt(x) },
@@ -732,7 +730,7 @@ pub fn readClip(arena: Allocator, text: []const u8) Allocator.Error!?Clip {
 
 fn number(w: *Writer, comptime key: []const u8, x: f64) Writer.Error!void {
     try w.writeAll(key ++ ":");
-    try fmt.shortest(w, x);
+    try base.writeNumber(w, x);
 }
 
 /// edit.ts's clip as JSON.stringify writes it, without the ids of its notes and events
@@ -742,7 +740,7 @@ pub fn writeClip(clip: *const Clip, w: *Writer) Writer.Error!void {
     for (clip.items, 0..) |i, k| {
         if (k > 0) try w.writeByte(',');
         try w.print("{{\"list\":\"{s}\",\"line\":", .{@tagName(i.list)});
-        try json.string(w, i.line);
+        try std.json.Stringify.encodeJsonString(i.line, .{}, w);
         switch (i.v) {
             .note => |n| {
                 try number(w, ",\"v\":{\"type\"", @floatFromInt(n.type));

@@ -137,7 +137,7 @@ fn checked(comptime name: []const u8, comptime i: usize, arena: Allocator, given
         else => {},
     }
     switch (T) {
-        // lua_tolstring's text of a number: "%d", or "%.14g" with ".0" when it reads as an integer
+        // lua_tolstring's text of a number: "%d", or the float's shortest digits with ".0" when it reads as an integer
         []const u8 => {
             var text: std.Io.Writer.Allocating = .init(arena);
             const w = &text.writer;
@@ -146,9 +146,9 @@ fn checked(comptime name: []const u8, comptime i: usize, arena: Allocator, given
                     diag.refuse(comptime argument(i, TOO_LONG))
                 else
                     v,
-                .int => |v| base.fmt.int(w, v) catch return error.OutOfMemory,
+                .int => |v| w.print("{d}", .{v}) catch return error.OutOfMemory,
                 .float => |v| {
-                    base.fmt.g(w, v, 14) catch return error.OutOfMemory;
+                    w.print("{d}", .{v}) catch return error.OutOfMemory;
                     if (std.mem.findNone(u8, text.written(), "-0123456789") == null) w.writeAll(".0") catch return error.OutOfMemory;
                 },
                 .other => unreachable,

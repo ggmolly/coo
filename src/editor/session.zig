@@ -3,7 +3,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const base = @import("base");
-const json = base.json;
 const doc_zig = @import("doc.zig");
 const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
@@ -361,27 +360,26 @@ const Mirror = struct {
 
 fn written(arena: Allocator, doc: *const Doc) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    try @import("json.zig").write(doc, &out.writer);
+    try doc_zig.write(doc, &out.writer);
     return out.written();
 }
 
 test "the steps give the lua's document, undoing them all the first, and the change log follows each" {
     const gpa = std.testing.allocator;
     const fixtures = @import("fixtures");
-    const project = @import("json.zig");
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
     const arena = state.allocator();
     var diag: base.Diagnostic = .{};
-    var s: Session = .init(gpa, try project.parse(gpa, fixtures.altale, &diag));
+    var s: Session = .init(gpa, try doc_zig.parse(gpa, fixtures.altale, &diag));
     defer s.deinit();
     const first = try written(arena, &s.doc);
     var mirror: Mirror = try .of(arena, &s.doc);
 
-    const root = try json.parse(arena, fixtures.steps);
-    for (json.items(root.map.get("steps"))) |step| {
-        const name = step.map.get("do").string;
-        const text = step.map.get("ops");
+    const root = try base.parse(arena, fixtures.steps);
+    for (base.items(base.get(root, "steps"))) |step| {
+        const name = base.get(step, "do").string;
+        const text = base.get(step, "ops");
         const ops = if (text == .string) try apply_zig.readOps(arena, &s.doc, text.string, &diag) else &.{};
         if (std.mem.eql(u8, name, "preview")) {
             try s.preview(ops);
@@ -398,13 +396,13 @@ test "the steps give the lua's document, undoing them all the first, and the cha
         } else {
             try std.testing.expectEqualStrings("select", name);
             var ids: std.ArrayList(Id) = .empty;
-            for (json.items(step.map.get("ids"))) |id| try ids.append(arena, try s.doc.intern(id.string));
-            const line = step.map.get("line");
+            for (base.items(base.get(step, "ids"))) |id| try ids.append(arena, try s.doc.intern(id.string));
+            const line = base.get(step, "line");
             try s.select(ids.items, if (line == .string) try s.doc.intern(line.string) else null);
         }
         try mirror.replay(arena, &s.doc, s.changes());
     }
-    var final = try project.parse(gpa, root.map.get("final").string, &diag);
+    var final = try doc_zig.parse(gpa, base.get(root, "final").string, &diag);
     defer final.deinit();
     try std.testing.expectEqualStrings(try written(arena, &final), try written(arena, &s.doc));
 

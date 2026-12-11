@@ -3,7 +3,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const json = base.json;
 const phc = @import("phc");
 const replay = @import("replay");
 const rules = @import("rules");
@@ -197,20 +196,16 @@ fn byRealTime(notes: []const Note, a: u32, b: u32) i32 {
 }
 
 // the extras the judge reads: the play area's aspect and the notes' reach
-fn extrasOf(arena: Allocator, chart: *const phc.Chart) Allocator.Error!json.Value {
-    const text = chart.extras orelse return .nil;
-    return json.parse(arena, text) catch |err| switch (err) {
+fn extrasOf(arena: Allocator, chart: *const phc.Chart) Allocator.Error!std.json.Value {
+    const text = chart.extras orelse return .null;
+    return base.parse(arena, text) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.Json => .nil,
+        error.Json => .null,
     };
 }
 
-fn field(v: json.Value, key: []const u8) json.Value {
-    return if (v == .map) v.map.get(key) else .nil;
-}
-
-fn listOf(v: json.Value) []const json.Value {
-    return if (v == .list) v.list else &.{};
+fn listOf(v: std.json.Value) []const std.json.Value {
+    return if (v == .array) v.array.items else &.{};
 }
 
 /// a chart's block areas, from the tail phc keeps of it. what is not a list of objects reads as none
@@ -218,11 +213,11 @@ fn areasOf(arena: Allocator, temp: Allocator, chart: *const phc.Chart, mirror: b
     const tail = chart.blocks orelse return &.{};
     if (tail.len == 0) return &.{};
     const text = try std.mem.concat(temp, u8, &.{ "{", tail[1..] });
-    const tree = json.parse(temp, text) catch |err| switch (err) {
+    const tree = base.parse(temp, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Json => return &.{},
     };
-    const list = listOf(field(tree, "blockAreaList"));
+    const list = listOf(base.get(tree, "blockAreaList"));
     const areas = try arena.alloc(blocks.Block, list.len);
     for (list, areas) |value, *b| {
         b.* = try blocks.parse(arena, value, true);
@@ -291,7 +286,7 @@ pub const Judge = struct {
         const aspect = f(screen.width / screen.height);
         // lines and notes are laid out in the chart's play area when it's narrower than the screen (extras.lua's
         // phigrospp.box, the same sums), touches on the whole screen
-        const box = json.number(field(extras, "aspect"));
+        const box = base.number(base.get(extras, "aspect"));
         const width = if (box) |b|
             (if (b < screen.width / screen.height and b < @as(f64, 16) / 9) @floor(screen.height * b + 0.5) else screen.width)
         else
@@ -364,14 +359,14 @@ pub const Judge = struct {
                 try temp.alloc(?f64, rawLine.above.len),
             };
             for (reach) |side| @memset(side, null);
-            const lineExtras = listOf(field(extras, "lines"));
-            if (i < lineExtras.len) for (listOf(field(lineExtras[i], "looks"))) |look| {
-                const above = json.number(field(look, "above")) orelse continue;
-                const place = json.number(field(look, "i")) orelse continue;
+            const lineExtras = listOf(base.get(extras, "lines"));
+            if (i < lineExtras.len) for (listOf(base.get(lineExtras[i], "looks"))) |look| {
+                const above = base.number(base.get(look, "above")) orelse continue;
+                const place = base.number(base.get(look, "i")) orelse continue;
                 if (above != 0 and above != 1) continue;
                 const side = reach[@as(usize, @trunc(above))];
                 if (!(place >= 0 and place < @as(f64, @floatFromInt(side.len)) and @floor(place) == place)) continue;
-                side[@as(usize, @trunc(place))] = json.number(field(look, "reach"));
+                side[@as(usize, @trunc(place))] = base.number(base.get(look, "reach"));
             };
 
             for ([2][]const phc.Note{ rawLine.above, rawLine.below }, [2]bool{ false, true }) |list, below| {
@@ -954,7 +949,7 @@ pub fn timingAccuracy(hits: []const Hit, mods: u32) ?f64 {
     return (sum / timed) * 100;
 }
 
-fn bitsOf(v: json.Value) !f64 {
+fn bitsOf(v: std.json.Value) !f64 {
     return @bitCast(try std.fmt.parseInt(u64, v.string, 16));
 }
 
@@ -962,29 +957,29 @@ fn expectSame(want: f64, got: f64) !void {
     try std.testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(got)));
 }
 
-fn expectGolden(golden: json.Map, judging: *const Judge, mods: u32) !void {
+fn expectGolden(golden: std.json.Value, judging: *const Judge, mods: u32) !void {
     const result = judging.result();
     const tally = [8]f64{ result.score, result.maxcombo, result.perfect, result.good, result.bad, result.miss, result.early, result.late };
-    for (golden.get("tally").list, tally) |want, got| try expectSame(try bitsOf(want), got);
-    const timing = golden.get("timing");
-    if (timing == .nil) try std.testing.expectEqual(null, timingAccuracy(result.hits, mods)) else try expectSame(try bitsOf(timing), timingAccuracy(result.hits, mods).?);
-    const hits = golden.get("hits").list;
+    for (base.get(golden, "tally").array.items, tally) |want, got| try expectSame(try bitsOf(want), got);
+    const timing = base.get(golden, "timing");
+    if (timing == .null) try std.testing.expectEqual(null, timingAccuracy(result.hits, mods)) else try expectSame(try bitsOf(timing), timingAccuracy(result.hits, mods).?);
+    const hits = base.get(golden, "hits").array.items;
     try std.testing.expectEqual(hits.len, result.hits.len);
     for (hits, result.hits) |want, got| {
-        const v = want.list;
-        try std.testing.expectEqual(v[0].int, got.line);
-        try std.testing.expectEqual(v[1].int == 1, got.below);
-        try std.testing.expectEqual(v[2].int, got.index);
-        try std.testing.expectEqual(v[3].int, got.judgement);
+        const v = want.array.items;
+        try std.testing.expectEqual(v[0].integer, got.line);
+        try std.testing.expectEqual(v[1].integer == 1, got.below);
+        try std.testing.expectEqual(v[2].integer, got.index);
+        try std.testing.expectEqual(v[3].integer, got.judgement);
         try expectSame(try bitsOf(v[4]), got.t);
-        try std.testing.expectEqual(v[5] != .nil, got.hasHit);
+        try std.testing.expectEqual(v[5] != .null, got.hasHit);
         if (got.hasHit) try expectSame(try bitsOf(v[5]), got.hit);
-        try std.testing.expectEqual(v[6] != .nil, got.hasOffset);
+        try std.testing.expectEqual(v[6] != .null, got.hasOffset);
         if (got.hasOffset) try expectSame(try bitsOf(v[6]), got.offset);
     }
-    const timeline = golden.get("timeline").list;
+    const timeline = base.get(golden, "timeline").array.items;
     try std.testing.expectEqual(timeline.len, result.timeline.len);
-    for (timeline, result.timeline) |want, got| for (want.list, got) |w, g| try expectSame(try bitsOf(w), g);
+    for (timeline, result.timeline) |want, got| for (want.array.items, got) |w, g| try expectSame(try bitsOf(w), g);
 }
 
 test "each golden judged whole and in chunks of 30 frames" {
@@ -994,20 +989,20 @@ test "each golden judged whole and in chunks of 30 frames" {
     defer arena.deinit();
     const temp = arena.allocator();
     for ([_][]const u8{ fixtures.plain, fixtures.mods, fixtures.challenge, fixtures.blocks }) |text| {
-        const golden = (try json.parse(temp, text)).map;
-        const plain = std.mem.eql(u8, golden.get("files").string, "plain");
+        const golden = (try base.parse(temp, text));
+        const plain = std.mem.eql(u8, base.get(golden, "files").string, "plain");
         var diag: base.Diagnostic = .{};
         const chart = try phc.decode(temp, if (plain) fixtures.plain_phc else fixtures.blocks_phc, &diag);
         const play = try replay.decode(temp, if (plain) fixtures.plain_pigeon else fixtures.blocks_pigeon, &diag);
-        const s = golden.get("screen").map;
+        const s = base.get(golden, "screen");
         const screen: Screen = .{
-            .mods = @intCast(s.get("mods").int),
-            .seed = @intCast(s.get("seed").int),
-            .mirror = s.get("mirror").int == 1,
-            .challenge = @intCast(s.get("challenge").int),
-            .width = @floatFromInt(s.get("width").int),
-            .height = @floatFromInt(s.get("height").int),
-            .dpi = try bitsOf(s.get("dpi")),
+            .mods = @intCast(base.get(s, "mods").integer),
+            .seed = @intCast(base.get(s, "seed").integer),
+            .mirror = base.get(s, "mirror").integer == 1,
+            .challenge = @intCast(base.get(s, "challenge").integer),
+            .width = @floatFromInt(base.get(s, "width").integer),
+            .height = @floatFromInt(base.get(s, "height").integer),
+            .dpi = try bitsOf(base.get(s, "dpi")),
         };
         var whole: Judge = try .init(gpa, &chart, screen);
         defer whole.deinit();

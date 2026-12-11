@@ -1,8 +1,7 @@
 //! rpe.lua's notes: their official values, how one looks when it isn't the default, and their text
 const std = @import("std");
 const base = @import("base");
-const json = base.json;
-const Value = json.Value;
+const Value = std.json.Value;
 const phc = @import("phc");
 const clock = @import("clock.zig");
 const bake = @import("bake.zig");
@@ -11,8 +10,8 @@ const write = @import("write.zig");
 const Ctx = clock.Ctx;
 const Error = clock.Error;
 const Out = write.Out;
-const Text = write.Text;
-const get = clock.get;
+const Fit = write.Fit;
+const get = base.get;
 const idx = clock.idx;
 const truthy = clock.truthy;
 
@@ -57,36 +56,28 @@ pub fn fakes(out: *Out, notes: []Note, seen: *Out) Error!void {
         try out.s(",\"time\":");
         try out.int(n.time);
         try out.s(",\"positionX\":");
-        try out.g9(n.x);
+        try out.num(n.x);
         try out.s(",\"holdTime\":");
         try out.int(n.hold);
         try out.s(",\"speed\":");
-        try out.g9(n.rate);
+        try out.num(n.rate);
         try out.s(",\"floorPosition\":");
-        try out.g9(n.from);
+        try out.num(n.from);
         try out.s(seen.a.written()[n.look[0]..n.look[1]]);
         try out.s("}");
     }
 }
 
 /// the real notes, sorted by texts(), as the chart's: NOTE of rpe.lua read back as tophc reads it
-pub fn emit(t: *Text, notes: []const Note) Error![]phc.Note {
+pub fn emit(t: *Fit, notes: []const Note) Error![]phc.Note {
     const out = try t.cx.arena.alloc(phc.Note, notes.len);
-    for (notes, out, 0..) |n, *q, i| {
-        if (i > 0) t.lit(",");
-        t.lit("{\"type\":");
+    for (notes, out) |n, *q| {
         q.type = @intCast(t.int(n.kind));
-        t.lit(",\"time\":");
         q.time = t.int(n.time);
-        t.lit(",\"positionX\":");
         q.pos = t.float(n.x);
-        t.lit(",\"holdTime\":");
         q.hold = t.whole(n.hold);
-        t.lit(",\"speed\":");
         q.speed = t.float(n.rate);
-        t.lit(",\"floorPosition\":");
         q.fp = t.float(n.from);
-        t.lit("}");
     }
     return out;
 }
@@ -101,24 +92,24 @@ fn other(x: Value, v: f64) bool {
 pub fn look(cx: Ctx, o: *Out, n: Value, sec: f64, fake: bool, has: bake.Has) Error!void {
     // `<` and math.max compare: a number only
     const alpha = get(n, "alpha");
-    if (truthy(alpha) and (json.number(alpha) orelse return cx.malformed()) < 255) {
+    if (truthy(alpha) and (base.number(alpha) orelse return cx.malformed()) < 255) {
         try o.s(",\"alpha\":");
-        try o.g9(base.num.max(0, json.number(alpha).?) / 255);
+        try o.num(base.num.max(0, base.number(alpha).?) / 255);
     }
     const size = get(n, "size");
     if (other(size, 1)) {
         try o.s(",\"size\":");
-        try o.g9(try cx.num(size));
+        try o.num(try cx.num(size));
     }
     const visible = get(n, "visibleTime");
-    if (truthy(visible) and (json.number(visible) orelse return cx.malformed()) < sec) {
+    if (truthy(visible) and (base.number(visible) orelse return cx.malformed()) < sec) {
         try o.s(",\"visibleTime\":");
-        try o.g9(try cx.num(visible));
+        try o.num(try cx.num(visible));
     }
     const yOffset = get(n, "yOffset");
     if (other(yOffset, 0)) {
         try o.s(",\"yOffset\":");
-        try o.g9(try cx.num(yOffset) * try cx.num(get(n, "speed")) / 540);
+        try o.num(try cx.num(yOffset) * try cx.num(get(n, "speed")) / 540);
     }
     const tint = get(n, "tint");
     if (truthy(tint) and (!clock.is(try clock.index(cx, tint, 1), 255) or !clock.is(idx(tint, 2), 255) or !clock.is(idx(tint, 3), 255))) {
@@ -134,7 +125,7 @@ pub fn look(cx: Ctx, o: *Out, n: Value, sec: f64, fake: bool, has: bake.Has) Err
     const reach = get(n, "judgeArea");
     if (other(reach, 1)) {
         try o.s(",\"reach\":");
-        try o.g9(try cx.num(reach));
+        try o.num(try cx.num(reach));
     }
     const hitsound = get(n, "hitsound");
     if (!truthy(hitsound)) return;
@@ -145,7 +136,7 @@ pub fn look(cx: Ctx, o: *Out, n: Value, sec: f64, fake: bool, has: bake.Has) Err
     if (sound == null and has.has(hitsound)) sound = hitsound;
     const s = sound orelse return;
     if (s != .string) return cx.malformed();
-    const kind = json.number(get(n, "type"));
+    const kind = base.number(get(n, "type"));
     if (kind) |k| if (k >= 1 and k <= 4 and k == @floor(k)) {
         if (std.mem.eql(u8, s.string, OWN[@intFromFloat(k - 1)])) return;
     };
@@ -158,7 +149,7 @@ pub fn note(cx: Ctx, n: Value, k: usize, clk: clock.Clock, tick: f64, sp: []cons
     // round() gives lua integers, so the hold's length wraps as the lua's does
     const t0 = clock.round(try clk.sec(get(n, "startTime"), cx.diag) / tick);
     const t1 = clock.round(try clk.sec(get(n, "endTime"), cx.diag) / tick);
-    const type_ = json.number(get(n, "type"));
+    const type_ = base.number(get(n, "type"));
     const kind: ?u8 = if (type_) |x| (if (x >= 1 and x <= 4 and x == @floor(x)) TYPES[@intFromFloat(x - 1)] else null) else null;
     const from = bake.floor(sp, clock.float(t0) * tick);
     const hold: clock.Number = if (kind == 3) clock.sub(t1, t0) else .{ .int = 0 };

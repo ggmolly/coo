@@ -4,8 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const base = @import("base");
-const json = base.json;
-const fmt = base.fmt;
+const Value = std.json.Value;
 const phc = @import("phc");
 const editor = @import("editor");
 const edit = editor.edit;
@@ -116,7 +115,7 @@ fn writeChanges(doc: *const Doc, changes: []const editor.Change, w: *Writer) Wri
             .insert => |p| {
                 try place(w, "i", p.at);
                 try w.writeByte(',');
-                try json.string(w, doc.text(p.id));
+                try std.json.Stringify.encodeJsonString(doc.text(p.id), .{}, w);
                 try w.writeByte(',');
                 try final(w, doc, p.id);
             },
@@ -130,7 +129,7 @@ fn writeChanges(doc: *const Doc, changes: []const editor.Change, w: *Writer) Wri
             .root => |k| switch (k) {
                 .offset => {
                     try w.writeAll("[\"o\",");
-                    try fmt.shortest(w, doc.offset);
+                    try base.writeNumber(w, doc.offset);
                 },
                 .blocks => try w.print("[\"b\",{s}", .{doc.blocks orelse "null"}),
                 else => try writeMeta(w, &doc.meta),
@@ -166,34 +165,34 @@ fn writeMeta(w: *Writer, meta: *const editor.Meta) Writer.Error!void {
     inline for (.{ "title", "composer", "charter", "illustrator" }) |key| {
         if (@field(meta, key)) |held| {
             try w.writeAll("\"" ++ key ++ "\":");
-            try json.string(w, held);
+            try std.json.Stringify.encodeJsonString(held, .{}, w);
             try w.writeByte(',');
         }
     }
     try w.writeAll("\"level\":");
-    try json.string(w, meta.level);
+    try std.json.Stringify.encodeJsonString(meta.level, .{}, w);
     try w.writeAll(",\"difficulty\":");
-    try fmt.shortest(w, meta.difficulty);
+    try base.writeNumber(w, meta.difficulty);
     try w.writeAll(",\"bar\":");
-    try fmt.shortest(w, meta.bar);
+    try base.writeNumber(w, meta.bar);
     if (meta.audio) |audio| {
         try w.writeAll(",\"audio\":{\"hash\":");
-        try json.string(w, audio.hash);
+        try std.json.Stringify.encodeJsonString(audio.hash, .{}, w);
         try w.writeAll(",\"size\":");
-        try fmt.shortest(w, audio.size);
+        try base.writeNumber(w, audio.size);
         try w.writeAll(",\"type\":");
-        try json.string(w, audio.type);
+        try std.json.Stringify.encodeJsonString(audio.type, .{}, w);
         try w.writeByte('}');
     }
     if (meta.cover) |cover| {
         try w.writeAll(",\"cover\":");
-        try json.string(w, cover);
+        try std.json.Stringify.encodeJsonString(cover, .{}, w);
     }
     try w.writeByte('}');
 }
 
 fn quote(text: []const u8, w: *Writer) Writer.Error!void {
-    return json.string(w, text);
+    return std.json.Stringify.encodeJsonString(text, .{}, w);
 }
 
 /// ops json applied to the document in place. slot 0: the inverse ops, slot 1: the change log. returns 1 refused
@@ -250,7 +249,7 @@ export fn coo_editor_session_call(handle: u32, what: u32, ptr: u32, len: u32) u3
         .preview, .commit_ops, .remote => editor.readOps(arena, &s.doc, input, &diag) catch |err| return abi.fail(err, &diag),
         else => &.{},
     };
-    const line: ?Id = if (call != .select or input.len == 0) null else switch (json.parse(arena, input) catch return abi.refuse("malformed")) {
+    const line: ?Id = if (call != .select or input.len == 0) null else switch (base.parse(arena, input) catch return abi.refuse("malformed")) {
         .string => |text| s.doc.intern(text) catch return abi.refuse("out of memory"),
         else => return abi.refuse("malformed"),
     };
@@ -350,18 +349,18 @@ export fn coo_editor_cut(ptr: u32, len: u32) u32 {
 // the arguments of coo_editor_call, a json list
 const Args = struct {
     doc: ?*Doc,
-    list: []const json.Value,
+    list: []const Value,
 
-    fn at(self: Args, i: usize) json.Value {
-        return if (i < self.list.len) self.list[i] else .nil;
+    fn at(self: Args, i: usize) Value {
+        return if (i < self.list.len) self.list[i] else .null;
     }
 
     fn num(self: Args, i: usize) Malformed!f64 {
-        return json.number(self.at(i)) orelse error.Malformed;
+        return base.number(self.at(i)) orelse error.Malformed;
     }
 
     fn optNum(self: Args, i: usize) Malformed!?f64 {
-        return if (self.at(i) == .nil) null else try self.num(i);
+        return if (self.at(i) == .null) null else try self.num(i);
     }
 
     fn int(self: Args, comptime T: type, i: usize) Malformed!T {
@@ -384,23 +383,22 @@ const Args = struct {
     }
 
     fn optId(self: Args, i: usize) (Malformed || Allocator.Error)!?Id {
-        return if (self.at(i) == .nil) null else try self.id(i);
+        return if (self.at(i) == .null) null else try self.id(i);
     }
 
     fn sel(self: Args, i: usize) (Malformed || Allocator.Error)![]Id {
         const v = self.at(i);
-        if (v != .list) return error.Malformed;
-        const out = try abi.arena().alloc(Id, v.list.len);
-        for (v.list, out) |item, *o| o.* = try self.doc.?.intern(if (item == .string) item.string else return error.Malformed);
+        if (v != .array) return error.Malformed;
+        const out = try abi.arena().alloc(Id, v.array.items.len);
+        for (v.array.items, out) |item, *o| o.* = try self.doc.?.intern(if (item == .string) item.string else return error.Malformed);
         return out;
     }
 
     fn have(self: Args, i: usize) Malformed!link.Have {
         const v = self.at(i);
-        if (v != .map) return error.Malformed;
-        const m = v.map;
-        const of: Args = .{ .doc = null, .list = &.{ m.get("id"), m.get("name"), m.get("edited"), m.get("count"), m.get("n"), m.get("ahead") } };
-        const dirty = m.get("dirty");
+        if (v != .object) return error.Malformed;
+        const of: Args = .{ .doc = null, .list = &.{ base.get(v, "id"), base.get(v, "name"), base.get(v, "edited"), base.get(v, "count"), base.get(v, "n"), base.get(v, "ahead") } };
+        const dirty = base.get(v, "dirty");
         if (dirty != .bool) return error.Malformed;
         return .{
             .id = try of.text(0),
@@ -452,7 +450,7 @@ fn writeIds(w: *Writer, doc: *const Doc, list: []const Id) Writer.Error!void {
     try w.writeByte('[');
     for (list, 0..) |id, i| {
         if (i > 0) try w.writeByte(',');
-        try json.string(w, doc.text(id));
+        try std.json.Stringify.encodeJsonString(doc.text(id), .{}, w);
     }
     try w.writeByte(']');
 }
@@ -464,13 +462,13 @@ fn writeIssues(w: *Writer, doc: *const Doc, issues: []const editor.Issue) Writer
         try w.print("{{\"kind\":\"{s}\"", .{@tagName(issue.kind)});
         if (issue.line) |line| {
             try w.writeAll(",\"line\":");
-            try json.string(w, doc.text(line));
+            try std.json.Stringify.encodeJsonString(doc.text(line), .{}, w);
         }
         try w.writeAll(",\"ids\":");
         try writeIds(w, doc, issue.ids);
         if (issue.tick) |tick| {
             try w.writeAll(",\"tick\":");
-            try fmt.shortest(w, tick);
+            try base.writeNumber(w, tick);
         }
         try w.writeByte('}');
     }
@@ -483,11 +481,11 @@ export fn coo_editor_call(doc: u32, name_ptr: u32, name_len: u32, ptr: u32, len:
     const arena = abi.arena();
     var diag = refusal();
     const name = std.meta.stringToEnum(Name, abi.input(name_ptr, name_len)) orelse return abi.refuse("malformed");
-    const tree = json.parse(arena, abi.input(ptr, len)) catch return abi.refuse("malformed");
-    if (tree != .list) return abi.refuse("malformed");
+    const tree = base.parse(arena, abi.input(ptr, len)) catch return abi.refuse("malformed");
+    if (tree != .array) return abi.refuse("malformed");
     var first: Writer.Allocating = .init(arena);
     var second: Writer.Allocating = .init(arena);
-    dispatch(.{ .doc = if (doc == 0) null else abi.at(Doc, doc), .list = tree.list }, name, &first.writer, &second.writer, &diag) catch |err| return switch (err) {
+    dispatch(.{ .doc = if (doc == 0) null else abi.at(Doc, doc), .list = tree.array.items }, name, &first.writer, &second.writer, &diag) catch |err| return switch (err) {
         error.Malformed => abi.refuse("malformed"),
         error.Refused => abi.fail(error.Refused, &diag),
         error.OutOfMemory, error.WriteFailed => abi.refuse("out of memory"),
@@ -502,7 +500,7 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
     switch (name) {
         .newId => {
             var buf: [16]u8 = undefined;
-            return json.string(w, ids().next(&buf));
+            return std.json.Stringify.encodeJsonString(ids().next(&buf), .{}, w);
         },
         .readClip => {
             const clip = try edit.readClip(abi.arena(), try a.text(0)) orelse return w.writeAll("null");
@@ -532,8 +530,8 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
         .newId, .readClip, .outcome => unreachable,
         .placeNote => {
             const at = a.at(1);
-            if (at != .map) return error.Malformed;
-            const of: Args = .{ .doc = doc, .list = &.{ at.map.get("type"), at.map.get("beat"), at.map.get("x"), at.map.get("above"), at.map.get("hold"), at.map.get("id") } };
+            if (at != .object) return error.Malformed;
+            const of: Args = .{ .doc = doc, .list = &.{ base.get(at, "type"), base.get(at, "beat"), base.get(at, "x"), base.get(at, "above"), base.get(at, "hold"), base.get(at, "id") } };
             if (of.at(3) != .bool) return error.Malformed;
             try edit.placeNote(doc, made_ids, try a.id(0), .{
                 .type = try of.int(u8, 0),
@@ -560,8 +558,8 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
         },
         .setValueAt => {
             const v = a.at(2);
-            if (v != .list or v.list.len != 5) return error.Malformed;
-            const of: Args = .{ .doc = doc, .list = v.list };
+            if (v != .array or v.array.items.len != 5) return error.Malformed;
+            const of: Args = .{ .doc = doc, .list = v.array.items };
             var values: [5]?f64 = undefined;
             for (&values, 0..) |*value, i| value.* = try of.optNum(i);
             try edit.setValueAt(doc, made_ids, try a.id(0), try a.num(1), values, &out);
@@ -573,10 +571,10 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
             try extra.writeByte('[');
             for (clip.items, 0..) |item, i| {
                 if (i > 0) try extra.writeByte(',');
-                try json.string(extra, doc.text(switch (item.v) {
+                try std.json.Stringify.encodeJsonString(doc.text(switch (item.v) {
                     inline .note, .ev => |o| o.id,
                     .line, .bpm => unreachable,
-                }));
+                }), .{}, extra);
             }
             return extra.writeByte(']');
         },
@@ -588,7 +586,7 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
         .selectAll => return writeIds(w, doc, try edit.selectAll(arena, doc, try a.id(0))),
         .addLine => {
             const id = try edit.addLine(doc, made_ids, &out);
-            try json.string(extra, doc.text(id));
+            try std.json.Stringify.encodeJsonString(doc.text(id), .{}, extra);
         },
         .reorder => {
             // as rest[index] in js: an index no list holds (negative, fractional) names no neighbour
@@ -604,7 +602,7 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
         .setOffset => try edit.setOffset(doc, made_ids, try a.num(0), &out),
         .baseBpm => {
             if (doc.bpm.items.len == 0) return error.Malformed;
-            return fmt.shortest(w, editor.baseBpm(try editor.tempo(arena, doc.bpm.items), doc));
+            return base.writeNumber(w, editor.baseBpm(try editor.tempo(arena, doc.bpm.items), doc));
         },
         .snapshot => return editor.writeOps(doc, try editor.snapshot(arena, doc), w),
         .verify => return writeIssues(w, doc, try editor.verify(arena, doc, try a.optNum(0), diag)),

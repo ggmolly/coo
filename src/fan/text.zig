@@ -1,8 +1,7 @@
 //! rpe.lua's text, GIF and control lists of a line
 const std = @import("std");
 const base = @import("base");
-const json = base.json;
-const Value = json.Value;
+const Value = std.json.Value;
 const clock = @import("clock.zig");
 const curves = @import("curves.zig");
 const bake = @import("bake.zig");
@@ -15,7 +14,7 @@ const Out = write.Out;
 const Key = curves.Key;
 const Channel = curves.Channel;
 const LINEAR = curves.LINEAR;
-const get = clock.get;
+const get = base.get;
 const max = base.num.max;
 const min = base.num.min;
 
@@ -83,6 +82,21 @@ pub const Typing = struct {
     }
 };
 
+/// x as %.{digits}f writes it. std rounds x's shortest digits, C x itself: they differ when those end one digit
+/// past the cut with a 5, x then being that midpoint (rounded to even), above or below
+fn fixed(w: *std.Io.Writer, x: f64, comptime digits: u8) std.Io.Writer.Error!void {
+    var buf: [400]u8 = undefined;
+    const short = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable;
+    const dot = std.mem.findScalar(u8, short, '.') orelse short.len;
+    if (short.len == dot + digits + 2 and short[short.len - 1] == '5') {
+        const mid = std.fmt.parseFloat(f128, short) catch unreachable;
+        const exact: f128 = x;
+        const kept = short[0 .. if (digits == 0) dot else short.len - 1];
+        if (@abs(exact) < @abs(mid) or (exact == mid and (kept[kept.len - 1] - '0') % 2 == 0)) return w.writeAll(kept);
+    }
+    return w.print("{d:." ++ std.fmt.comptimePrint("{d}", .{digits}) ++ "}", .{x});
+}
+
 /// the text between x and y at p (0 to 1) as Phira writes it: numbers marked %P% count, a text grows from or
 /// shrinks to its start, anything else stays x. what it gives lives until the next call
 pub fn typed(cx: Ctx, w: *Typing, x0: []const u8, y0: []const u8, p0: f64) Error![]const u8 {
@@ -96,7 +110,8 @@ pub fn typed(cx: Ctx, w: *Typing, x0: []const u8, y0: []const u8, p0: f64) Error
         const b = base.num.tonumber(ny) orelse clock.Number{ .int = 0 };
         const whole = (a == .int or base.num.fmod(a.float, 1) == 0) and (b == .int or base.num.fmod(b.float, 1) == 0);
         w.number.cut(0);
-        try w.number.fixed(clock.float(a) + p * clock.float(clock.sub(b, a)), if (whole) 0 else 3);
+        const v = clock.float(a) + p * clock.float(clock.sub(b, a));
+        (if (whole) fixed(&w.number.a.writer, v, 0) else fixed(&w.number.a.writer, v, 3)) catch return error.OutOfMemory;
         return w.number.since(0);
     }
     p = min(1, max(0, p));
@@ -116,9 +131,9 @@ pub fn typed(cx: Ctx, w: *Typing, x0: []const u8, y0: []const u8, p0: f64) Error
 
 fn same(a: Value, b: Value) bool {
     if (a == .string and b == .string) return std.mem.eql(u8, a.string, b.string);
-    const x, const y = .{ json.number(a), json.number(b) };
+    const x, const y = .{ base.number(a), base.number(b) };
     if (x != null and y != null) return x.? == y.?;
-    return @backingInt(a) == @backingInt(b) and (a == .nil or a == .bool and a.bool == b.bool);
+    return @backingInt(a) == @backingInt(b) and (a == .null or a == .bool and a.bool == b.bool);
 }
 
 /// text events as the steps of what the line says, keyed as the others ("" before the first), one a tick at most
@@ -159,7 +174,7 @@ pub fn says(cx: Ctx, o: *Out, events: []const Value, clk: Clock, tick: f64, all:
             if (!std.mem.eql(u8, said, last.items)) {
                 try o.comma(from);
                 try o.s("{\"time\":");
-                try o.g9(t / tick);
+                try o.num(t / tick);
                 try o.s(",\"text\":");
                 try o.quote(said);
                 try o.s("}");
@@ -265,7 +280,7 @@ pub fn control(cx: Ctx, o: *Out, list: Value, comptime key: []const u8, tol: f64
     if (!clock.truthy(list)) return false;
     const first = try clock.index(cx, list, 1);
     if (!clock.truthy(first)) return false;
-    const items = json.items(list);
+    const items = base.items(list);
     if (items.len == 2 and clock.is(try clock.field(cx, first, "easing"), 1) and @abs(try cx.num(get(first, key)) - 1) < 1e-4) return false;
     const keys = try cx.arena.alloc(Key, items.len);
     for (items, keys, 0..) |e, *k, i| {
@@ -284,17 +299,17 @@ pub fn control(cx: Ctx, o: *Out, list: Value, comptime key: []const u8, tol: f64
         if (i == 0 or g.va[0] != segs.list[i - 1].vb[0]) {
             try o.comma(from);
             try o.s("[");
-            try o.g9(g.a);
+            try o.num(g.a);
             try o.s(",");
-            try o.g9(g.va[0]);
+            try o.num(g.va[0]);
             try o.s("]");
         }
         if (g.b > g.a) {
             try o.comma(from);
             try o.s("[");
-            try o.g9(g.b);
+            try o.num(g.b);
             try o.s(",");
-            try o.g9(g.vb[0]);
+            try o.num(g.vb[0]);
             try o.s("]");
         }
     }

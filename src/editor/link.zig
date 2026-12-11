@@ -2,7 +2,7 @@
 //! sockets, signing, the song's transfer and the order of the handlers stay in each host
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const json = @import("base").json;
+const base = @import("base");
 const doc_zig = @import("doc.zig");
 const Doc = doc_zig.Doc;
 const apply = @import("apply.zig");
@@ -55,8 +55,8 @@ pub fn outcome(mine: Have, theirs: Have) Outcome {
     return .{ .what = .ask, .side = .none };
 }
 
-fn held(text: ?[]const u8) json.Value {
-    return if (text) |s| .{ .string = s } else .nil;
+fn held(text: ?[]const u8) std.json.Value {
+    return if (text) |s| .{ .string = s } else .null;
 }
 
 /// the whole project as ops that build it from an empty one
@@ -69,21 +69,21 @@ pub fn snapshot(arena: Allocator, doc: *const Doc) Allocator.Error![]Op {
     var ops: std.ArrayList(Op) = try .initCapacity(arena, count);
     // the root's keys in project.ts's order, as Object.entries gives them
     const meta = &doc.meta;
-    const audio: json.Value = if (meta.audio) |a| .{ .map = .{
-        .keys = &.{ "hash", "size", "type" },
-        .values = try arena.dupe(json.Value, &.{ .{ .string = a.hash }, .{ .float = a.size }, .{ .string = a.type } }),
-    } } else .nil;
-    const values = try arena.dupe(json.Value, &.{
+    const audio: std.json.Value = if (meta.audio) |a|
+        try base.object(arena, &.{ "hash", "size", "type" }, &.{ .{ .string = a.hash }, .{ .float = a.size }, .{ .string = a.type } })
+    else
+        .null;
+    const values = [_]std.json.Value{
         held(meta.title),       held(meta.composer),       held(meta.charter),
         held(meta.illustrator), .{ .string = meta.level }, .{ .float = meta.difficulty },
         .{ .float = meta.bar }, audio,                     held(meta.cover),
-    });
+    };
     const keys = &.{ "title", "composer", "charter", "illustrator", "level", "difficulty", "bar", "audio", "cover" };
-    ops.appendAssumeCapacity(.{ .set = .{ .id = .root, .k = .meta, .v = .{ .map = .{ .keys = keys, .values = values } } } });
+    ops.appendAssumeCapacity(.{ .set = .{ .id = .root, .k = .meta, .v = try base.object(arena, keys, &values) } });
     ops.appendAssumeCapacity(.{ .set = .{ .id = .root, .k = .offset, .v = .{ .float = doc.offset } } });
     if (doc.blocks) |text| {
         // the document only holds blocks it wrote itself
-        const blocks = json.parse(arena, text) catch |err| switch (err) {
+        const blocks = base.parse(arena, text) catch |err| switch (err) {
             error.Json => unreachable,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -255,9 +255,9 @@ test "outcome is link.lua's for 6 x 6 haves, a snapshot applied to an empty proj
         try std.testing.expectEqual(OUTCOMES[g * 6 + w], outcome(game, window));
     };
     const gpa = std.testing.allocator;
-    const write = @import("json.zig").write;
-    var diag: @import("base").Diagnostic = .{};
-    var doc = try @import("json.zig").parse(gpa, @import("fixtures").altale, &diag);
+    const write = doc_zig.write;
+    var diag: base.Diagnostic = .{};
+    var doc = try doc_zig.parse(gpa, @import("fixtures").altale, &diag);
     defer doc.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();

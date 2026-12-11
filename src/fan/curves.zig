@@ -1,8 +1,7 @@
 //! rpe.lua's beziers and tweens, and the keys of a line's events as Phira plays them
 const std = @import("std");
 const base = @import("base");
-const json = base.json;
-const Value = json.Value;
+const Value = std.json.Value;
 const ease = @import("ease");
 const clock = @import("clock.zig");
 const speed = @import("speed.zig");
@@ -10,7 +9,7 @@ const speed = @import("speed.zig");
 const Ctx = clock.Ctx;
 const Clock = clock.Clock;
 const Error = clock.Error;
-const get = clock.get;
+const get = base.get;
 const idx = clock.idx;
 const truthy = clock.truthy;
 const max = base.num.max;
@@ -169,24 +168,24 @@ pub const Line = struct {
 /// a line's event layers in order, a null one left out. pairs() takes a table only, and math.max a key that is
 /// a number only
 pub fn layersOf(cx: Ctx, l: Value) Error![]const Value {
-    const layers = clock.either(try clock.field(cx, l, "eventLayers"), .nil);
+    const layers = clock.either(try clock.field(cx, l, "eventLayers"), .null);
     switch (layers) {
-        .nil => return &.{},
-        .map => |m| {
-            for (m.values) |v| if (v != .nil) return cx.malformed();
+        .null => return &.{},
+        .object => |m| {
+            for (m.values()) |v| if (v != .null) return cx.malformed();
             return &.{};
         },
-        .list => |list| {
-            const out = try cx.arena.alloc(Value, list.len);
+        .array => |list| {
+            const out = try cx.arena.alloc(Value, list.items.len);
             var n: usize = 0;
-            for (list) |layer| {
-                if (layer == .nil) continue;
+            for (list.items) |layer| {
+                if (layer == .null) continue;
                 out[n] = layer;
                 n += 1;
             }
             return out[0..n];
         },
-        .bool, .int, .float, .string => return cx.malformed(),
+        .bool, .integer, .float, .number_string, .string => return cx.malformed(),
     }
 }
 
@@ -223,7 +222,7 @@ fn bezierOn(e: Value) bool {
 }
 
 fn points(e: Value) Value {
-    return clock.either(get(e, "bezierPoints"), .{ .list = &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 } } });
+    return clock.either(get(e, "bezierPoints"), base.list(&.{ .{ .integer = 0 }, .{ .integer = 0 }, .{ .integer = 0 }, .{ .integer = 0 } }));
 }
 
 /// the chart's bezier easings by key, the first event of a key giving its curve to every other (get_bezier_map)
@@ -265,8 +264,8 @@ pub fn tween(cx: Ctx, e: Value, curves: *const Curves) Error!Picked {
     }
     const n = try clock.easing(cx, get(e, "easingType"));
     // math.max compares: a number only
-    const l = min(1, max(0, json.number(clock.either(get(e, "easingLeft"), .{ .int = 0 })) orelse return cx.malformed()));
-    const r = min(1, max(0, json.number(clock.either(get(e, "easingRight"), .{ .int = 1 })) orelse return cx.malformed()));
+    const l = min(1, max(0, base.number(clock.either(get(e, "easingLeft"), .{ .integer = 0 })) orelse return cx.malformed()));
+    const r = min(1, max(0, base.number(clock.either(get(e, "easingRight"), .{ .integer = 1 })) orelse return cx.malformed()));
     if (n == 1 or l < EPS and @abs(r - 1) < EPS or l >= r) return .{ .y = curve(n), .n = n };
     return .{ .y = try slice(cx.arena, try easeOf(cx, n), l, r), .n = n, .l = l, .r = r };
 }
@@ -348,8 +347,8 @@ pub fn extraChannel(cx: Ctx, events: []const Value, clk: Clock, c: ?usize, lead:
     }
     for (events) |e| {
         const k = try clock.easing(cx, get(e, "easingType"));
-        const l = try cx.num(clock.either(get(e, "easingLeft"), .{ .int = 0 }));
-        const r = try cx.num(clock.either(get(e, "easingRight"), .{ .int = 1 }));
+        const l = try cx.num(clock.either(get(e, "easingLeft"), .{ .integer = 0 }));
+        const r = try cx.num(clock.either(get(e, "easingRight"), .{ .integer = 1 }));
         const whole = if (@abs(l) < EPS and @abs(r - 1) < EPS) curve(k) else null;
         const y = whole orelse try slice(cx.arena, try easeOf(cx, k), l, r);
         const start, const end = .{ get(e, "start"), get(e, "end") };

@@ -4,7 +4,6 @@ const base = @import("base");
 
 const doc = @import("doc.zig");
 const time = @import("time.zig");
-const json = @import("json.zig");
 const ops = @import("apply.zig");
 const session = @import("session.zig");
 const baking = @import("bake.zig");
@@ -40,8 +39,8 @@ pub const head = doc.head;
 pub const listOf = doc.listOf;
 pub const trackOf = doc.trackOf;
 
-pub const parse = json.parse;
-pub const write = json.write;
+pub const parse = doc.parse;
+pub const write = doc.write;
 
 pub const Mark = time.Mark;
 pub const round = time.round;
@@ -90,7 +89,6 @@ pub const off = link.off;
 test {
     _ = doc;
     _ = time;
-    _ = json;
     _ = ops;
     _ = session;
     _ = edit;

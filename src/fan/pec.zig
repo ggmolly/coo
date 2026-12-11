@@ -3,8 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const json = base.json;
-const Value = json.Value;
+const Value = std.json.Value;
 const clock = @import("clock.zig");
 
 pub const Error = base.Error;
@@ -19,12 +18,12 @@ const CHANNELS = [_][]const u8{ "moveXEvents", "moveYEvents", "rotateEvents", "a
 // what a line command sets: its channel, then value * scale + shift. PEC's canvas is 2048x1400 from its bottom left
 const Set = struct { channel: Channel, scale: Value, shift: Value };
 const MOVE = [_]Set{
-    .{ .channel = .moveXEvents, .scale = .{ .float = @as(f64, 1350) / 2048 }, .shift = .{ .int = -675 } },
-    .{ .channel = .moveYEvents, .scale = .{ .float = @as(f64, 900) / 1400 }, .shift = .{ .int = -450 } },
+    .{ .channel = .moveXEvents, .scale = .{ .float = @as(f64, 1350) / 2048 }, .shift = .{ .integer = -675 } },
+    .{ .channel = .moveYEvents, .scale = .{ .float = @as(f64, 900) / 1400 }, .shift = .{ .integer = -450 } },
 };
-const ROTATE = [_]Set{.{ .channel = .rotateEvents, .scale = .{ .int = 1 }, .shift = .{ .int = 0 } }};
-const ALPHA = [_]Set{.{ .channel = .alphaEvents, .scale = .{ .int = 1 }, .shift = .{ .int = 0 } }};
-const SPEED = [_]Set{.{ .channel = .speedEvents, .scale = .{ .float = @as(f64, 4.5) * 0.83175 / 5.85 }, .shift = .{ .int = 0 } }};
+const ROTATE = [_]Set{.{ .channel = .rotateEvents, .scale = .{ .integer = 1 }, .shift = .{ .integer = 0 } }};
+const ALPHA = [_]Set{.{ .channel = .alphaEvents, .scale = .{ .integer = 1 }, .shift = .{ .integer = 0 } }};
+const SPEED = [_]Set{.{ .channel = .speedEvents, .scale = .{ .float = @as(f64, 4.5) * 0.83175 / 5.85 }, .shift = .{ .integer = 0 } }};
 
 // the command, what it sets and whether it has an end beat (the others set their value at once)
 const Command = struct { name: []const u8, sets: []const Set, lasts: bool };
@@ -47,8 +46,8 @@ const Note = struct {
     x: Value,
     above: Value,
     fake: Value,
-    speed: Value = .{ .int = 1 },
-    size: Value = .nil,
+    speed: Value = .{ .integer = 1 },
+    size: Value = .null,
     visible: ?f64 = null,
 };
 const Line = struct {
@@ -67,11 +66,11 @@ fn space(ch: u8) bool {
 }
 
 fn isNumber(v: Value) bool {
-    return v == .int or v == .float;
+    return v == .integer or v == .float;
 }
 
 fn float(v: Value) f64 {
-    return if (v == .int) @floatFromInt(v.int) else v.float;
+    return if (v == .integer) @floatFromInt(v.integer) else v.float;
 }
 
 // lua's i < f and f < i, exact for every i64 (no NaN reaches them)
@@ -92,12 +91,12 @@ fn floatBelow(f: f64, i: i64) bool {
 // lua's a < b of two numbers
 fn below(a: Value, b: Value) bool {
     return switch (a) {
-        .int => |x| switch (b) {
-            .int => |y| x < y,
+        .integer => |x| switch (b) {
+            .integer => |y| x < y,
             else => intBelow(x, b.float),
         },
         else => switch (b) {
-            .int => |y| floatBelow(a.float, y),
+            .integer => |y| floatBelow(a.float, y),
             else => a.float < b.float,
         },
     };
@@ -111,10 +110,10 @@ const Op = enum { add, sub, mul };
 
 // lua arithmetic of two numbers: integers wrap, anything else is a float
 fn arith(op: Op, a: Value, b: Value) Value {
-    if (a == .int and b == .int) return .{ .int = switch (op) {
-        .add => a.int +% b.int,
-        .sub => a.int -% b.int,
-        .mul => a.int *% b.int,
+    if (a == .integer and b == .integer) return .{ .integer = switch (op) {
+        .add => a.integer +% b.integer,
+        .sub => a.integer -% b.integer,
+        .mul => a.integer *% b.integer,
     } };
     const x = float(a);
     const y = float(b);
@@ -128,7 +127,7 @@ fn arith(op: Op, a: Value, b: Value) Value {
 fn word(text: []const u8) Value {
     const n = base.num.tonumber(text) orelse return .{ .string = text };
     return switch (n) {
-        .int => |i| .{ .int = i },
+        .int => |i| .{ .integer = i },
         .float => |f| .{ .float = f },
     };
 }
@@ -149,31 +148,25 @@ fn after(l: []const u8, mark: u8) ?[]const u8 {
 
 fn beat(arena: Allocator, b: Value) Allocator.Error!Value {
     const triple = try arena.alloc(Value, 3);
-    triple[0..3].* = .{ b, .{ .int = 0 }, .{ .int = 1 } };
-    return .{ .list = triple };
+    triple[0..3].* = .{ b, .{ .integer = 0 }, .{ .integer = 1 } };
+    return base.list(triple);
 }
 
 // the keys of a table with their values, nil ones left out
 fn table(arena: Allocator, keys: []const []const u8, values: []const Value) Allocator.Error!Value {
-    const k = try arena.alloc([]const u8, keys.len);
-    const v = try arena.alloc(Value, keys.len);
-    var n: usize = 0;
-    for (keys, values) |key, value| {
-        if (value == .nil) continue;
-        k[n] = key;
-        v[n] = value;
-        n += 1;
-    }
-    return .{ .map = .{ .keys = k[0..n], .values = v[0..n] } };
+    var map: std.json.ObjectMap = .empty;
+    try map.ensureTotalCapacity(arena, keys.len);
+    for (keys, values) |key, value| if (value != .null) map.putAssumeCapacity(key, value);
+    return .{ .object = map };
 }
 
 // the index of the line, made with those before it when new. lua indexes a missing line (an error) for an id
 // that isn't a whole number from 0
 fn line(arena: Allocator, lines: *std.ArrayList(Line), id: Value, diag: *Diagnostic) Error!usize {
     if (!isNumber(id)) return malformed(diag);
-    const k = arith(.add, id, .{ .int = 1 });
+    const k = arith(.add, id, .{ .integer = 1 });
     const index: i64 = switch (k) {
-        .int => |i| i,
+        .integer => |i| i,
         else => if (k.float == @floor(k.float) and k.float >= 1 and k.float <= MAX_LINES) @floor(k.float) else return malformed(diag),
     };
     if (index < 1 or index > MAX_LINES) return malformed(diag);
@@ -185,7 +178,7 @@ fn line(arena: Allocator, lines: *std.ArrayList(Line), id: Value, diag: *Diagnos
 // tonumber(text)
 fn tonumber(text: []const u8) Value {
     const v = word(text);
-    return if (v == .string) .nil else v;
+    return if (v == .string) .null else v;
 }
 
 // sorted by end then start as Phira does, an event starting inside the one before it waits for its end.
@@ -208,7 +201,7 @@ fn events(arena: Allocator, list: []Event, first: Value, diag: *Diagnostic) Erro
         baked.* = .{
             .from = if (below(e.from, last)) last else e.from,
             .to = e.to,
-            .start = if (value == .nil) e.value else value,
+            .start = if (value == .null) e.value else value,
             .end = e.value,
             .ease = e.ease,
         };
@@ -229,9 +222,9 @@ fn ahead(alphas: []const Baked, at: Value) ?f64 {
     }
     if (lo == 0) return null;
     const value = alphas[lo - 1].end;
-    if (!below(value, .{ .int = 0 })) return null;
+    if (!below(value, .{ .integer = 0 })) return null;
     const w: f64 = switch (value) {
-        .int => |v| @floatFromInt(-%v),
+        .integer => |v| @floatFromInt(-%v),
         else => @floor(-value.float),
     };
     return if (w >= 100 and w < 1000) (w - 100) / 10 else null;
@@ -239,12 +232,12 @@ fn ahead(alphas: []const Baked, at: Value) ?f64 {
 
 // Phira hides a line's notes at an alpha from -1 to -2, its other negative ones set what isn't drawn
 fn hidden(v: Value) Value {
-    if (!below(v, .{ .int = 0 })) return v;
+    if (!below(v, .{ .integer = 0 })) return v;
     const w: f64 = switch (v) {
-        .int => |i| @floatFromInt(-%i),
+        .integer => |i| @floatFromInt(-%i),
         else => @floor(-v.float),
     };
-    return if (w != 1) .{ .int = 0 } else v;
+    return if (w != 1) .{ .integer = 0 } else v;
 }
 
 /// refuses "malformed" where pec.lua raises
@@ -255,7 +248,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
     var rows = std.mem.tokenizeAny(u8, text, "\r\n");
     while (rows.next()) |l| {
         // only the first 8 words are ever read
-        var t: [9]Value = @splat(.nil);
+        var t: [9]Value = @splat(.null);
         var n: usize = 1;
         var i: usize = 0;
         while (i < l.len) {
@@ -276,7 +269,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
             // a hold has its end beat before its x
             const at: usize = if (kind == 2) 5 else 4;
             if (!isNumber(t[at])) return malformed(diag);
-            const x = arith(.mul, t[at], .{ .int = 675 });
+            const x = arith(.mul, t[at], .{ .integer = 675 });
             const index = try line(arena, &lines, t[2], diag);
             const owner = &lines.items[index];
             try owner.notes.append(arena, .{
@@ -317,7 +310,7 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
             lines.items[last.line].notes.items[last.i].size = tonumber(size);
         }
     }
-    const bpm_list: Value = .{ .list = bpms.items };
+    const bpm_list = base.list(bpms.items);
     const time = try clock.newClock(arena, bpm_list, diag);
 
     const out = try arena.alloc(Value, lines.items.len);
@@ -329,16 +322,16 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
             if (below(s.from, first)) first = s.from;
         }
         // Phira holds a line at 0 until its first speed rather than running that one back
-        if (below(.{ .int = 0 }, first)) try speeds.append(arena, .{
+        if (below(.{ .integer = 0 }, first)) try speeds.append(arena, .{
             .n = -1,
-            .from = .{ .int = 0 },
-            .to = .{ .int = 0 },
-            .value = .{ .int = 0 },
-            .ease = .nil,
+            .from = .{ .integer = 0 },
+            .to = .{ .integer = 0 },
+            .value = .{ .integer = 0 },
+            .ease = .null,
         });
         var baked: [5][]Baked = undefined;
         for (&l.channels, &baked, 0..) |*list, *b, k| {
-            const from: Value = if (k == @backingInt(Channel.speedEvents)) .{ .int = 0 } else .nil;
+            const from: Value = if (k == @backingInt(Channel.speedEvents)) .{ .integer = 0 } else .null;
             b.* = try events(arena, list.items, from, diag);
         }
         const alphas = baked[@backingInt(Channel.alphaEvents)];
@@ -362,8 +355,8 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
         for (l.notes.items, notes) |n, *v| v.* = try table(arena, &.{
             "type", "startTime", "endTime", "positionX", "above", "isFake", "speed", "size", "visibleTime",
         }, &.{
-            .{ .int = n.type }, try beat(arena, n.start),                     try beat(arena, n.end), n.x, n.above, n.fake, n.speed,
-            n.size,             if (n.visible) |s| .{ .float = s } else .nil,
+            .{ .integer = n.type }, try beat(arena, n.start),                     try beat(arena, n.end), n.x, n.above, n.fake, n.speed,
+            n.size,             if (n.visible) |s| .{ .float = s } else .null,
         });
         const layer_values = try arena.alloc(Value, 5);
         for (baked, layer_values) |list, *v| {
@@ -371,12 +364,12 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
             for (list, items) |e, *item| item.* = try table(arena, &.{ "startTime", "endTime", "start", "end", "easingType" }, &.{
                 try beat(arena, e.from), try beat(arena, e.to), e.start, e.end, e.ease,
             });
-            v.* = .{ .list = items };
+            v.* = base.list(items);
         }
         const layers = try arena.alloc(Value, 1);
-        layers[0] = .{ .map = .{ .keys = &CHANNELS, .values = layer_values } };
+        layers[0] = try base.object(arena, &CHANNELS, layer_values);
         tree.* = try table(arena, &.{ "father", "Texture", "notes", "eventLayers" }, &.{
-            .{ .int = -1 }, .{ .string = "line.png" }, .{ .list = notes }, .{ .list = layers },
+            .{ .integer = -1 }, .{ .string = "line.png" }, base.list(notes), base.list(layers),
         });
     }
 
@@ -386,6 +379,6 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Value 
     while (end < text.len and (std.ascii.isDigit(text[end]) or text[end] == '-' or text[end] == '.')) end += 1;
     const offset = word(text[start..end]);
     if (!isNumber(offset)) return malformed(diag);
-    const meta = try table(arena, &.{"offset"}, &.{arith(.sub, offset, .{ .int = 150 })});
-    return table(arena, &.{ "BPMList", "META", "judgeLineList" }, &.{ bpm_list, meta, .{ .list = out } });
+    const meta = try table(arena, &.{"offset"}, &.{arith(.sub, offset, .{ .integer = 150 })});
+    return table(arena, &.{ "BPMList", "META", "judgeLineList" }, &.{ bpm_list, meta, base.list(out) });
 }

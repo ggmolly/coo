@@ -3,7 +3,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const base = @import("base");
-const json = base.json;
 const f32r = base.num.f32r;
 const phc = @import("phc");
 const doc_zig = @import("doc.zig");
@@ -94,30 +93,28 @@ fn speedAt(line: *const phc.Line, t: f64) f64 {
 }
 
 // a json value written as JSON.stringify writes it, each number as f32 as phc.ts reads the block areas
-fn frounded(w: *Writer, v: json.Value) Writer.Error!void {
+fn frounded(w: *Writer, v: std.json.Value) Writer.Error!void {
     switch (v) {
-        .nil => try w.writeAll("null"),
-        .bool => |b| try w.writeAll(if (b) "true" else "false"),
-        .int, .float => try base.fmt.shortest(w, f32r(json.number(v).?)),
-        .string => |text| try json.string(w, text),
-        .list => |items| {
+        .integer, .float, .number_string => try base.writeNumber(w, f32r(base.number(v).?)),
+        .array => |list| {
             try w.writeByte('[');
-            for (items, 0..) |item, i| {
+            for (list.items, 0..) |item, i| {
                 if (i > 0) try w.writeByte(',');
                 try frounded(w, item);
             }
             try w.writeByte(']');
         },
-        .map => |m| {
+        .object => |m| {
             try w.writeByte('{');
-            for (m.keys, m.values, 0..) |key, item, i| {
+            for (m.keys(), m.values(), 0..) |key, item, i| {
                 if (i > 0) try w.writeByte(',');
-                try json.string(w, key);
+                try std.json.Stringify.encodeJsonString(key, .{}, w);
                 try w.writeByte(':');
                 try frounded(w, item);
             }
             try w.writeByte('}');
         },
+        .null, .bool, .string => try std.json.Stringify.value(v, .{}, w),
     }
 }
 
@@ -128,26 +125,22 @@ fn blocksOf(gpa: Allocator, tail: []const u8, inner: ?[]const u8) error{ Malform
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const text = try std.mem.concat(arena.allocator(), u8, &.{ "{", tail[1..] });
-    const root = json.parse(arena.allocator(), text) catch |err| switch (err) {
+    const root = base.parse(arena.allocator(), text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Json => return error.Malformed,
     };
-    if (root != .map) return error.Malformed;
-    for (root.map.keys) |key| {
-        if (std.mem.eql(u8, key, "blockAreaList")) break;
-    } else return if (inner) |list| try gpa.dupe(u8, list) else null;
-    const list = root.map.get("blockAreaList");
+    if (root != .object) return error.Malformed;
+    const list = root.object.get("blockAreaList") orelse return if (inner) |list| try gpa.dupe(u8, list) else null;
     const falsy = switch (list) {
-        .nil => true,
+        .null => true,
         .bool => |b| !b,
-        .int => |i| i == 0,
-        .float => |f| f == 0 or std.math.isNan(f),
+        .integer, .float, .number_string => base.number(list).? == 0 or std.math.isNan(base.number(list).?),
         .string => |s| s.len == 0,
-        .list, .map => false,
+        .array, .object => false,
     };
     if (falsy) return null;
     // a truthy value of no list is refused, where the old ts kept it as the project's blocks
-    if (list != .list) return error.Malformed;
+    if (list != .array) return error.Malformed;
     var out: Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     frounded(&out.writer, list) catch return error.OutOfMemory;
@@ -235,7 +228,6 @@ fn value(chart: *const phc.Chart, comptime track: Track, e: phc.Event, start: bo
 
 test "import.ts and verify.ts on fixtures/phc/tap.phc" {
     const t = std.testing;
-    const editor_json = @import("json.zig");
     const verify = @import("verify.zig");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -250,7 +242,7 @@ test "import.ts and verify.ts on fixtures/phc/tap.phc" {
     var out: Writer.Allocating = .init(arena.allocator());
     const w = &out.writer;
     try w.writeAll("{\"project\":");
-    try editor_json.write(&doc, w);
+    try doc_zig.write(&doc, w);
     try w.writeAll(",\"issues\":[");
     for (issues, 0..) |issue, i| {
         if (i > 0) try w.writeByte(',');
@@ -261,7 +253,7 @@ test "import.ts and verify.ts on fixtures/phc/tap.phc" {
         try w.writeByte(']');
         if (issue.tick) |tick| {
             try w.writeAll(",\"tick\":");
-            try base.fmt.shortest(w, tick);
+            try base.writeNumber(w, tick);
         }
         try w.writeByte('}');
     }

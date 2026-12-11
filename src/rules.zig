@@ -160,14 +160,13 @@ pub fn noteAlpha(mods: u32, d: f64, combo: u32) f64 {
 }
 
 const testing = std.testing;
-const json = base.json;
 
-fn int(comptime T: type, v: json.Value) T {
-    return @intCast(v.int);
+fn int(comptime T: type, v: std.json.Value) T {
+    return @intCast(v.integer);
 }
 
-fn float(v: json.Value) f64 {
-    return json.number(v).?;
+fn float(v: std.json.Value) f64 {
+    return base.number(v).?;
 }
 
 // rows of the old modifiers.lua (ratio, total, random, lanes) and modifiers.ts (the rest)
@@ -175,40 +174,40 @@ test "golden" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const fixtures = @import("fixtures");
-    const golden = try json.parse(arena.allocator(), fixtures.golden);
-    const rows = json.items(golden.map.get("lua")).len + json.items(golden.map.get("ts")).len;
+    const golden = try base.parse(arena.allocator(), fixtures.golden);
+    const rows = base.items(base.get(golden, "lua")).len + base.items(base.get(golden, "ts")).len;
     try testing.expectEqual(30, rows);
-    for ([2][]const u8{ "lua", "ts" }) |side| for (json.items(golden.map.get(side))) |row| {
-        const map = row.map;
-        if (map.get("ratio") != .nil) {
-            const mods = int(u32, map.get("mods"));
+    for ([2][]const u8{ "lua", "ts" }) |side| for (base.items(base.get(golden, side))) |row| {
+        const map = row;
+        if (base.get(map, "ratio") != .null) {
+            const mods = int(u32, base.get(map, "mods"));
             const r = ratio(mods);
-            try testing.expectEqual(int(u64, map.get("ratio").list[0]), r[0]);
-            try testing.expectEqual(int(u64, map.get("ratio").list[1]), r[1]);
-            for ([_]i64{ 0, 1, 999999, 1000000, 654321 }, map.get("total").list) |score, want|
+            try testing.expectEqual(int(u64, base.get(map, "ratio").array.items[0]), r[0]);
+            try testing.expectEqual(int(u64, base.get(map, "ratio").array.items[1]), r[1]);
+            for ([_]i64{ 0, 1, 999999, 1000000, 654321 }, base.get(map, "total").array.items) |score, want|
                 try testing.expectEqual(int(i64, want), total(score, mods));
-        } else if (map.get("random") != .nil) {
-            const seed = int(u32, map.get("seed"));
+        } else if (base.get(map, "random") != .null) {
+            const seed = int(u32, base.get(map, "seed"));
             var random: Random = .{ .a = seed };
-            for (map.get("random").list) |want| try testing.expectEqual(int(u32, want), random.next());
+            for (base.get(map, "random").array.items) |want| try testing.expectEqual(int(u32, want), random.next());
             const shuffle = lanes(seed);
-            for (map.get("lanes").list, shuffle) |want, got| try testing.expectEqual(int(u8, want), got);
-        } else if (map.get("valid") != .nil) {
-            const mods = int(u32, map.get("mods"));
-            try testing.expectEqual(map.get("valid").bool, valid(@floatFromInt(mods), float(map.get("challenge"))));
-            try testing.expectEqual(float(map.get("multiplier")), multiplier(mods));
-            try testing.expectEqual(float(map.get("rate")), rate(mods));
-            for (map.get("windows").list, windows(mods)) |want, got| try testing.expectEqual(float(want), got);
-        } else if (map.get("alpha") != .nil) {
-            const mods = int(u32, map.get("mods"));
-            const got = noteAlpha(mods, float(map.get("d")), int(u32, map.get("combo")));
-            try testing.expectEqual(float(map.get("alpha")), got);
+            for (base.get(map, "lanes").array.items, shuffle) |want, got| try testing.expectEqual(int(u8, want), got);
+        } else if (base.get(map, "valid") != .null) {
+            const mods = int(u32, base.get(map, "mods"));
+            try testing.expectEqual(base.get(map, "valid").bool, valid(@floatFromInt(mods), float(base.get(map, "challenge"))));
+            try testing.expectEqual(float(base.get(map, "multiplier")), multiplier(mods));
+            try testing.expectEqual(float(base.get(map, "rate")), rate(mods));
+            for (base.get(map, "windows").array.items, windows(mods)) |want, got| try testing.expectEqual(float(want), got);
+        } else if (base.get(map, "alpha") != .null) {
+            const mods = int(u32, base.get(map, "mods"));
+            const got = noteAlpha(mods, float(base.get(map, "d")), int(u32, base.get(map, "combo")));
+            try testing.expectEqual(float(base.get(map, "alpha")), got);
         } else {
             var diag: phc.Diagnostic = .{};
             var chart = try phc.decode(arena.allocator(), fixtures.tap, &diag);
-            const mods = int(u32, map.get("mods"));
-            modChart(&chart, mods, int(u32, map.get("seed")), map.get("mirror").bool);
-            const want = map.get("x").list;
+            const mods = int(u32, base.get(map, "mods"));
+            modChart(&chart, mods, int(u32, base.get(map, "seed")), base.get(map, "mirror").bool);
+            const want = base.get(map, "x").array.items;
             var at: usize = 0;
             for (chart.lines) |line| for ([2][]phc.Note{ line.above, line.below }) |notes| for (notes) |note| {
                 try testing.expectEqual(int(u32, want[at]), num.bits(note.pos));

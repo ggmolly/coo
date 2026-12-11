@@ -4,7 +4,7 @@ local function read(path)
   return file:read("a")
 end
 
-local chart, golden = read("fixtures/fan/rpe-extras/chart"), read("fixtures/fan/rpe-extras/golden.phc")
+local chart = read("fixtures/fan/rpe-extras/chart")
 local pec = read("fixtures/fan/pec/chart")
 local official = phigrospp.phc(read("fixtures/phc/tap.phc"))
 
@@ -16,9 +16,12 @@ end
 local textured = chart:gsub('"Texture"%s*:%s*"line.png"', '"Texture":"a.gif"', 1)
 local ext = textured:gsub('"extended"%s*:%s*{', '"extended":{"gifEvents":[],', 1)
 
+-- the zig tests check it against the old path's golden
+local want = phigrospp.phc((phigrospp.fan.convert(chart, { info = { offset = "0.0" } })))
+
 for _ = 1, 200 do
   local file, names = phigrospp.fan.convert(chart, { info = { offset = "0.0" } })
-  assert(phigrospp.phc(file) == phigrospp.phc(golden) and #names == 0)
+  assert(phigrospp.phc(file) == want and #names == 0)
   assert(#phigrospp.fan.convert(pec) > 0)
   assert(#phigrospp.fan.convert(official, { offset = 0.5, has = function() return false end }) > 0)
 

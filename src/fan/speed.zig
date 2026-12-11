@@ -1,8 +1,7 @@
 //! rpe.lua's speed events: the height a line's notes have scrolled, as Phira makes it
 const std = @import("std");
 const base = @import("base");
-const json = base.json;
-const Value = json.Value;
+const Value = std.json.Value;
 const ease = @import("ease");
 const clock = @import("clock.zig");
 const curves = @import("curves.zig");
@@ -15,7 +14,7 @@ const Key = curves.Key;
 const Channel = curves.Channel;
 const LINEAR = curves.LINEAR;
 const EPS = curves.EPS;
-const get = clock.get;
+const get = base.get;
 const max = base.num.max;
 const min = base.num.min;
 const f32r = base.num.f32r;
@@ -309,7 +308,7 @@ pub fn easedHeights(cx: Ctx, layers: []const []const Value, clk: Clock, maxTime:
             const b = curves.limited(try cx.num(get(e, "end")) * SPEED);
             try line.push(cx, from, s, LINEAR, last);
             if (to > s + EPS) {
-                const n = json.number(clock.either(get(e, "easingType"), .{ .int = 1 })) orelse return cx.malformed();
+                const n = base.number(clock.either(get(e, "easingType"), .{ .integer = 1 })) orelse return cx.malformed();
                 if (n == 0) {
                     try line.push(cx, s, to, LINEAR, a);
                 } else if (n > 1) {

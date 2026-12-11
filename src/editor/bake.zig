@@ -423,7 +423,7 @@ test "altale's project bakes to the chart bake.lua gives, again from its cache" 
     const gpa = std.testing.allocator;
     const fixtures = @import("fixtures");
     var diag: base.Diagnostic = .{};
-    var doc = try @import("json.zig").parse(gpa, fixtures.altale, &diag);
+    var doc = try @import("doc.zig").parse(gpa, fixtures.altale, &diag);
     defer doc.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();

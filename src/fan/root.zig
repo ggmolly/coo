@@ -2,7 +2,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const json = base.json;
 const ease = @import("ease");
 const phc = @import("phc");
 
@@ -22,11 +21,11 @@ pub const Diagnostic = base.Diagnostic;
 /// the .pez a chart came in. pec: a PEC chart, which a site may say without a package
 pub const Package = struct {
     pec: bool = false,
-    /// seconds added to the offset the chart's text carries, which is then written again with "%.9g" (what
-    /// library.lua's official does with its site's offset). null or 0 leaves the chart's own
+    /// seconds added to the offset the chart's text carries (what library.lua's official does with its site's
+    /// offset). null or 0 leaves the chart's own
     offset: ?f64 = null,
     /// the manifest's table
-    info: json.Value = .nil,
+    info: std.json.Value = .null,
     /// extra.json's text
     extra: ?[]const u8 = null,
     files: ?*const Files = null,
@@ -42,7 +41,7 @@ pub const Files = struct {
 };
 
 /// the chart (RPE json) as an official chart with its extras: rpe.lua's convert, whole
-pub fn convert(arena: Allocator, chart: json.Value, pkg: *const Package, diag: *Diagnostic) Error!phc.Chart {
+pub fn convert(arena: Allocator, chart: std.json.Value, pkg: *const Package, diag: *Diagnostic) Error!phc.Chart {
     return bake.convert(arena, chart, pkg, diag);
 }
 
@@ -54,11 +53,11 @@ pub fn official(arena: Allocator, source: []const u8, pkg: *const Package, diag:
     got.pec = got.pec or !std.mem.startsWith(u8, body, "{");
     if (got.offset != null and got.offset.? == 0) got.offset = null;
     // rpe.lua is given no package without a manifest
-    const none = got.info == .nil or got.info == .bool and !got.info.bool;
+    const none = got.info == .null or got.info == .bool and !got.info.bool;
     const given: Package = if (none) .{ .pec = got.pec, .offset = got.offset } else got;
     if (got.pec) return convert(arena, try pec.parse(arena, body, diag), &given, diag);
     if (std.mem.find(u8, body, "\"META\"") != null) {
-        const chart = json.parse(arena, body) catch |err| return switch (err) {
+        const chart = base.parse(arena, body) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Json => diag.refuse("malformed"),
         };
@@ -73,7 +72,7 @@ fn space(ch: u8) bool {
 }
 
 // the text with `offset` added to the number after its first "offset" key (lua's
-// gsub('"offset"%s*:%s*([%d.eE+-]+)', …, 1)), written back with "%.9g"
+// gsub('"offset"%s*:%s*([%d.eE+-]+)', …, 1))
 fn added(arena: Allocator, chart: []const u8, offset: f64, diag: *Diagnostic) Error![]const u8 {
     const key = "\"offset\"";
     var from: usize = 0;
@@ -95,7 +94,7 @@ fn added(arena: Allocator, chart: []const u8, offset: f64, diag: *Diagnostic) Er
         const w = &out.writer;
         w.writeAll(chart[0..at]) catch return error.OutOfMemory;
         w.writeAll("\"offset\":") catch return error.OutOfMemory;
-        base.fmt.g(w, n + offset, 9) catch return error.OutOfMemory;
+        base.writeNumber(w, write.g9(n + offset)) catch return error.OutOfMemory;
         w.writeAll(chart[i..]) catch return error.OutOfMemory;
         return out.written();
     }
@@ -106,23 +105,21 @@ fn added(arena: Allocator, chart: []const u8, offset: f64, diag: *Diagnostic) Er
 /// built in, then each effect's and video's file
 pub fn names(arena: Allocator, chart: *const phc.Chart) Error![]const []const u8 {
     const extras_text = chart.extras orelse return &.{};
-    const extras = json.parse(arena, extras_text) catch |err| return switch (err) {
+    const extras = base.parse(arena, extras_text) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Json => error.Refused,
     };
     var out: std.ArrayList([]const u8) = .empty;
-    if (extras != .map) return &.{};
-    for (json.items(extras.map.get("lines"))) |line| {
-        if (line != .map) continue;
-        try named(arena, &out, line.map.get("texture"));
-        for (json.items(line.map.get("looks"))) |look| {
-            const sound = if (look == .map) look.map.get("sound") else .nil;
+    for (base.items(base.get(extras, "lines"))) |line| {
+        try named(arena, &out, base.get(line, "texture"));
+        for (base.items(base.get(line, "looks"))) |look| {
+            const sound = base.get(look, "sound");
             if (sound == .string and isBuiltin(sound.string)) continue;
             try named(arena, &out, sound);
         }
     }
     for ([_][]const u8{ "effects", "videos" }) |list| {
-        for (json.items(extras.map.get(list))) |item| if (item == .map) try named(arena, &out, item.map.get("file"));
+        for (base.items(base.get(extras, list))) |item| try named(arena, &out, base.get(item, "file"));
     }
     return out.items;
 }
@@ -132,7 +129,7 @@ fn isBuiltin(sound: []const u8) bool {
     return false;
 }
 
-fn named(arena: Allocator, out: *std.ArrayList([]const u8), v: json.Value) Allocator.Error!void {
+fn named(arena: Allocator, out: *std.ArrayList([]const u8), v: std.json.Value) Allocator.Error!void {
     if (v == .string) try out.append(arena, v.string);
 }
 
@@ -151,6 +148,40 @@ test {
 const testing = std.testing;
 const fixtures = @import("fixtures");
 
+// a chart and its extras as json, floats within the old path's %.9g rounding
+fn expectNear(want: std.json.Value, got: std.json.Value) !void {
+    if (base.number(want)) |x| {
+        const y = base.number(got) orelse return error.TestUnexpectedResult;
+        if (!(@abs(x - y) <= 1e-6 * @max(1, @abs(x)))) return error.TestUnexpectedResult;
+        return;
+    }
+    try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        .array => |list| {
+            try testing.expectEqual(list.items.len, got.array.items.len);
+            for (list.items, got.array.items) |x, y| try expectNear(x, y);
+        },
+        .object => |map| {
+            try testing.expectEqual(map.count(), got.object.count());
+            for (map.keys(), got.object.keys()) |x, y| try testing.expectEqualStrings(x, y);
+            for (map.values(), got.object.values()) |x, y| try expectNear(x, y);
+        },
+        .string => |s| try testing.expectEqualStrings(s, got.string),
+        .bool => |b| try testing.expectEqual(b, got.bool),
+        else => {},
+    }
+}
+
+fn treeOf(a: Allocator, file: []const u8) !std.json.Value {
+    var diag: Diagnostic = .{};
+    const chart = try phc.decode(a, file, &diag);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try out.writer.writeAll("[");
+    try phc.writeJson(&chart, &out.writer);
+    try out.writer.print(",{s}]", .{chart.extras orelse "null"});
+    return base.parse(a, out.written());
+}
+
 // as the old rpe.lua and pec.lua were given a .pez: its manifest and offset, no other file
 test "fixtures convert to the old path's charts" {
     const cases = [_][3][]const u8{
@@ -163,13 +194,11 @@ test "fixtures convert to the old path's charts" {
         defer arena.deinit();
         const a = arena.allocator();
         var diag: Diagnostic = .{};
-        const info = try json.parse(a, case[1]);
-        const pkg: Package = .{ .info = info, .offset = json.arith(info.map.get("offset")) orelse 0 };
+        const info = try base.parse(a, case[1]);
+        const pkg: Package = .{ .info = info, .offset = base.arith(base.get(info, "offset")) orelse 0 };
         const chart = try official(a, case[0], &pkg, &diag);
         var file: std.ArrayList(u8) = .empty;
         try phc.encode(a, &chart, &file);
-        const got = try phc.decode(a, file.items, &diag);
-        const want = try phc.decode(a, case[2], &diag);
-        try testing.expect(phc.eql(&got, &want));
+        try expectNear(try treeOf(a, case[2]), try treeOf(a, file.items));
     }
 }

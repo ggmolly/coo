@@ -2,7 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const json = base.json;
+const Value = std.json.Value;
 const ease = @import("ease");
 const phc = @import("phc");
 const editor = @import("editor");
@@ -28,7 +28,7 @@ const IDS = "coo.editor.ids";
 const LIST = "coo.editor.list";
 const REGISTRY = c.LUA_REGISTRYINDEX;
 const DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz";
-// how deep a value read from lua may nest, as base.json reads it
+// how deep a value read from lua may nest
 const DEPTH = 256;
 
 /// a document's native side: its session (with no history until session() opens it) and its bake cache
@@ -104,24 +104,24 @@ fn newList(L: ?*State, n: usize) void {
     _ = c.lua_setmetatable(L, -2);
 }
 
-fn pushValue(L: ?*State, v: json.Value) void {
+fn pushValue(L: ?*State, v: Value) void {
     c.luaL_checkstack(L, 4, null);
     switch (v) {
-        .nil => c.lua_pushnil(L),
+        .null => c.lua_pushnil(L),
         .bool => |b| c.lua_pushboolean(L, @intFromBool(b)),
-        .int => |i| c.lua_pushinteger(L, i),
-        .float => |f| pushNumber(L, f),
+        .integer => |i| c.lua_pushinteger(L, i),
+        .float, .number_string => pushNumber(L, base.number(v).?),
         .string => |text| api.pushBytes(L, text),
-        .list => |list| {
-            newList(L, list.len);
-            for (list, 1..) |item, i| {
+        .array => |list| {
+            newList(L, list.items.len);
+            for (list.items, 1..) |item, i| {
                 pushValue(L, item);
                 c.lua_rawseti(L, -2, @intCast(i));
             }
         },
-        .map => |map| {
-            c.lua_createtable(L, 0, @intCast(map.keys.len));
-            for (map.keys, map.values) |key, item| {
+        .object => |map| {
+            c.lua_createtable(L, 0, @intCast(map.count()));
+            for (map.keys(), map.values()) |key, item| {
                 api.pushBytes(L, key);
                 pushValue(L, item);
                 c.lua_rawset(L, -3);
@@ -190,7 +190,7 @@ fn fillMeta(L: ?*State, meta: *const editor.Meta) void {
 
 fn setBlocks(L: ?*State, arena: Allocator, doc: *const Doc) Fail!void {
     if (doc.blocks) |text| {
-        pushValue(L, json.parse(arena, text) catch |err| switch (err) {
+        pushValue(L, base.parse(arena, text) catch |err| switch (err) {
             error.Json => return error.Malformed,
             error.OutOfMemory => return error.OutOfMemory,
         });
@@ -380,13 +380,13 @@ const Reader = struct {
     }
 
     // any lua value of a set: a table with keys 1..n is a list (an empty one too), else a map of string keys
-    fn value(self: Reader, i: c_int, depth: u16) Fail!json.Value {
+    fn value(self: Reader, i: c_int, depth: u16) Fail!Value {
         const L = self.L;
         switch (c.lua_type(L, i)) {
-            c.LUA_TNIL => return .nil,
+            c.LUA_TNIL => return .null,
             c.LUA_TBOOLEAN => return .{ .bool = c.lua_toboolean(L, i) != 0 },
             c.LUA_TNUMBER => return if (c.lua_isinteger(L, i) != 0)
-                .{ .int = c.lua_tointegerx(L, i, null) }
+                .{ .integer = c.lua_tointegerx(L, i, null) }
             else
                 .{ .float = c.lua_tonumberx(L, i, null) },
             c.LUA_TSTRING => {
@@ -400,20 +400,19 @@ const Reader = struct {
         c.luaL_checkstack(L, 4, null);
         const n = c.lua_rawlen(L, i);
         c.lua_pushnil(L);
-        if (c.lua_next(L, i) == 0) return .{ .list = &.{} };
+        if (c.lua_next(L, i) == 0) return base.list(&.{});
         c.lua_settop(L, -3);
         if (n > 0) {
-            const list = try self.arena.alloc(json.Value, n);
+            const list = try self.arena.alloc(Value, n);
             for (list, 1..) |*v, k| {
                 _ = c.lua_rawgeti(L, i, @intCast(k));
                 const got = self.value(c.lua_gettop(L), depth + 1);
                 c.lua_settop(L, -2);
                 v.* = try got;
             }
-            return .{ .list = list };
+            return base.list(list);
         }
-        var keys: std.ArrayList([]const u8) = .empty;
-        var values: std.ArrayList(json.Value) = .empty;
+        var map: std.json.ObjectMap = .empty;
         c.lua_pushnil(L);
         while (c.lua_next(L, i) != 0) {
             if (c.lua_type(L, -2) != c.LUA_TSTRING) return error.Malformed;
@@ -421,10 +420,9 @@ const Reader = struct {
             const key = c.lua_tolstring(L, -2, &len);
             const got = self.value(c.lua_gettop(L), depth + 1);
             c.lua_settop(L, -2);
-            try keys.append(self.arena, key[0..len]);
-            try values.append(self.arena, try got);
+            try map.put(self.arena, key[0..len], try got);
         }
-        return .{ .map = .{ .keys = keys.items, .values = values.items } };
+        return .{ .object = map };
     }
 
     fn op(self: Reader, t: c_int) Fail!Op {

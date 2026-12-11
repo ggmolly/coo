@@ -263,8 +263,8 @@ fn fanConvert(b: *Bench) !void {
                 var names = std.mem.tokenizeScalar(u8, Pez.file(&pez, "names.txt", arena).?, '\n');
                 while (names.next()) |name| try pez.names.put(arena, name, {});
                 // a manifest that is no table is none, as rpe.lua reads it
-                const info = base.json.parse(arena, Pez.file(&pez, "info.json", arena).?) catch .nil;
-                const offset = base.json.arith(if (info == .map) info.map.get("offset") else .nil) orelse 0;
+                const info = base.parse(arena, Pez.file(&pez, "info.json", arena).?) catch .null;
+                const offset = base.arith(base.get(info, "offset")) orelse 0;
                 const files: fan.Files = .{ .ctx = &pez, .has = Pez.has, .read = Pez.extra };
                 const pkg: fan.Package = .{
                     .offset = if (offset != 0) offset else null,

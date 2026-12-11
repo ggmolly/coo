@@ -285,24 +285,24 @@ test "each fixture decodes to its golden and encodes back to its own bytes" {
     const arena = state.allocator();
     inline for (.{ "v5", "v6", "v7", "v8" }, 5..) |name, version| {
         const data = @field(fixtures, name);
-        const golden = (try base.json.parse(arena, @field(fixtures, name ++ "_golden"))).map;
+        const golden = (try base.parse(arena, @field(fixtures, name ++ "_golden")));
         var diag: Diagnostic = .{};
         const r = try decode(arena, data, &diag);
         try testing.expect(current(data));
         try testing.expectEqual(version, r.header.version);
         try expectSameHeader(&r.header, &try header(arena, data, &diag));
 
-        const head = golden.get("header").map;
+        const head = base.get(golden, "header");
         inline for (headers.NAMES) |field| {
             const value = @field(r.header, field);
             switch (@TypeOf(value)) {
-                []const u8 => try testing.expectEqualStrings(head.get(field).string, value),
-                f32 => try testing.expectEqual(head.get(field).int, @as(u32, @bitCast(value))),
-                f64 => try testing.expectEqual(head.get(field).int, @as(i64, @bitCast(value))),
-                else => try testing.expectEqual(head.get(field).int, value),
+                []const u8 => try testing.expectEqualStrings(base.get(head, field).string, value),
+                f32 => try testing.expectEqual(base.get(head, field).integer, @as(u32, @bitCast(value))),
+                f64 => try testing.expectEqual(base.get(head, field).integer, @as(i64, @bitCast(value))),
+                else => try testing.expectEqual(base.get(head, field).integer, value),
             }
         }
-        const rows = golden.get("frames").list;
+        const rows = base.get(golden, "frames").array.items;
         try testing.expectEqual(rows.len, r.frames.len);
         for (rows, r.frames, r.clocks.?) |row, frame, clocks| {
             const touches = r.touches[frame.first..][0..frame.count];
@@ -316,15 +316,15 @@ test "each fixture decodes to its golden and encodes back to its own bytes" {
             for (touches, 0..) |touch, i| {
                 got[10 + 4 * i ..][0..4].* = .{ touch.id, touch.phase, try frames.units(touch.x, &diag), try frames.units(touch.y, &diag) };
             }
-            try testing.expectEqual(10 + 4 * touches.len, row.list.len);
-            for (row.list, got[0..row.list.len]) |want, value| try testing.expectEqual(want.int, value);
+            try testing.expectEqual(10 + 4 * touches.len, row.array.items.len);
+            for (row.array.items, got[0..row.array.items.len]) |want, value| try testing.expectEqual(want.integer, value);
         }
-        const happened = golden.get("events").list;
+        const happened = base.get(golden, "events").array.items;
         try testing.expectEqual(happened.len, r.events.len);
         for (happened, r.events) |want, event| {
-            try testing.expectEqual(want.list[0].int, event.kind);
-            try testing.expectEqual(want.list[1].int, event.frame);
-            try testing.expectEqual(want.list[2].int, event.mono);
+            try testing.expectEqual(want.array.items[0].integer, event.kind);
+            try testing.expectEqual(want.array.items[1].integer, event.frame);
+            try testing.expectEqual(want.array.items[2].integer, event.mono);
         }
 
         var out: std.ArrayList(u8) = .empty;

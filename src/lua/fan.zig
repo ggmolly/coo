@@ -1,7 +1,6 @@
 //! phigrospp.fan: fan charts converted for the game's lua
 const std = @import("std");
 const base = @import("base");
-const json = base.json;
 const fan = @import("fan");
 const phc = @import("phc");
 const api = @import("api.zig");
@@ -62,30 +61,28 @@ const Asker = struct {
 };
 
 // a value of the manifest as rpe.lua reads it: a table is neither a number nor "true"
-fn value(L: ?*c.lua_State, i: c_int) json.Value {
+fn value(L: ?*c.lua_State, i: c_int) std.json.Value {
     return switch (c.lua_type(L, i)) {
-        c.LUA_TNIL => .nil,
+        c.LUA_TNIL => .null,
         c.LUA_TBOOLEAN => .{ .bool = c.lua_toboolean(L, i) != 0 },
-        c.LUA_TNUMBER => if (c.lua_isinteger(L, i) != 0) .{ .int = c.lua_tointegerx(L, i, null) } else .{ .float = c.lua_tonumberx(L, i, null) },
+        c.LUA_TNUMBER => if (c.lua_isinteger(L, i) != 0) .{ .integer = c.lua_tointegerx(L, i, null) } else .{ .float = c.lua_tonumberx(L, i, null) },
         c.LUA_TSTRING => .{ .string = api.bytes(L, i) },
-        else => .{ .map = .{ .keys = &.{}, .values = &.{} } },
+        else => .{ .object = .empty },
     };
 }
 
 // the manifest's string keys and their values, which live as long as the table on the stack
-fn manifest(arena: std.mem.Allocator, L: ?*c.lua_State) std.mem.Allocator.Error!json.Value {
+fn manifest(arena: std.mem.Allocator, L: ?*c.lua_State) std.mem.Allocator.Error!std.json.Value {
     if (c.lua_type(L, INFO) != c.LUA_TTABLE) return value(L, INFO);
-    var keys: std.ArrayList([]const u8) = .empty;
-    var values: std.ArrayList(json.Value) = .empty;
+    var map: std.json.ObjectMap = .empty;
     c.lua_pushnil(L);
     while (c.lua_next(L, INFO) != 0) {
         if (c.lua_type(L, -2) == c.LUA_TSTRING) {
-            try keys.append(arena, api.bytes(L, -2));
-            try values.append(arena, value(L, -1));
+            try map.put(arena, api.bytes(L, -2), value(L, -1));
         }
         c.lua_settop(L, -2);
     }
-    return .{ .map = .{ .keys = keys.items, .values = values.items } };
+    return .{ .object = map };
 }
 
 // convert(source, pkg) -> .phc bytes, list of the file names its extras name

@@ -117,7 +117,7 @@ const Block = struct { arena: std.heap.ArenaAllocator, block: blocks.Block };
 
 /// one RawBlockArea as json -> a block handle, 0 and slot 0 the message when refused
 export fn coo_block_new(ptr: u32, len: u32) u32 {
-    const tree = base.json.parse(abi.arena(), abi.input(ptr, len)) catch |err| return none(switch (err) {
+    const tree = base.parse(abi.arena(), abi.input(ptr, len)) catch |err| return none(switch (err) {
         error.Json => "malformed",
         error.OutOfMemory => "out of memory",
     });

@@ -1,6 +1,8 @@
 //! the editor's document: a project of bpm points and lines of notes and events, lists kept sorted
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const base = @import("base");
 
 /// ticks per beat: 2^5 * 3^2 * 5 * 7, one official tick (1/32 beat) is 315
 pub const TPB = 10080;
@@ -308,3 +310,261 @@ pub const Ids = struct {
         return buf[0 .. 4 + zeros + text.len];
     }
 };
+
+const EvFile = struct { id: []const u8, start: f64, end: f64, from: f64, to: f64, ease: f64 };
+
+// project.json as std.json reads it: what the old editors may leave out is optional
+const File = struct {
+    id: []const u8,
+    meta: struct {
+        title: ?[]const u8 = null,
+        composer: ?[]const u8 = null,
+        charter: ?[]const u8 = null,
+        illustrator: ?[]const u8 = null,
+        cover: ?[]const u8 = null,
+        level: []const u8,
+        difficulty: f64,
+        bar: f64,
+        audio: ?struct { hash: []const u8, size: f64, type: []const u8 } = null,
+    },
+    offset: f64,
+    bpm: []const struct { id: []const u8, beat: f64, bpm: f64 },
+    lines: []const struct {
+        id: []const u8,
+        z: f64,
+        notes: []const struct { id: []const u8, type: f64, beat: f64, hold: f64, x: f64, above: bool, speed: f64 },
+        x: []const EvFile,
+        y: []const EvFile,
+        rotate: []const EvFile,
+        alpha: []const EvFile,
+        speed: []const EvFile,
+    },
+    blocks: ?[]const std.json.Value = null,
+};
+
+// the id of an object the document does not hold yet
+fn fresh(doc: *Doc, text: []const u8) error{ Malformed, OutOfMemory }!Id {
+    const id = try doc.intern(text);
+    if (id == .meta or id == .root or doc.where(id) != null) return error.Malformed;
+    return id;
+}
+
+fn fill(doc: *Doc, file: *const File) error{ Malformed, OutOfMemory }!void {
+    const meta = &file.meta;
+    inline for (.{ "title", "composer", "charter", "illustrator", "cover" }) |key| try doc.hold(&@field(doc.meta, key), @field(meta, key));
+    doc.meta.level = for (LEVELS) |known| {
+        if (std.mem.eql(u8, known, meta.level)) break known;
+    } else return error.Malformed;
+    doc.meta.difficulty = meta.difficulty;
+    doc.meta.bar = meta.bar;
+    if (meta.audio) |audio| {
+        const hash = try doc.gpa.dupe(u8, audio.hash);
+        errdefer doc.gpa.free(hash);
+        doc.meta.audio = .{ .hash = hash, .size = audio.size, .type = try doc.gpa.dupe(u8, audio.type) };
+    }
+    doc.offset = file.offset;
+    for (file.bpm) |b| _ = try doc.addBpm(.{ .id = try fresh(doc, b.id), .beat = b.beat, .bpm = b.bpm });
+    for (file.lines) |l| {
+        const at = try doc.addLine(.{ .id = try fresh(doc, l.id), .z = l.z });
+        for (l.notes) |n| {
+            if (!(n.type == 1 or n.type == 2 or n.type == 3 or n.type == 4)) return error.Malformed;
+            _ = try doc.addNote(at, .{ .id = try fresh(doc, n.id), .type = @intFromFloat(n.type), .beat = n.beat, .hold = n.hold, .x = n.x, .above = n.above, .speed = n.speed });
+        }
+        inline for (TRACKS) |track| for (@field(l, @tagName(track))) |e| {
+            _ = try doc.addEv(at, track, .{ .id = try fresh(doc, e.id), .start = e.start, .end = e.end, .from = e.from, .to = e.to, .ease = e.ease });
+        };
+    }
+    if (file.blocks) |blocks| doc.blocks = try std.json.Stringify.valueAlloc(doc.gpa, blocks, .{});
+}
+
+/// project.json, refusing a value of the wrong type, a missing one and an id held twice. a list out of order is
+/// sorted
+pub fn parse(gpa: Allocator, text: []const u8, diag: *base.Diagnostic) base.Error!Doc {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last };
+    const file = std.json.parseFromSliceLeaky(File, arena.allocator(), text, options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return diag.refuse("malformed"),
+    };
+    var doc: Doc = try .init(gpa, file.id);
+    errdefer doc.deinit();
+    fill(&doc, &file) catch |err| switch (err) {
+        error.Malformed => return diag.refuse("malformed"),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return doc;
+}
+
+// -0 as 0, as JSON.stringify writes it
+fn plain(x: f64) f64 {
+    return x + 0;
+}
+
+/// project.json, its keys in project.ts's declaration order
+pub fn write(doc: *const Doc, w: *Writer) Writer.Error!void {
+    var s: std.json.Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
+    const meta = &doc.meta;
+    try s.beginObject();
+    try s.objectField("v");
+    try s.write(1);
+    try s.objectField("id");
+    try s.write(doc.id);
+    try s.objectField("meta");
+    try s.write(.{
+        .title = meta.title,
+        .composer = meta.composer,
+        .charter = meta.charter,
+        .illustrator = meta.illustrator,
+        .level = meta.level,
+        .difficulty = plain(meta.difficulty),
+        .bar = plain(meta.bar),
+        .audio = meta.audio,
+        .cover = meta.cover,
+    });
+    try s.objectField("offset");
+    try s.write(plain(doc.offset));
+    try s.objectField("bpm");
+    try s.beginArray();
+    for (doc.bpm.items) |b| try s.write(.{ .id = doc.text(b.id), .beat = plain(b.beat), .bpm = plain(b.bpm) });
+    try s.endArray();
+    try s.objectField("lines");
+    try s.beginArray();
+    for (doc.lines.items) |*line| {
+        try s.beginObject();
+        try s.objectField("id");
+        try s.write(doc.text(line.id));
+        try s.objectField("z");
+        try s.write(plain(line.z));
+        try s.objectField("notes");
+        try s.beginArray();
+        for (line.notes.items) |n| try s.write(.{ .id = doc.text(n.id), .type = n.type, .beat = plain(n.beat), .hold = plain(n.hold), .x = plain(n.x), .above = n.above, .speed = plain(n.speed) });
+        try s.endArray();
+        inline for (TRACKS) |track| {
+            try s.objectField(@tagName(track));
+            try s.beginArray();
+            for (line.tracks[@backingInt(track)].items) |e| try s.write(.{ .id = doc.text(e.id), .start = plain(e.start), .end = plain(e.end), .from = plain(e.from), .to = plain(e.to), .ease = plain(e.ease) });
+            try s.endArray();
+        }
+        try s.endObject();
+    }
+    try s.endArray();
+    if (doc.blocks) |blocks| {
+        try s.objectField("blocks");
+        try s.print("{s}", .{blocks});
+    }
+    try s.endObject();
+}
+
+fn same(a: *const Doc, b: *const Doc) !void {
+    const t = std.testing;
+    try t.expectEqualStrings(a.id, b.id);
+    try t.expectEqualDeep(a.meta, b.meta);
+    try t.expectEqual(a.offset, b.offset);
+    try t.expectEqual(a.blocks == null, b.blocks == null);
+    if (a.blocks) |blocks| try t.expectEqualStrings(blocks, b.blocks.?);
+    try t.expectEqual(a.bpm.items.len, b.bpm.items.len);
+    for (a.bpm.items, b.bpm.items) |x, y| {
+        try t.expectEqualStrings(a.text(x.id), b.text(y.id));
+        try t.expectEqual(x.beat, y.beat);
+        try t.expectEqual(x.bpm, y.bpm);
+    }
+    try t.expectEqual(a.lines.items.len, b.lines.items.len);
+    for (a.lines.items, b.lines.items) |*x, *y| {
+        try t.expectEqualStrings(a.text(x.id), b.text(y.id));
+        try t.expectEqual(x.z, y.z);
+        try t.expectEqual(x.notes.items.len, y.notes.items.len);
+        for (x.notes.items, y.notes.items) |n, m| {
+            try t.expectEqualStrings(a.text(n.id), b.text(m.id));
+            var other = m;
+            other.id = n.id;
+            try t.expectEqual(n, other);
+        }
+        for (x.tracks, y.tracks) |ta, tb| {
+            try t.expectEqual(ta.items.len, tb.items.len);
+            for (ta.items, tb.items) |e, f| {
+                try t.expectEqualStrings(a.text(e.id), b.text(f.id));
+                var other = f;
+                other.id = e.id;
+                try t.expectEqual(e, other);
+            }
+        }
+    }
+}
+
+// every id is found where it is
+fn placed(doc: *const Doc) !void {
+    for (doc.bpm.items, 0..) |b, i| try std.testing.expectEqual(Where{ .line = 0, .list = .bpm, .index = @intCast(i) }, doc.where(b.id).?);
+    for (doc.lines.items, 0..) |*line, l| {
+        try std.testing.expectEqual(Where{ .line = 0, .list = .lines, .index = @intCast(l) }, doc.where(line.id).?);
+        for (line.notes.items, 0..) |n, i| try std.testing.expectEqual(Where{ .line = @intCast(l), .list = .notes, .index = @intCast(i) }, doc.where(n.id).?);
+        for (line.tracks, TRACKS) |track, name| for (track.items, 0..) |e, i| {
+            try std.testing.expectEqual(Where{ .line = @intCast(l), .list = listOf(name), .index = @intCast(i) }, doc.where(e.id).?);
+        };
+    }
+}
+
+// tick, secOf(tick), tickOf of that: model.lua's over altale's bpm
+const TIMES = [20][3]u64{
+    .{ 0x413b57c200000000, 0x404da0ec396e418f, 0x413b57c200000000 },
+    .{ 0x413a07b700000000, 0x404c34c98c98c98d, 0x413a07b700000000 },
+    .{ 0x4148e3e58de604d4, 0x405af892e2e75e5c, 0x4148e3e580000000 },
+    .{ 0x4130217325d59476, 0x40417aa9be434509, 0x4130217300000000 },
+    .{ 0x414164cbcba392e6, 0x4052d90a57ec088f, 0x414164cc00000000 },
+    .{ 0x413f419200000000, 0x4050ef3e0935e8b4, 0x413f419200000000 },
+    .{ 0x412f8334fb53615d, 0x404112cddfab24c5, 0x412f833400000000 },
+    .{ 0xc0dbc64b6ae4cd7a, 0xbfee18b33f012401, 0xc0dbc64000000000 },
+    .{ 0x4148575500000000, 0x405a60421976ecc4, 0x4148575500000000 },
+    .{ 0x4139b78027ec8e1f, 0x404bddde0920d6af, 0x4139b78000000000 },
+    .{ 0x414dbe3d427eeae2, 0x40602b6428d5eac2, 0x414dbe3d80000000 },
+    .{ 0x414a906d82c563c3, 0x405cc8eddc88f4a3, 0x414a906d80000000 },
+    .{ 0x4141996080000000, 0x40531204559aaf00, 0x4141996080000000 },
+    .{ 0x4143b89780000000, 0x40555ea4b4f5fa0a, 0x4143b89780000000 },
+    .{ 0x414cd32219185931, 0x405f42cabf74fc6f, 0x414cd32200000000 },
+    .{ 0x412f83f95fbe5c7e, 0x404113384760e828, 0x412f83fa00000000 },
+    .{ 0x412313ad7dd5e8ae, 0x4034abf15cbd87ea, 0x412313ae00000000 },
+    .{ 0x4143738957f10221, 0x405513d0b1a58752, 0x4143738980000000 },
+    .{ 0x41273600936dcec6, 0x403926bdb63d03d2, 0x4127360000000000 },
+    .{ 0x414393c22ca4d876, 0x405536bb1c0f00c6, 0x414393c200000000 },
+};
+
+test "a written project reads back the same, its lists follow what comes and goes, time is model.lua's" {
+    const gpa = std.testing.allocator;
+    var diag: base.Diagnostic = .{};
+    var first = try parse(gpa, @import("fixtures").altale, &diag);
+    defer first.deinit();
+    try std.testing.expect(first.lines.items.len > 1 and first.lines.items[0].notes.items.len > 1);
+    try placed(&first);
+
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try write(&first, &out.writer);
+    var second = try parse(gpa, out.written(), &diag);
+    defer second.deinit();
+    try same(&first, &second);
+
+    const time = @import("time.zig");
+    const marks = try time.tempo(gpa, first.bpm.items);
+    defer gpa.free(marks);
+    for (TIMES) |bits| {
+        const sec = time.secOf(marks, @bitCast(bits[0]));
+        try std.testing.expectEqual(bits[1], @as(u64, @bitCast(sec)));
+        try std.testing.expectEqual(bits[2], @as(u64, @bitCast(time.tickOf(marks, sec))));
+    }
+
+    // the first line goes last with what it holds, a note moves to the end, a bpm point and a line go
+    const lines: u32 = @intCast(second.lines.items.len);
+    try std.testing.expectEqual(lines - 1, second.moveLine(0, 1e9));
+    var note = second.lines.items[lines - 1].notes.items[0];
+    const notes: u32 = @intCast(second.lines.items[lines - 1].notes.items.len);
+    second.remove(second.where(note.id).?);
+    try std.testing.expectEqual(null, second.where(note.id));
+    note.beat = 1e9;
+    try std.testing.expectEqual(notes - 1, try second.addNote(lines - 1, note));
+    second.remove(second.where(second.bpm.items[0].id).?);
+    const gone = second.lines.items[0].notes.items[0].id;
+    second.remove(.{ .line = 0, .list = .lines, .index = 0 });
+    try std.testing.expectEqual(null, second.where(gone));
+    try std.testing.expectEqual(lines - 1, second.lines.items.len);
+    try placed(&second);
+}

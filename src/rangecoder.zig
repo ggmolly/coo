@@ -25,15 +25,34 @@ pub fn Model(comptime bits: u5, comptime floor: u16) type {
             return (range >> bits) * m.p;
         }
 
-        // the n-th bit moves the probability by 1 / (n + 2), so a model learns fast then settles
+        // the n-th bit moves the probability by 1 / (n + 2), so a model learns fast then settles. without branches,
+        // as a bit that can't be guessed would make the cpu throw work away
         inline fn update(m: *@This(), b: u1) void {
             const p: u32 = m.p;
-            const rate = @as(u32, m.n) + 2;
-            const next = if (b == 0) p + (ONE - p) / rate else p - p / rate;
+            const mask = 0 -% @as(u32, b);
+            const delta = over(((ONE - p) & ~mask) | (p & mask), RECIPROCALS[m.n]);
+            // delta negated for a 1
+            const next = p +% ((delta ^ mask) -% mask);
             m.p = @intCast(if (floor == 0) next else std.math.clamp(next, floor, ONE - floor));
             m.n = @min(m.n + 1, RATE_LIMIT);
         }
     };
+}
+
+// x / (n + 2) as x * RECIPROCALS[n] >> 32, exact for any x <= 2^16
+const RECIPROCALS = reciprocals: {
+    var all: [RATE_LIMIT + 1]u64 = undefined;
+    for (&all, 2..) |*r, rate| r.* = ((1 << 32) + @as(u64, rate) - 1) / rate;
+    break :reciprocals all;
+};
+
+inline fn over(x: u32, r: u64) u32 {
+    return @intCast(x * r >> 32);
+}
+
+// the range left by a bit: bound for a 0, range - bound for a 1
+inline fn split(range: u32, bound: u32, mask: u32) u32 {
+    return bound +% ((range -% bound -% bound) & mask);
 }
 
 pub fn Coder(comptime dir: Direction, comptime M: type) type {
@@ -77,14 +96,11 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
             }
 
             /// one adaptive bit, bound = (range >> bits) * p
-            pub fn bit(self: *Self, m: *M, b: u1) u1 {
+            pub fn bit(self: *Self, noalias m: *M, b: u1) u1 {
                 const bound = m.bound(self.range);
-                if (b == 0) {
-                    self.range = bound;
-                } else {
-                    self.low += bound;
-                    self.range -= bound;
-                }
+                const mask = 0 -% @as(u32, b);
+                self.low += bound & mask;
+                self.range = split(self.range, bound, mask);
                 self.normalize();
                 m.update(b);
                 return b;
@@ -140,15 +156,12 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
                 }
             }
 
-            pub fn bit(self: *Self, m: *M, _: u1) u1 {
+            pub fn bit(self: *Self, noalias m: *M, _: u1) u1 {
                 const bound = m.bound(self.range);
                 const b = @intFromBool(self.code >= bound);
-                if (b == 0) {
-                    self.range = bound;
-                } else {
-                    self.code -= bound;
-                    self.range -= bound;
-                }
+                const mask = 0 -% @as(u32, b);
+                self.code -= bound & mask;
+                self.range = split(self.range, bound, mask);
                 self.normalize();
                 m.update(b);
                 return b;
@@ -284,4 +297,10 @@ fn roundTrip(comptime M: type, comptime adaptive: u5, comptime Mant: type) !void
 test "what is encoded decodes to the same values" {
     try roundTrip(Model(16, 32), 2, Mantissa(Model(16, 32), 2));
     try roundTrip(Model(15, 0), 16, Sparse(Model(15, 0)));
+}
+
+test "a reciprocal divides as the division does" {
+    for (RECIPROCALS, 2..) |r, rate| {
+        for (0..(1 << 16) + 1) |x| try std.testing.expectEqual(x / rate, over(@intCast(x), r));
+    }
 }

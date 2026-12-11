@@ -235,16 +235,105 @@ fn chartOf(r: *Reader) base.json.Error!Chart {
     };
 }
 
+// an item of the chart's text is written straight into the writer's buffer, which holds ITEM bytes at least
+const ITEM = 512;
+
+const POW10 = pow10: {
+    var all: [20]u64 = undefined;
+    for (&all, 0..) |*p, i| p.* = std.math.pow(u64, 10, i);
+    break :pow10 all;
+};
+
+const Text = struct {
+    buf: []u8,
+    n: usize = 0,
+
+    fn begin(w: *Writer) Writer.Error!Text {
+        return .{ .buf = try w.writableSliceGreedy(ITEM) };
+    }
+
+    fn end(t: Text, w: *Writer) void {
+        w.advance(t.n);
+    }
+
+    fn put(t: *Text, comptime s: []const u8) void {
+        t.buf[t.n..][0..s.len].* = s[0..s.len].*;
+        t.n += s.len;
+    }
+
+    // m with a point before its last `point` digits, both under 10^16: the digits are made all at once with their
+    // leading zeros, then copied in 16-byte blocks whose overhang the next writes cover
+    fn digits(t: *Text, m: u64, point: usize) void {
+        const guess = (64 - @as(usize, @clz(m | 1))) * 1233 >> 12;
+        const len = @max(guess + @intFromBool(m >= POW10[guess]), point + 1);
+        var all: [48]u8 = undefined;
+        std.mem.writeInt(u64, all[16..24], eight(m / POW10[8]), .little);
+        std.mem.writeInt(u64, all[24..32], eight(m % POW10[8]), .little);
+        const out = t.buf[t.n..];
+        const whole = len - point;
+        out[0..16].* = all[32 - len ..][0..16].*;
+        if (point > 0) {
+            out[whole] = '.';
+            out[whole + 1 ..][0..16].* = all[32 - point ..][0..16].*;
+        }
+        t.n += len + @intFromBool(point > 0);
+    }
+
+    // the 8 digits of x < 10^8, first in the lowest byte: halved into 4, 2 then 1 digit lanes
+    fn eight(x: u64) u64 {
+        var v = x / 10000 | x % 10000 << 32;
+        const hundreds = (v * 10486 >> 20) & 0x7f_0000_007f;
+        v = hundreds | (v - hundreds * 100) << 16;
+        const tens = (v * 103 >> 10) & 0x000f_000f_000f_000f;
+        v = tens | (v - tens * 10) << 8;
+        return v + 0x3030_3030_3030_3030;
+    }
+
+    fn int(t: *Text, v: i64) void {
+        if (v < 0) t.put("-");
+        if (@abs(v) < POW10[16]) return t.digits(@abs(v), 0);
+        t.n += std.fmt.printInt(t.buf[t.n..], @abs(v), 10, .lower, .{});
+    }
+
+    // std's `{d}`, the usual values without its formatting
+    fn float(t: *Text, x: f32) void {
+        const a = @abs(x);
+        if (std.math.signbit(x)) t.put("-");
+        if (a < 1 << 24 and a == @floor(a)) return t.digits(@intFromFloat(a), 0);
+        const d = std.fmt.float.binaryToDecimal(u64, @as(u32, @bitCast(a)), 23, 8, false, &std.fmt.float.Backend64_TablesFull);
+        // a non-integer, not nan or inf
+        if (d.exponent < 0 and d.exponent > -16) return t.digits(d.mantissa, @intCast(-d.exponent));
+        t.n += (std.fmt.float.render(t.buf[t.n..], a, .{ .mode = .decimal }) catch unreachable).len;
+    }
+};
+
 // with all the keys of its kind, the game reads 0 for the floorPosition or start2/end2 an event doesn't have
 fn putTimed(w: *Writer, comptime key: []const u8, list: []const Event, comptime speed: bool) Writer.Error!void {
     try w.writeAll(",\"" ++ key ++ "\":[");
     for (list, 0..) |e, i| {
-        if (i > 0) try w.writeByte(',');
+        var t: Text = try .begin(w);
+        if (i > 0) t.put(",");
+        t.put("{\"startTime\":");
+        t.float(e.start);
+        t.put(",\"endTime\":");
+        t.float(e.end);
         if (speed) {
-            try w.print("{{\"startTime\":{d},\"endTime\":{d},\"value\":{d},\"floorPosition\":{d}}}", .{ e.start, e.end, e.a, e.b });
+            t.put(",\"value\":");
+            t.float(e.a);
+            t.put(",\"floorPosition\":");
+            t.float(e.b);
         } else {
-            try w.print("{{\"startTime\":{d},\"endTime\":{d},\"start\":{d},\"end\":{d},\"start2\":{d},\"end2\":{d}}}", .{ e.start, e.end, e.a, e.b, e.a2, e.b2 });
+            t.put(",\"start\":");
+            t.float(e.a);
+            t.put(",\"end\":");
+            t.float(e.b);
+            t.put(",\"start2\":");
+            t.float(e.a2);
+            t.put(",\"end2\":");
+            t.float(e.b2);
         }
+        t.put("}");
+        t.end(w);
     }
     try w.writeByte(']');
 }
@@ -252,8 +341,22 @@ fn putTimed(w: *Writer, comptime key: []const u8, list: []const Event, comptime 
 fn putNotes(w: *Writer, comptime key: []const u8, list: []const Note) Writer.Error!void {
     try w.writeAll(",\"" ++ key ++ "\":[");
     for (list, 0..) |q, i| {
-        if (i > 0) try w.writeByte(',');
-        try w.print("{{\"type\":{d},\"time\":{d},\"positionX\":{d},\"holdTime\":{d},\"speed\":{d},\"floorPosition\":{d}}}", .{ q.type, q.time, q.pos, q.hold, q.speed, q.fp });
+        var t: Text = try .begin(w);
+        if (i > 0) t.put(",");
+        t.put("{\"type\":");
+        t.int(q.type);
+        t.put(",\"time\":");
+        t.int(q.time);
+        t.put(",\"positionX\":");
+        t.float(q.pos);
+        t.put(",\"holdTime\":");
+        t.float(q.hold);
+        t.put(",\"speed\":");
+        t.float(q.speed);
+        t.put(",\"floorPosition\":");
+        t.float(q.fp);
+        t.put("}");
+        t.end(w);
     }
     try w.writeByte(']');
 }
@@ -261,10 +364,24 @@ fn putNotes(w: *Writer, comptime key: []const u8, list: []const Note) Writer.Err
 /// the chart as the game reads it (shortest decimals of its floats), without the note counts it computes itself.
 /// the block areas' text ends it
 pub fn writeJson(chart: *const Chart, w: *Writer) Writer.Error!void {
-    try w.print("{{\"formatVersion\":{d},\"offset\":{d},\"judgeLineList\":[", .{ chart.version, chart.offset });
+    // the text taken at once (a writer grows to 1.5 times what is asked, ~92 bytes an item): growing would copy it
+    // and touch new pages
+    var items: usize = 0;
+    for (chart.lines) |*l| items += 2 + l.speed.len + l.above.len + l.below.len + l.move.len + l.rotate.len + l.alpha.len;
+    _ = try w.writableSliceGreedy(64 * items);
+    var t: Text = try .begin(w);
+    t.put("{\"formatVersion\":");
+    t.int(chart.version);
+    t.put(",\"offset\":");
+    t.float(chart.offset);
+    t.put(",\"judgeLineList\":[");
+    t.end(w);
     for (chart.lines, 0..) |*l, j| {
-        if (j > 0) try w.writeByte(',');
-        try w.print("{{\"bpm\":{d}", .{l.bpm});
+        t = try .begin(w);
+        if (j > 0) t.put(",");
+        t.put("{\"bpm\":");
+        t.float(l.bpm);
+        t.end(w);
         try putTimed(w, "speedEvents", l.speed, true);
         try putNotes(w, "notesAbove", l.above);
         try putNotes(w, "notesBelow", l.below);

@@ -329,12 +329,10 @@ const Run = struct {
         write(&item, k, v);
         // its place in the list may depend on the key
         if (k == rankKey(w.list)) {
-            const at: Where = if (w.list == .lines)
-                .{ .line = 0, .list = .lines, .index = doc.moveLine(w.index, item.line.z) }
-            else at: {
-                doc.remove(w);
-                break :at try self.add(w.list, w.line, item);
-            };
+            const at: Where = .{ .line = w.line, .list = w.list, .index = switch (item) {
+                .line => |o| doc.moveLine(w.index, o.z),
+                inline else => |o| doc.rerank(@TypeOf(o), w, o),
+            } };
             if (at.index == w.index) {
                 try self.note(.{ .set = .{ .at = at, .id = id, .k = k } });
             } else {

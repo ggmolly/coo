@@ -199,7 +199,7 @@ fn eases(p: Knot) bool {
 }
 
 // curve is the knot's table: official ticks are integers, so k - p.s is one of its indexes. p eases
-fn value(p: Knot, curve: ?[]f64, k: f64) f64 {
+inline fn value(p: Knot, curve: ?[]f64, k: f64) f64 {
     if (k >= p.e) return p.to;
     const y = if (curve) |c| y: {
         const slot = &c[@intFromFloat(k - p.s)];

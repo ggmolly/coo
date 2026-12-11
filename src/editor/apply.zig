@@ -188,16 +188,20 @@ const Run = struct {
     dirty: ?*Dirty,
     log: ?*std.ArrayList(Change),
 
-    fn give(self: *Run, op: Op) Allocator.Error!void {
-        if (self.inv) |inv| try inv.append(self.doc.gpa, op);
+    inline fn give(self: *Run, op: Op) Allocator.Error!void {
+        // written in place: a copy through append stalls on the op just stored
+        if (self.inv) |inv| (try inv.addOne(self.doc.gpa)).* = op;
     }
 
-    fn note(self: *Run, change: Change) Allocator.Error!void {
-        if (self.log) |log| try log.append(self.doc.gpa, change);
+    inline fn note(self: *Run, change: Change) Allocator.Error!void {
+        if (self.log) |log| (try log.addOne(self.doc.gpa)).* = change;
     }
 
     fn touch(self: *Run, line: Id) Allocator.Error!void {
-        if (self.dirty) |dirty| try dirty.put(self.doc.gpa, line, {});
+        const dirty = self.dirty orelse return;
+        // ops come line by line: the last one touched needs no hashing
+        const lines = dirty.keys();
+        if (lines.len == 0 or lines[lines.len - 1] != line) try dirty.put(self.doc.gpa, line, {});
     }
 
     // the line a child at w is in

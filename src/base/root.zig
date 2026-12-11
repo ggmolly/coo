@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const num = @import("num.zig");
+pub const json = @import("json.zig");
 
 pub const Error = error{ Refused, OutOfMemory };
 
@@ -20,8 +21,8 @@ pub const Diagnostic = struct {
     }
 };
 
-/// json as fan, judge and the editor read it: slices into the text std.json's scanner reads, objects in their
-/// order (the last of duplicate keys wins)
+/// json as fan, judge and the editor read it: slices into the text, objects in their order (the last of duplicate
+/// keys wins)
 pub const Value = union(enum) {
     null,
     bool: bool,
@@ -71,69 +72,12 @@ pub const Map = struct {
     }
 };
 
-// lists and objects being read keep their items on shared stacks, copied out once complete
-const Parser = struct {
-    arena: Allocator,
-    scanner: std.json.Scanner,
-    items: std.ArrayList(Value) = .empty,
-    entries: std.ArrayList(Map.Entry) = .empty,
-
-    fn next(p: *Parser) !std.json.Token {
-        return p.scanner.nextAlloc(p.arena, .alloc_if_needed);
-    }
-
-    fn document(p: *Parser) !Value {
-        const root = try p.value(try p.next(), 0);
-        if (try p.next() != .end_of_document) return error.SyntaxError;
-        return root;
-    }
-
-    fn value(p: *Parser, token: std.json.Token, depth: u16) !Value {
-        switch (token) {
-            .null => return .null,
-            .true => return .{ .bool = true },
-            .false => return .{ .bool = false },
-            inline .string, .allocated_string => |text| return .{ .string = text },
-            inline .number, .allocated_number => |text| return switch (std.json.Value.parseFromNumberSlice(text)) {
-                .integer => |i| .{ .integer = i },
-                .float => |f| .{ .float = f },
-                else => .{ .number_string = text },
-            },
-            .array_begin => {
-                if (depth == 256) return error.SyntaxError;
-                const from = p.items.items.len;
-                while (true) {
-                    const got = try p.next();
-                    if (got == .array_end) break;
-                    const item = try p.value(got, depth + 1);
-                    try p.items.append(p.arena, item);
-                }
-                defer p.items.shrinkRetainingCapacity(from);
-                return .{ .array = .{ .items = try p.arena.dupe(Value, p.items.items[from..]) } };
-            },
-            .object_begin => {
-                if (depth == 256) return error.SyntaxError;
-                const from = p.entries.items.len;
-                while (true) switch (try p.next()) {
-                    .object_end => break,
-                    inline .string, .allocated_string => |key| {
-                        const item = try p.value(try p.next(), depth + 1);
-                        try p.entries.append(p.arena, .{ .key = key, .value = item });
-                    },
-                    else => unreachable,
-                };
-                defer p.entries.shrinkRetainingCapacity(from);
-                return .{ .object = .{ .entries = try p.arena.dupe(Map.Entry, p.entries.items[from..]) } };
-            },
-            else => unreachable,
-        }
-    }
-};
-
 /// json text as a tree, which points into it
-pub fn parse(arena: Allocator, text: []const u8) error{ Json, OutOfMemory }!Value {
-    var p: Parser = .{ .arena = arena, .scanner = .initCompleteInput(arena, text) };
-    return p.document() catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.Json;
+pub fn parse(arena: Allocator, text: []const u8) json.Error!Value {
+    var r: json.Reader = .{ .arena = arena, .text = text };
+    const root = try r.value(0);
+    try r.end();
+    return root;
 }
 
 /// a json number as f64, null for anything else. one too long for i64 or f64 (1e999) is a number_string
@@ -188,6 +132,7 @@ pub fn object(arena: Allocator, keys: []const []const u8, values: []const Value)
 
 test {
     _ = num;
+    _ = json;
 }
 
 test "json values read as lua reads them" {

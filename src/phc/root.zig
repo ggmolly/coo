@@ -58,24 +58,58 @@ pub fn encode(gpa: Allocator, chart: *const Chart, out: *std.ArrayList(u8)) Allo
     return container.encode(gpa, chart, out);
 }
 
-// a json number, never the string std's floats also take
+const Reader = base.json.Reader;
+
+// json read into T as std.json read it: an object's keys each once and none unknown, an optional one null or left out
+fn fromJson(comptime T: type, r: *Reader) base.json.Error!T {
+    switch (@typeInfo(T)) {
+        .optional => |o| {
+            if (r.peek() != 'n') return try fromJson(o.child, r);
+            try r.word("null");
+            return null;
+        },
+        .pointer => |p| {
+            var list: std.ArrayList(p.child) = .empty;
+            var more = try r.open('[');
+            while (more) : (more = try r.more('[')) try list.append(r.arena, try fromJson(p.child, r));
+            return list.toOwnedSlice(r.arena);
+        },
+        else => if (@hasDecl(T, "read")) return T.read(r),
+    }
+    const info = @typeInfo(T).@"struct";
+    var got: T = undefined;
+    var seen: [info.field_names.len]bool = @splat(false);
+    var more = try r.open('{');
+    while (more) : (more = try r.more('{')) {
+        switch (std.meta.stringToEnum(std.meta.FieldEnum(T), try r.key()) orelse return error.Json) {
+            inline else => |f| {
+                if (seen[@intFromEnum(f)]) return error.Json;
+                seen[@intFromEnum(f)] = true;
+                @field(got, @tagName(f)) = try fromJson(@FieldType(T, @tagName(f)), r);
+            },
+        }
+    }
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, F, attrs, i| {
+        if (!seen[i]) @field(got, name) = attrs.defaultValue(F) orelse return error.Json;
+    }
+    return got;
+}
+
+// a json number
 const Num = struct {
     x: f64,
 
-    pub fn jsonParse(arena: Allocator, source: *std.json.Scanner, _: std.json.ParseOptions) !Num {
-        return switch (try source.nextAlloc(arena, .alloc_if_needed)) {
-            inline .number, .allocated_number => |s| .{ .x = try std.fmt.parseFloat(f64, s) },
-            else => error.UnexpectedToken,
-        };
+    pub fn read(r: *Reader) error{Json}!Num {
+        return .{ .x = (try r.number()).value };
     }
 
-    fn float(n: Num) error{InvalidNumber}!f32 {
+    fn float(n: Num) error{Json}!f32 {
         const f: f32 = @floatCast(n.x);
-        return if (std.math.isFinite(f)) f else error.InvalidNumber;
+        return if (std.math.isFinite(f)) f else error.Json;
     }
 
-    fn int(n: Num) error{InvalidNumber}!i64 {
-        return if (n.x == @floor(n.x) and @abs(n.x) <= 9007199254740992.0) @intFromFloat(n.x) else error.InvalidNumber;
+    fn int(n: Num) error{Json}!i64 {
+        return if (n.x == @floor(n.x) and @abs(n.x) <= 9007199254740992.0) @intFromFloat(n.x) else error.Json;
     }
 };
 
@@ -88,8 +122,8 @@ fn Timed(comptime speed: bool) type {
     return extern struct {
         e: Event,
 
-        pub fn jsonParse(arena: Allocator, source: *std.json.Scanner, options: std.json.ParseOptions) !@This() {
-            const k = try std.json.innerParse(Keys, arena, source, options);
+        pub fn read(r: *Reader) base.json.Error!@This() {
+            const k = try fromJson(Keys, r);
             var e = std.mem.zeroes(Event);
             e.start = try k.startTime.float();
             e.end = try k.endTime.float();
@@ -100,7 +134,7 @@ fn Timed(comptime speed: bool) type {
             } else {
                 e.a = try k.start.float();
                 e.b = try k.end.float();
-                if ((k.start2 == null) != (k.end2 == null)) return error.MissingField;
+                if ((k.start2 == null) != (k.end2 == null)) return error.Json;
                 if (k.start2) |a2| e.a2 = try a2.float();
                 if (k.end2) |b2| e.b2 = try b2.float();
                 e.shape = @intFromBool(k.start2 != null);
@@ -113,11 +147,11 @@ fn Timed(comptime speed: bool) type {
 const NoteJson = extern struct {
     q: Note,
 
-    pub fn jsonParse(arena: Allocator, source: *std.json.Scanner, options: std.json.ParseOptions) !NoteJson {
+    pub fn read(r: *Reader) base.json.Error!NoteJson {
         const Keys = struct { type: Num, time: Num, positionX: Num, holdTime: Num, speed: Num, floorPosition: Num };
-        const k = try std.json.innerParse(Keys, arena, source, options);
+        const k = try fromJson(Keys, r);
         const kind = try k.type.int();
-        if (kind < 1 or kind > 4) return error.InvalidNumber;
+        if (kind < 1 or kind > 4) return error.Json;
         return .{ .q = .{ .type = @intCast(kind), .time = try k.time.int(), .pos = try k.positionX.float(), .hold = try k.holdTime.float(), .speed = try k.speed.float(), .fp = try k.floorPosition.float() } };
     }
 };
@@ -126,16 +160,12 @@ const NoteJson = extern struct {
 const Blocks = struct {
     text: []const u8,
 
-    pub fn jsonParse(_: Allocator, source: *std.json.Scanner, _: std.json.ParseOptions) !Blocks {
-        if (try source.peekNextTokenType() != .array_begin) return error.UnexpectedToken;
-        const from = source.cursor;
-        _ = try source.next();
-        if (try source.peekNextTokenType() == .array_end) {
-            _ = try source.next();
-            return .{ .text = "" };
-        }
-        try source.skipUntilStackHeight(source.stackHeight() - 1);
-        return .{ .text = source.input[from..source.cursor] };
+    pub fn read(r: *Reader) base.json.Error!Blocks {
+        if (r.peek() != '[') return error.Json;
+        const from = r.at;
+        try r.skip(0);
+        const empty = std.mem.trim(u8, r.text[from + 1 .. r.at - 1], " \t\n\r").len == 0;
+        return .{ .text = if (empty) "" else r.text[from..r.at] };
     }
 };
 
@@ -154,25 +184,23 @@ const LineJson = struct {
 
 const ChartJson = struct { formatVersion: Num, offset: Num, judgeLineList: []LineJson, numOfNotes: ?Num = null, blockAreaList: ?Blocks = null };
 
-/// phc.c read_chart's rules through std.json, refusing with `bad chart json at byte %d`. `text` may be freed once it
-/// returns
+/// phc.c read_chart's rules, refusing with `bad chart json at byte %d`. `text` may be freed once it returns
 pub fn parseJson(arena: Allocator, text: []const u8, diag: *Diagnostic) Error!Chart {
-    var scanner: std.json.Scanner = .initCompleteInput(arena, text);
-    var where: std.json.Diagnostics = .{};
-    scanner.enableDiagnostics(&where);
-    return chartOf(arena, &scanner) catch |err| switch (err) {
+    var r: Reader = .{ .arena = arena, .text = text };
+    return chartOf(&r) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => {
-            // the byte named is the token refused: an unknown key's value is past its colon
-            const skip = if (err == error.UnknownField) " \t\n\r:" else " \t\n\r";
-            const at = std.mem.findNonePos(u8, text, @intCast(where.getByteOffset()), skip) orelse text.len;
-            return diag.refusef(arena, "bad chart json at byte {d}", .{at});
+        // the byte named is the token refused
+        error.Json => {
+            _ = r.peek();
+            return diag.refusef(arena, "bad chart json at byte {d}", .{r.at});
         },
     };
 }
 
-fn chartOf(arena: Allocator, scanner: *std.json.Scanner) !Chart {
-    const got = try std.json.parseFromTokenSourceLeaky(ChartJson, arena, scanner, .{});
+fn chartOf(r: *Reader) base.json.Error!Chart {
+    const arena = r.arena;
+    const got = try fromJson(ChartJson, r);
+    try r.end();
     const lines = try arena.alloc(Line, got.judgeLineList.len);
     // a chart of more lines and list items than a file may hold is refused as the encoder's count does
     var items: usize = lines.len;
@@ -191,10 +219,10 @@ fn chartOf(arena: Allocator, scanner: *std.json.Scanner) !Chart {
         };
         if (line.counted) {
             for (counts, &line.counts) |n, *c| c.* = try n.?.int();
-        } else if (counts[0] != null or counts[1] != null or counts[2] != null) return error.MissingField;
+        } else if (counts[0] != null or counts[1] != null or counts[2] != null) return error.Json;
         items += line.speed.len + line.above.len + line.below.len + line.move.len + line.rotate.len + line.alpha.len;
     }
-    if (items > MAX_COUNT) return error.Overflow;
+    if (items > MAX_COUNT) return error.Json;
     const blocks = if (got.blockAreaList) |b| b.text else "";
     return .{
         .version = try got.formatVersion.int(),

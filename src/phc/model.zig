@@ -94,18 +94,23 @@ fn capped(r: i64, cap: u32) u32 {
 }
 
 // lagrange extrapolation at t through the last order+1 knots, in f64 (codec.py's _predict)
-fn predict(ht: *const [4]f64, hv: *const [4]f64, hn: usize, t: f64, order: usize) f64 {
+// lane j holds knot j's term and takes its factors in the order the scalar loop did
+fn predict(ht: *const [4]f64, hv: *const [4]f64, hn: usize, t: f64, comptime order: usize) f64 {
     const n = order + 1;
-    var s: f64 = 0;
-    for (hn - n..hn) |j| {
-        var w = hv[j];
-        for (hn - n..hn) |m| {
-            if (m == j) continue;
-            if (ht[j] == ht[m]) return hv[hn - 1];
-            w = w * ((t - ht[m]) / (ht[j] - ht[m]));
-        }
-        s = s + w;
+    const V = @Vector(n, f64);
+    const kt: V = ht[hn - n ..][0..n].*;
+    inline for (0..n) |j| inline for (j + 1..n) |m| if (kt[j] == kt[m]) return hv[hn - 1];
+    var w: V = hv[hn - n ..][0..n].*;
+    inline for (0..order) |step| {
+        const others = @shuffle(f64, kt, undefined, others: {
+            var mask: [n]i32 = undefined;
+            for (&mask, 0..) |*i, j| i.* = if (step < j) step else step + 1;
+            break :others mask;
+        });
+        w = w * ((@as(V, @splat(t)) - others) / (kt - others));
     }
+    var s: f64 = 0;
+    inline for (0..n) |j| s = s + w[j];
     return s;
 }
 
@@ -252,7 +257,8 @@ fn Codec(comptime Coder: type) type {
                         hn[c] = 1;
                     }
                     const k = hn[c];
-                    for (0..4) |o| pr[o] = if (o >= k) pr[o - 1] else if (o > 0) predict(kt, kv, k, te, o) else kv[k - 1];
+                    pr[0] = kv[k - 1];
+                    inline for (1..4) |o| pr[o] = if (o >= k) pr[o - 1] else predict(kt, kv, k, te, o);
                     const errs = &last[c];
                     var best: u32 = 0;
                     for (1..4) |o| {

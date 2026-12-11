@@ -96,12 +96,16 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
             /// `bit` with m.p read already
             pub inline fn bitOf(self: *Self, noalias m: *M, p: u32, b: u1) u1 {
                 const bound = M.bound(p, self.range);
+                // the update in each branch knows its bit
                 if (b == 1) {
                     self.low += bound;
                     self.range -= bound;
-                } else self.range = bound;
+                    m.update(p, 1);
+                } else {
+                    self.range = bound;
+                    m.update(p, 0);
+                }
                 self.normalize();
-                m.update(p, b);
                 return b;
             }
 
@@ -241,7 +245,9 @@ pub fn residual(coder: anytype, tree: anytype, comptime adaptive: u5, mant: anyt
     if (top > 0) {
         var model = &mant.kids(n, 0)[1];
         p = model.p;
-        for (1..@as(usize, top) + 1) |i| {
+        // unrolled: a runtime loop spills its state on every bit
+        inline for (1..@as(usize, adaptive) + 1) |i| {
+            if (i > top) break;
             const last = i == top;
             const kids = if (last) undefined else mant.kids(n, @intCast(m));
             const pair: [2]u32 = if (decoding and !last) .{ kids[0].p, kids[1].p } else undefined;

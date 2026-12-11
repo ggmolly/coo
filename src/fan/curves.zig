@@ -25,7 +25,7 @@ pub const Slice = struct { n: u8, l: f64, r: f64, from: f64, to: f64 };
 /// an easing as y(x), x from 0 to 1
 pub const Tween = union(enum) {
     curve: u8,
-    slice: Slice,
+    slice: *const Slice,
     bezier: *const Bezier,
     integral: *const speed.Integral,
 
@@ -58,10 +58,12 @@ pub fn easeOf(cx: Ctx, n: f64) Error!u8 {
 }
 
 /// easing n from l to r played as a whole (Phira's ClampedTween), nil when it doesn't move: Phira divides by 0 there
-pub fn slice(n: u8, l: f64, r: f64) ?Tween {
+pub fn slice(arena: std.mem.Allocator, n: u8, l: f64, r: f64) Error!?Tween {
     const from, const to = .{ ease.ease(n, l), ease.ease(n, r) };
     if (from == to) return null;
-    return .{ .slice = .{ .n = n, .l = l, .r = r, .from = from, .to = to } };
+    const s = try arena.create(Slice);
+    s.* = .{ .n = n, .l = l, .r = r, .from = from, .to = to };
+    return .{ .slice = s };
 }
 
 /// the bezier easing from (0, 0) to (1, 1) through { x1, y1, x2, y2 }, solved for x as Phira's BezierTween does
@@ -266,7 +268,7 @@ pub fn tween(cx: Ctx, e: Value, curves: *const Curves) Error!Picked {
     const l = min(1, max(0, json.number(clock.either(get(e, "easingLeft"), .{ .int = 0 })) orelse return cx.malformed()));
     const r = min(1, max(0, json.number(clock.either(get(e, "easingRight"), .{ .int = 1 })) orelse return cx.malformed()));
     if (n == 1 or l < EPS and @abs(r - 1) < EPS or l >= r) return .{ .y = curve(n), .n = n };
-    return .{ .y = slice(try easeOf(cx, n), l, r), .n = n, .l = l, .r = r };
+    return .{ .y = try slice(cx.arena, try easeOf(cx, n), l, r), .n = n, .l = l, .r = r };
 }
 
 /// a line run back far before its first event overflows (or is 0 times infinity: NaN), which Phira draws off any
@@ -349,7 +351,7 @@ pub fn extraChannel(cx: Ctx, events: []const Value, clk: Clock, c: ?usize, lead:
         const l = try cx.num(clock.either(get(e, "easingLeft"), .{ .int = 0 }));
         const r = try cx.num(clock.either(get(e, "easingRight"), .{ .int = 1 }));
         const whole = if (@abs(l) < EPS and @abs(r - 1) < EPS) curve(k) else null;
-        const y = whole orelse slice(try easeOf(cx, k), l, r);
+        const y = whole orelse try slice(cx.arena, try easeOf(cx, k), l, r);
         const start, const end = .{ get(e, "start"), get(e, "end") };
         keys[n] = .{ .t = try clk.sec(get(e, "startTime"), cx.diag), .v = try cx.num(if (c) |i| idx(start, i) else start), .y = y };
         keys[n + 1] = .{ .t = try clk.sec(get(e, "endTime"), cx.diag), .v = try cx.num(if (c) |i| idx(end, i) else end) };

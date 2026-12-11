@@ -25,10 +25,10 @@ const pi: f64 = std.math.pi;
 const SPEED = @as(f64, 2) / 9;
 
 /// the height a span adds while its speed runs straight from s to e (Phira's speed_linear_tween)
-pub fn straight(s: f64, e: f64) ?Tween {
+pub fn straight(arena: std.mem.Allocator, s: f64, e: f64) Error!?Tween {
     if (@abs(s - e) < EPS) return LINEAR;
-    if (@abs(s) > @abs(e)) return curves.slice(4, 0, 1 - e / s);
-    return curves.slice(5, s / e, 1);
+    if (@abs(s) > @abs(e)) return curves.slice(arena, 4, 0, 1 - e / s);
+    return curves.slice(arena, 5, s / e, 1);
 }
 
 /// the integrals of the in easings from 0 (Phira's INT_TWEEN_FUNCTIONS)
@@ -174,7 +174,7 @@ pub const Eased = struct { h: ?Tween, mean: f64 };
 
 /// the height an eased speed event adds and its mean speed (speed_segment_tween), its integral kept in `slot`.
 /// from RPE 1.7 (`modern`) the speed eases, before it the height does, scaled to the speeds at both ends
-fn eased(a: f64, b: f64, modern: bool, p: curves.Picked, slot: *Integral) Eased {
+fn eased(arena: std.mem.Allocator, a: f64, b: f64, modern: bool, p: curves.Picked, slot: *Integral) Error!Eased {
     var found: ?Integral = null;
     if (p.y) |y| {
         if (!modern) {
@@ -194,7 +194,7 @@ fn eased(a: f64, b: f64, modern: bool, p: curves.Picked, slot: *Integral) Eased 
         slot.* = i;
         return .{ .h = .{ .integral = slot }, .mean = i.mean };
     }
-    return .{ .h = straight(a, b), .mean = (a + b) / 2 };
+    return .{ .h = try straight(arena, a, b), .mean = (a + b) / 2 };
 }
 
 /// Phira's Anim as it plays: set_time moves its cursor on from where the last call left it, now() reads there
@@ -270,7 +270,7 @@ pub fn legacyHeights(cx: Ctx, layers: []const []const Value, clk: Clock, maxTime
         const a, const b = .{ pts.items[i - 1], pts.items[i] };
         // Phira's: the end itself would read the next event
         const s, const e = .{ speed(anims, a), speed(anims, b - 1e-4) };
-        keys[i - 1] = .{ .t = a, .v = f32r(height), .y = straight(s, e) };
+        keys[i - 1] = .{ .t = a, .v = f32r(height), .y = try straight(cx.arena, s, e) };
         height = height + (s + e) * (b - a) / 2;
     }
     keys[keys.len - 1] = .{ .t = maxTime, .v = f32r(height) };
@@ -313,14 +313,14 @@ pub fn easedHeights(cx: Ctx, layers: []const []const Value, clk: Clock, maxTime:
                 if (n == 0) {
                     try line.push(cx, s, to, LINEAR, a);
                 } else if (n > 1) {
-                    const h = eased(a, b, modern, try curves.tween(cx, e, all), slot);
+                    const h = try eased(cx.arena, a, b, modern, try curves.tween(cx, e, all), slot);
                     try line.push(cx, s, to, h.h, h.mean);
                 } else if (a * b < 0) {
                     const mid = s + (to - s) * (a / (a - b));
-                    try line.push(cx, s, mid, straight(a, 0), a / 2);
-                    try line.push(cx, mid, to, straight(0, b), b / 2);
+                    try line.push(cx, s, mid, try straight(cx.arena, a, 0), a / 2);
+                    try line.push(cx, mid, to, try straight(cx.arena, 0, b), b / 2);
                 } else {
-                    try line.push(cx, s, to, straight(a, b), (a + b) / 2);
+                    try line.push(cx, s, to, try straight(cx.arena, a, b), (a + b) / 2);
                 }
             }
             from, last = .{ to, b };

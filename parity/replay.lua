@@ -5,7 +5,9 @@
 --   encode  the decoded frames pushed into a recorder encode to the file's bytes (a file the old encoder does not
 --           give back either is skipped and listed). a seeded file, which the site wrote, decodes the same again
 --   chunk   rec:chunk(header, n) at 3 places and past the end is what the old phigrospp.replay.chunk logic builds
--- --fixtures writes fixtures/replay/v{5,6,7,8}.pigeon and their goldens as the old decode reads them
+-- --fixtures writes fixtures/replay/v{5,6,7,8}.pigeon and their goldens as the old decode reads them, the files
+-- written again by the old encoder without the device they were played on. --scrub does that to the files already
+-- in fixtures/replay and fixtures/judge
 
 dofile("parity/stubs.lua")
 require("replayfile")
@@ -236,7 +238,7 @@ local function dressed()
   return file.encode(h, list, events)
 end
 
-if mode == "--fixtures" then
+if mode == "--fixtures" or mode == "--scrub" then
   local function text(s)
     return '"' .. s:gsub('[%c"\\]', function(ch) return ("\\u%04x"):format(ch:byte()) end) .. '"'
   end
@@ -267,10 +269,28 @@ if mode == "--fixtures" then
     return ('{"header":{%s},\n"frames":[\n%s],\n"events":[%s]}\n'):format(table.concat(out, ","), table.concat(frames, ",\n"),
       table.concat(happened, ","))
   end
-  smallest[8] = dressed()
+  -- a file as the old encoder writes it, naming no device. a judged one keeps its screen: the judgement depends on it
+  local function scrub(data, judged)
+    local h, list, events = file.decode(data)
+    h.device, h.os = "test", "test"
+    if not judged then h.width, h.height, h.dpi = 1920, 1080, 320.0 end
+    local out = file.encode(h, list, events)
+    assert(out:byte(7) == h.version and record(list, events):encode(h) == out, "the encoders differ")
+    return out
+  end
+  if mode == "--scrub" then
+    for version = 5, 8 do smallest[version] = host.read(("%sv%d.pigeon"):format(FIXTURES, version)) end
+    for _, name in ipairs({ "plain", "blocks" }) do
+      local path = ("fixtures/judge/%s.pigeon"):format(name)
+      host.write(path, scrub(host.read(path), true))
+    end
+  else
+    smallest[8] = dressed()
+  end
   for version = 5, 8 do
-    host.write(("%sv%d.pigeon"):format(FIXTURES, version), smallest[version])
-    host.write(("%sv%d.json"):format(FIXTURES, version), golden(smallest[version]))
+    local data = scrub(smallest[version])
+    host.write(("%sv%d.pigeon"):format(FIXTURES, version), data)
+    host.write(("%sv%d.json"):format(FIXTURES, version), golden(data))
   end
   os.exit(0)
 end

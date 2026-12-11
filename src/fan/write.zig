@@ -2,7 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const clock = @import("clock.zig");
 
 const Ctx = clock.Ctx;
@@ -112,6 +112,15 @@ pub const Fit = struct {
         if (!std.math.isFinite(x)) {
             t.bad = true;
             return 0;
+        }
+        const near: f32 = @floatCast(x);
+        // %.9g moves x by 5e-9 of it at most: with no f32 midpoint that close, it rounds as x does
+        if (std.math.isNormal(near) and @abs(near) < std.math.floatMax(f32)) {
+            const a: f64 = @abs(near);
+            const up = @as(f64, std.math.nextAfter(f32, @abs(near), std.math.inf(f32))) - a;
+            const down = a - @as(f64, std.math.nextAfter(f32, @abs(near), 0));
+            const ax = @abs(x);
+            if (@min(a + up / 2 - ax, ax - (a - down / 2)) > 6e-9 * ax) return near;
         }
         const f: f32 = @floatCast(g9(x));
         if (!std.math.isFinite(f)) t.bad = true;

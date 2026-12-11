@@ -61,7 +61,7 @@ const Asker = struct {
 };
 
 // a value of the manifest as rpe.lua reads it: a table is neither a number nor "true"
-fn value(L: ?*c.lua_State, i: c_int) std.json.Value {
+fn value(L: ?*c.lua_State, i: c_int) base.Value {
     return switch (c.lua_type(L, i)) {
         c.LUA_TNIL => .null,
         c.LUA_TBOOLEAN => .{ .bool = c.lua_toboolean(L, i) != 0 },
@@ -72,17 +72,17 @@ fn value(L: ?*c.lua_State, i: c_int) std.json.Value {
 }
 
 // the manifest's string keys and their values, which live as long as the table on the stack
-fn manifest(arena: std.mem.Allocator, L: ?*c.lua_State) std.mem.Allocator.Error!std.json.Value {
+fn manifest(arena: std.mem.Allocator, L: ?*c.lua_State) std.mem.Allocator.Error!base.Value {
     if (c.lua_type(L, INFO) != c.LUA_TTABLE) return value(L, INFO);
-    var map: std.json.ObjectMap = .empty;
+    var entries: std.ArrayList(base.Map.Entry) = .empty;
     c.lua_pushnil(L);
     while (c.lua_next(L, INFO) != 0) {
         if (c.lua_type(L, -2) == c.LUA_TSTRING) {
-            try map.put(arena, api.bytes(L, -2), value(L, -1));
+            try entries.append(arena, .{ .key = api.bytes(L, -2), .value = value(L, -1) });
         }
         c.lua_settop(L, -2);
     }
-    return .{ .object = map };
+    return .{ .object = .{ .entries = entries.items } };
 }
 
 // convert(source, pkg) -> .phc bytes, list of the file names its extras name

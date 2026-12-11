@@ -3,7 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const doc_zig = @import("doc.zig");
 const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
@@ -492,10 +492,9 @@ fn own(arena: Allocator, v: Value) Allocator.Error!Value {
             break :list base.list(out);
         },
         .object => |m| map: {
-            var map: std.json.ObjectMap = .empty;
-            try map.ensureTotalCapacity(arena, m.count());
-            for (m.keys(), m.values()) |key, item| map.putAssumeCapacity(try arena.dupe(u8, key), try own(arena, item));
-            break :map .{ .object = map };
+            const out = try arena.alloc(base.Map.Entry, m.entries.len);
+            for (m.entries, out) |e, *slot| slot.* = .{ .key = try arena.dupe(u8, e.key), .value = try own(arena, e.value) };
+            break :map .{ .object = .{ .entries = out } };
         },
     };
 }

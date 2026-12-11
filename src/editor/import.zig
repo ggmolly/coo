@@ -93,7 +93,7 @@ fn speedAt(line: *const phc.Line, t: f64) f64 {
 }
 
 // a json value written as JSON.stringify writes it, each number as f32 as phc.ts reads the block areas
-fn frounded(w: *Writer, v: std.json.Value) Writer.Error!void {
+fn frounded(w: *Writer, v: base.Value) Writer.Error!void {
     switch (v) {
         .integer, .float, .number_string => try base.writeNumber(w, f32r(base.number(v).?)),
         .array => |list| {
@@ -106,11 +106,11 @@ fn frounded(w: *Writer, v: std.json.Value) Writer.Error!void {
         },
         .object => |m| {
             try w.writeByte('{');
-            for (m.keys(), m.values(), 0..) |key, item, i| {
+            for (m.entries, 0..) |e, i| {
                 if (i > 0) try w.writeByte(',');
-                try std.json.Stringify.encodeJsonString(key, .{}, w);
+                try std.json.Stringify.encodeJsonString(e.key, .{}, w);
                 try w.writeByte(':');
-                try frounded(w, item);
+                try frounded(w, e.value);
             }
             try w.writeByte('}');
         },

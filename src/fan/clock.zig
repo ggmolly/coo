@@ -3,7 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 
 pub const Error = base.Error;
 pub const Diagnostic = base.Diagnostic;

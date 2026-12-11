@@ -1,7 +1,7 @@
 //! rpe.lua's reading of extra.json: effects and videos
 const std = @import("std");
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const clock = @import("clock.zig");
 const curves = @import("curves.zig");
 const bake = @import("bake.zig");
@@ -264,8 +264,8 @@ fn vars(x: *const Extra, o: *Out, all: Value, s: f64, f: f64) Error!void {
     switch (all) {
         .object => |m| {
             // the names pairs() gives: none whose value is null
-            var vars_: std.ArrayList(Var) = try .initCapacity(cx.arena, m.count());
-            for (m.keys(), m.values()) |name, value| if (value != .null) vars_.appendAssumeCapacity(.{ .name = name, .value = value });
+            var vars_: std.ArrayList(Var) = try .initCapacity(cx.arena, m.entries.len);
+            for (m.entries) |e| if (e.value != .null) vars_.appendAssumeCapacity(.{ .name = e.key, .value = e.value });
             // names are unique: a total order
             std.sort.pdq(Var, vars_.items, {}, Var.lessThan);
             for (vars_.items) |v| {

@@ -28,23 +28,23 @@ pub const Block = struct {
 };
 
 // what is not a number is NaN, as js's undefined in arithmetic
-fn number(v: std.json.Value, key: []const u8, rounded: bool) f64 {
+fn number(v: base.Value, key: []const u8, rounded: bool) f64 {
     const x = base.number(base.get(v, key)) orelse return std.math.nan(f64);
     return if (rounded) f(x) else x;
 }
 
-fn vec(v: std.json.Value, key: []const u8, rounded: bool) Vec {
+fn vec(v: base.Value, key: []const u8, rounded: bool) Vec {
     const p = base.get(v, key);
     return .{ .x = number(p, "x", rounded), .y = number(p, "y", rounded) };
 }
 
-fn list(v: std.json.Value, key: []const u8) []const std.json.Value {
+fn list(v: base.Value, key: []const u8) []const base.Value {
     const l = base.get(v, key);
     return if (l == .array) l.array.items else &.{};
 }
 
 // js's truthiness of a decoded value
-fn truthy(v: std.json.Value, rounded: bool) bool {
+fn truthy(v: base.Value, rounded: bool) bool {
     return switch (v) {
         .null => false,
         .bool => |b| b,
@@ -59,7 +59,7 @@ fn truthy(v: std.json.Value, rounded: bool) bool {
 
 /// one entry of a blockAreaList, its numbers rounded with f32r when `rounded` (read from a .phc, as phc.ts does).
 /// a field of the wrong kind reads as js's undefined
-pub fn parse(arena: Allocator, value: std.json.Value, rounded: bool) Allocator.Error!Block {
+pub fn parse(arena: Allocator, value: base.Value, rounded: bool) Allocator.Error!Block {
     const rotate = list(value, "rotateEvents");
     const move = list(value, "moveEvents");
     const scale = list(value, "scaleEvents");

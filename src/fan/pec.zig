@@ -3,7 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const clock = @import("clock.zig");
 
 pub const Error = base.Error;
@@ -154,10 +154,9 @@ fn beat(arena: Allocator, b: Value) Allocator.Error!Value {
 
 // the keys of a table with their values, nil ones left out
 fn table(arena: Allocator, keys: []const []const u8, values: []const Value) Allocator.Error!Value {
-    var map: std.json.ObjectMap = .empty;
-    try map.ensureTotalCapacity(arena, keys.len);
-    for (keys, values) |key, value| if (value != .null) map.putAssumeCapacity(key, value);
-    return .{ .object = map };
+    var entries: std.ArrayList(base.Map.Entry) = try .initCapacity(arena, keys.len);
+    for (keys, values) |key, value| if (value != .null) entries.appendAssumeCapacity(.{ .key = key, .value = value });
+    return .{ .object = .{ .entries = entries.items } };
 }
 
 // the index of the line, made with those before it when new. lua indexes a missing line (an error) for an id

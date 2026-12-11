@@ -25,7 +25,7 @@ pub const Package = struct {
     /// offset). null or 0 leaves the chart's own
     offset: ?f64 = null,
     /// the manifest's table
-    info: std.json.Value = .null,
+    info: base.Value = .null,
     /// extra.json's text
     extra: ?[]const u8 = null,
     files: ?*const Files = null,
@@ -41,7 +41,7 @@ pub const Files = struct {
 };
 
 /// the chart (RPE json) as an official chart with its extras: rpe.lua's convert, whole
-pub fn convert(arena: Allocator, chart: std.json.Value, pkg: *const Package, diag: *Diagnostic) Error!phc.Chart {
+pub fn convert(arena: Allocator, chart: base.Value, pkg: *const Package, diag: *Diagnostic) Error!phc.Chart {
     return bake.convert(arena, chart, pkg, diag);
 }
 
@@ -129,7 +129,7 @@ fn isBuiltin(sound: []const u8) bool {
     return false;
 }
 
-fn named(arena: Allocator, out: *std.ArrayList([]const u8), v: std.json.Value) Allocator.Error!void {
+fn named(arena: Allocator, out: *std.ArrayList([]const u8), v: base.Value) Allocator.Error!void {
     if (v == .string) try out.append(arena, v.string);
 }
 
@@ -149,7 +149,7 @@ const testing = std.testing;
 const fixtures = @import("fixtures");
 
 // a chart and its extras as json, floats within the old path's %.9g rounding
-fn expectNear(want: std.json.Value, got: std.json.Value) !void {
+fn expectNear(want: base.Value, got: base.Value) !void {
     if (base.number(want)) |x| {
         const y = base.number(got) orelse return error.TestUnexpectedResult;
         if (!(@abs(x - y) <= 1e-6 * @max(1, @abs(x)))) return error.TestUnexpectedResult;
@@ -162,9 +162,11 @@ fn expectNear(want: std.json.Value, got: std.json.Value) !void {
             for (list.items, got.array.items) |x, y| try expectNear(x, y);
         },
         .object => |map| {
-            try testing.expectEqual(map.count(), got.object.count());
-            for (map.keys(), got.object.keys()) |x, y| try testing.expectEqualStrings(x, y);
-            for (map.values(), got.object.values()) |x, y| try expectNear(x, y);
+            try testing.expectEqual(map.entries.len, got.object.entries.len);
+            for (map.entries, got.object.entries) |x, y| {
+                try testing.expectEqualStrings(x.key, y.key);
+                try expectNear(x.value, y.value);
+            }
         },
         .string => |s| try testing.expectEqualStrings(s, got.string),
         .bool => |b| try testing.expectEqual(b, got.bool),
@@ -172,7 +174,7 @@ fn expectNear(want: std.json.Value, got: std.json.Value) !void {
     }
 }
 
-fn treeOf(a: Allocator, file: []const u8) !std.json.Value {
+fn treeOf(a: Allocator, file: []const u8) !base.Value {
     var diag: Diagnostic = .{};
     const chart = try phc.decode(a, file, &diag);
     var out: std.Io.Writer.Allocating = .init(a);

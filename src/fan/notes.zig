@@ -1,7 +1,7 @@
 //! rpe.lua's notes: their official values, how one looks when it isn't the default, and their text
 const std = @import("std");
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const phc = @import("phc");
 const clock = @import("clock.zig");
 const bake = @import("bake.zig");

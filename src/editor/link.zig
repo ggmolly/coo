@@ -55,7 +55,7 @@ pub fn outcome(mine: Have, theirs: Have) Outcome {
     return .{ .what = .ask, .side = .none };
 }
 
-fn held(text: ?[]const u8) std.json.Value {
+fn held(text: ?[]const u8) base.Value {
     return if (text) |s| .{ .string = s } else .null;
 }
 
@@ -69,11 +69,11 @@ pub fn snapshot(arena: Allocator, doc: *const Doc) Allocator.Error![]Op {
     var ops: std.ArrayList(Op) = try .initCapacity(arena, count);
     // the root's keys in project.ts's order, as Object.entries gives them
     const meta = &doc.meta;
-    const audio: std.json.Value = if (meta.audio) |a|
+    const audio: base.Value = if (meta.audio) |a|
         try base.object(arena, &.{ "hash", "size", "type" }, &.{ .{ .string = a.hash }, .{ .float = a.size }, .{ .string = a.type } })
     else
         .null;
-    const values = [_]std.json.Value{
+    const values = [_]base.Value{
         held(meta.title),       held(meta.composer),       held(meta.charter),
         held(meta.illustrator), .{ .string = meta.level }, .{ .float = meta.difficulty },
         .{ .float = meta.bar }, audio,                     held(meta.cover),

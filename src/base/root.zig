@@ -1,7 +1,6 @@
 //! what every package shares: exact numbers, and json values read as lua and js read them
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
 
 pub const num = @import("num.zig");
 
@@ -21,12 +20,120 @@ pub const Diagnostic = struct {
     }
 };
 
-/// json text as std.json's tree, the last of duplicate keys kept
+/// json as fan, judge and the editor read it: slices into the text std.json's scanner reads, objects in their
+/// order (the last of duplicate keys wins)
+pub const Value = union(enum) {
+    null,
+    bool: bool,
+    integer: i64,
+    float: f64,
+    /// a number too long for i64 or f64 (1e999)
+    number_string: []const u8,
+    string: []const u8,
+    array: struct { items: []const Value },
+    object: Map,
+
+    pub fn jsonStringify(v: Value, s: anytype) !void {
+        switch (v) {
+            .null => try s.write(null),
+            .number_string => |text| try s.print("{s}", .{text}),
+            .array => |a| {
+                try s.beginArray();
+                for (a.items) |item| try s.write(item);
+                try s.endArray();
+            },
+            .object => |m| {
+                try s.beginObject();
+                for (m.entries) |e| {
+                    try s.objectField(e.key);
+                    try s.write(e.value);
+                }
+                try s.endObject();
+            },
+            inline .bool, .integer, .float, .string => |x| try s.write(x),
+        }
+    }
+};
+
+pub const Map = struct {
+    entries: []const Entry,
+
+    pub const Entry = struct { key: []const u8, value: Value };
+    pub const empty: Map = .{ .entries = &.{} };
+
+    pub fn get(m: Map, key: []const u8) ?Value {
+        var i = m.entries.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, m.entries[i].key, key)) return m.entries[i].value;
+        }
+        return null;
+    }
+};
+
+// lists and objects being read keep their items on shared stacks, copied out once complete
+const Parser = struct {
+    arena: Allocator,
+    scanner: std.json.Scanner,
+    items: std.ArrayList(Value) = .empty,
+    entries: std.ArrayList(Map.Entry) = .empty,
+
+    fn next(p: *Parser) !std.json.Token {
+        return p.scanner.nextAlloc(p.arena, .alloc_if_needed);
+    }
+
+    fn document(p: *Parser) !Value {
+        const root = try p.value(try p.next(), 0);
+        if (try p.next() != .end_of_document) return error.SyntaxError;
+        return root;
+    }
+
+    fn value(p: *Parser, token: std.json.Token, depth: u16) !Value {
+        switch (token) {
+            .null => return .null,
+            .true => return .{ .bool = true },
+            .false => return .{ .bool = false },
+            inline .string, .allocated_string => |text| return .{ .string = text },
+            inline .number, .allocated_number => |text| return switch (std.json.Value.parseFromNumberSlice(text)) {
+                .integer => |i| .{ .integer = i },
+                .float => |f| .{ .float = f },
+                else => .{ .number_string = text },
+            },
+            .array_begin => {
+                if (depth == 256) return error.SyntaxError;
+                const from = p.items.items.len;
+                while (true) {
+                    const got = try p.next();
+                    if (got == .array_end) break;
+                    const item = try p.value(got, depth + 1);
+                    try p.items.append(p.arena, item);
+                }
+                defer p.items.shrinkRetainingCapacity(from);
+                return .{ .array = .{ .items = try p.arena.dupe(Value, p.items.items[from..]) } };
+            },
+            .object_begin => {
+                if (depth == 256) return error.SyntaxError;
+                const from = p.entries.items.len;
+                while (true) switch (try p.next()) {
+                    .object_end => break,
+                    inline .string, .allocated_string => |key| {
+                        const item = try p.value(try p.next(), depth + 1);
+                        try p.entries.append(p.arena, .{ .key = key, .value = item });
+                    },
+                    else => unreachable,
+                };
+                defer p.entries.shrinkRetainingCapacity(from);
+                return .{ .object = .{ .entries = try p.arena.dupe(Map.Entry, p.entries.items[from..]) } };
+            },
+            else => unreachable,
+        }
+    }
+};
+
+/// json text as a tree, which points into it
 pub fn parse(arena: Allocator, text: []const u8) error{ Json, OutOfMemory }!Value {
-    return std.json.parseFromSliceLeaky(Value, arena, text, .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.Json,
-    };
+    var p: Parser = .{ .arena = arena, .scanner = .initCompleteInput(arena, text) };
+    return p.document() catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.Json;
 }
 
 /// a json number as f64, null for anything else. one too long for i64 or f64 (1e999) is a number_string
@@ -67,17 +174,16 @@ pub fn writeNumber(w: *std.Io.Writer, x: f64) std.Io.Writer.Error!void {
     try w.print("{d}", .{x + 0});
 }
 
-/// a list of std.json's tree made of `values`, which it never grows
+/// a list of `values`
 pub fn list(values: []const Value) Value {
-    return .{ .array = .{ .items = @constCast(values), .capacity = values.len, .allocator = undefined, .pointer_stability = .{} } };
+    return .{ .array = .{ .items = values } };
 }
 
-/// an object of std.json's tree, its keys in this order
+/// an object of these keys and values, in this order
 pub fn object(arena: Allocator, keys: []const []const u8, values: []const Value) Allocator.Error!Value {
-    var map: std.json.ObjectMap = .empty;
-    try map.ensureTotalCapacity(arena, keys.len);
-    for (keys, values) |key, value| map.putAssumeCapacity(key, value);
-    return .{ .object = map };
+    const entries = try arena.alloc(Map.Entry, keys.len);
+    for (entries, keys, values) |*e, key, value| e.* = .{ .key = key, .value = value };
+    return .{ .object = .{ .entries = entries } };
 }
 
 test {

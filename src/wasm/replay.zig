@@ -86,7 +86,7 @@ export fn coo_replay_decode(ptr: u32, len: u32, signed: u32) u32 {
 // the header as `json` writes it, as headers.gather's source
 const Object = struct {
     floats: []const u8,
-    map: std.json.Value,
+    map: base.Value,
 
     pub fn get(self: Object, comptime name: [:0]const u8) headers.Given {
         if (comptime isFloat(name))

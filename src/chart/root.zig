@@ -116,7 +116,7 @@ pub fn speedAt(speed: *SpeedTrack, t: f64) f64 {
 }
 
 
-fn bit(v: std.json.Value) u64 {
+fn bit(v: base.Value) u64 {
     return @bitCast(base.number(v).?);
 }
 

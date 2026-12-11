@@ -117,7 +117,7 @@ fn items(gpa: Allocator, doc: *const Doc, sel: []const Id) Allocator.Error!std.A
     return found;
 }
 
-fn value(x: anytype) std.json.Value {
+fn value(x: anytype) base.Value {
     return switch (@TypeOf(x)) {
         bool => .{ .bool = x },
         u8 => .{ .float = @floatFromInt(x) },

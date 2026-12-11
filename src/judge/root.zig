@@ -196,7 +196,7 @@ fn byRealTime(notes: []const Note, a: u32, b: u32) i32 {
 }
 
 // the extras the judge reads: the play area's aspect and the notes' reach
-fn extrasOf(arena: Allocator, chart: *const phc.Chart) Allocator.Error!std.json.Value {
+fn extrasOf(arena: Allocator, chart: *const phc.Chart) Allocator.Error!base.Value {
     const text = chart.extras orelse return .null;
     return base.parse(arena, text) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -204,7 +204,7 @@ fn extrasOf(arena: Allocator, chart: *const phc.Chart) Allocator.Error!std.json.
     };
 }
 
-fn listOf(v: std.json.Value) []const std.json.Value {
+fn listOf(v: base.Value) []const base.Value {
     return if (v == .array) v.array.items else &.{};
 }
 
@@ -949,7 +949,7 @@ pub fn timingAccuracy(hits: []const Hit, mods: u32) ?f64 {
     return (sum / timed) * 100;
 }
 
-fn bitsOf(v: std.json.Value) !f64 {
+fn bitsOf(v: base.Value) !f64 {
     return @bitCast(try std.fmt.parseInt(u64, v.string, 16));
 }
 
@@ -957,7 +957,7 @@ fn expectSame(want: f64, got: f64) !void {
     try std.testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(got)));
 }
 
-fn expectGolden(golden: std.json.Value, judging: *const Judge, mods: u32) !void {
+fn expectGolden(golden: base.Value, judging: *const Judge, mods: u32) !void {
     const result = judging.result();
     const tally = [8]f64{ result.score, result.maxcombo, result.perfect, result.good, result.bad, result.miss, result.early, result.late };
     for (base.get(golden, "tally").array.items, tally) |want, got| try expectSame(try bitsOf(want), got);

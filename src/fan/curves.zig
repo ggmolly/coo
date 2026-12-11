@@ -1,7 +1,7 @@
 //! rpe.lua's beziers and tweens, and the keys of a line's events as Phira plays them
 const std = @import("std");
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const ease = @import("ease");
 const clock = @import("clock.zig");
 const speed = @import("speed.zig");
@@ -172,7 +172,7 @@ pub fn layersOf(cx: Ctx, l: Value) Error![]const Value {
     switch (layers) {
         .null => return &.{},
         .object => |m| {
-            for (m.values()) |v| if (v != .null) return cx.malformed();
+            for (m.entries) |e| if (e.value != .null) return cx.malformed();
             return &.{};
         },
         .array => |list| {

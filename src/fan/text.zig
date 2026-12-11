@@ -1,7 +1,7 @@
 //! rpe.lua's text, GIF and control lists of a line
 const std = @import("std");
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const clock = @import("clock.zig");
 const curves = @import("curves.zig");
 const bake = @import("bake.zig");

@@ -2,7 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const ease = @import("ease");
 const phc = @import("phc");
 const editor = @import("editor");
@@ -120,10 +120,10 @@ fn pushValue(L: ?*State, v: Value) void {
             }
         },
         .object => |map| {
-            c.lua_createtable(L, 0, @intCast(map.count()));
-            for (map.keys(), map.values()) |key, item| {
-                api.pushBytes(L, key);
-                pushValue(L, item);
+            c.lua_createtable(L, 0, @intCast(map.entries.len));
+            for (map.entries) |e| {
+                api.pushBytes(L, e.key);
+                pushValue(L, e.value);
                 c.lua_rawset(L, -3);
             }
         },
@@ -412,7 +412,7 @@ const Reader = struct {
             }
             return base.list(list);
         }
-        var map: std.json.ObjectMap = .empty;
+        var entries: std.ArrayList(base.Map.Entry) = .empty;
         c.lua_pushnil(L);
         while (c.lua_next(L, i) != 0) {
             if (c.lua_type(L, -2) != c.LUA_TSTRING) return error.Malformed;
@@ -420,9 +420,9 @@ const Reader = struct {
             const key = c.lua_tolstring(L, -2, &len);
             const got = self.value(c.lua_gettop(L), depth + 1);
             c.lua_settop(L, -2);
-            try map.put(self.arena, key[0..len], try got);
+            try entries.append(self.arena, .{ .key = key[0..len], .value = try got });
         }
-        return .{ .object = map };
+        return .{ .object = .{ .entries = entries.items } };
     }
 
     fn op(self: Reader, t: c_int) Fail!Op {

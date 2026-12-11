@@ -1,7 +1,7 @@
 //! rpe.lua's speed events: the height a line's notes have scrolled, as Phira makes it
 const std = @import("std");
 const base = @import("base");
-const Value = std.json.Value;
+const Value = base.Value;
 const ease = @import("ease");
 const clock = @import("clock.zig");
 const curves = @import("curves.zig");

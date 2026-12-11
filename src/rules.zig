@@ -161,11 +161,11 @@ pub fn noteAlpha(mods: u32, d: f64, combo: u32) f64 {
 
 const testing = std.testing;
 
-fn int(comptime T: type, v: std.json.Value) T {
+fn int(comptime T: type, v: base.Value) T {
     return @intCast(v.integer);
 }
 
-fn float(v: std.json.Value) f64 {
+fn float(v: base.Value) f64 {
     return base.number(v).?;
 }
 

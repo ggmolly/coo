@@ -470,7 +470,13 @@ pub fn apply(doc: *Doc, values: Allocator, ops: []const Op, inv: *std.ArrayList(
         dirty.shrinkRetainingCapacity(touched);
         return err;
     };
-    std.mem.reverse(Op, inv.items[first..]);
+    // not std.mem.reverse: it swaps an Op byte by byte
+    const given = inv.items[first..];
+    for (0..given.len / 2) |i| {
+        const op = given[i];
+        given[i] = given[given.len - 1 - i];
+        given[given.len - 1 - i] = op;
+    }
 }
 
 // a set's value copied into the arena

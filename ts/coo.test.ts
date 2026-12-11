@@ -15,6 +15,7 @@ import {
   replayHeader,
   session,
   timingAccuracy,
+  type Judgement,
   type Op,
   type Project,
   type ReplayFrame,
@@ -113,7 +114,7 @@ type Golden = {
   hits: [number, number, number, number, string, string | null, string | null][];
   timeline: string[][];
 };
-const JUDGEMENTS = ["perfect", "good", "bad", "miss"];
+const JUDGEMENTS: Judgement[] = ["perfect", "good", "bad", "miss"];
 
 function expectGolden(result: Result, golden: Golden) {
   const tally = [result.score, result.maxcombo, result.perfect, result.good, result.bad, result.miss, result.early, result.late];
@@ -124,7 +125,7 @@ function expectGolden(result: Result, golden: Golden) {
   result.hits.forEach((hit, k) => {
     const [line, below, index, judgement, t, at, offset] = golden.hits[k]!;
     const want = { line, below: below === 1, index, judgement: JUDGEMENTS[judgement], t: fromHex(t), hit: at === null ? undefined : fromHex(at), offset: offset === null ? undefined : fromHex(offset) };
-    if (!Bun.deepEquals(hit, want, true)) expect({ hit: k, ...hit }).toEqual({ hit: k, ...want });
+    if (!Bun.deepEquals(hit, want, true)) expect({ at: k, ...hit }).toEqual({ at: k, ...want });
   });
   expect(result.timeline.map((point) => point.map(hexOf))).toEqual(golden.timeline);
 }
@@ -146,7 +147,7 @@ test("judge whole and through createJudge in chunks of 30 frames", () => {
     // encodeReplay keeps no pause, so a play with one is fed as its own file in one chunk
     const { header, frames } = decodeReplay(play);
     const paused = frames.some((frame) => frame.still);
-    const chunks = [play];
+    const chunks: Uint8Array[] = [play];
     if (!paused) for (let from = 0; from < frames.length; from += 30) chunks[from / 30] = encodeReplay(header, frames.slice(from, from + 30));
     const judging = createJudge(phc, screen);
     const fed: ReplayFrame[] = [];

@@ -661,16 +661,14 @@ pub fn tapBpm(taps: []const f64) ?f64 {
 // clips --------------------------------------------------------------------------------------------------------------
 
 // the clip is read as strictly as JSON.parse reads it, numbers rounded once from their text
-const Json = std.json.Value;
+const Json = base.Value;
 
 fn field(o: Json, key: []const u8) ?Json {
     return if (o == .object) o.object.get(key) else null;
 }
 
 fn finite(v: ?Json) ?f64 {
-    const j = v orelse return null;
-    if (j != .number_string) return null;
-    const x = std.fmt.parseFloat(f64, j.number_string) catch return null;
+    const x = base.number(v orelse return null) orelse return null;
     return if (std.math.isFinite(x)) x else null;
 }
 
@@ -713,12 +711,9 @@ fn readEntry(v: Json) ?Entry {
 
 /// the clip in pasted text, null when the text is anything else
 pub fn readClip(arena: Allocator, text: []const u8) Allocator.Error!?Clip {
-    const root = std.json.parseFromSliceLeaky(Json, arena, text, .{
-        .duplicate_field_behavior = .use_last,
-        .parse_numbers = false,
-    }) catch |err| switch (err) {
+    const root = base.parse(arena, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        error.Json => return null,
     };
     const origin = finite(field(root, "origin")) orelse return null;
     const list = field(root, "items") orelse return null;

@@ -311,89 +311,115 @@ pub const Ids = struct {
     }
 };
 
-const EvFile = struct { id: []const u8, start: f64, end: f64, from: f64, to: f64, ease: f64 };
+// project.json read as std.json read it into structs: a value of the wrong type or a missing one is malformed, a
+// number may be a string of one, what the old editors may leave out is optional
+const Read = error{ Malformed, OutOfMemory };
+const Value = base.Value;
 
-// project.json as std.json reads it: what the old editors may leave out is optional
-const File = struct {
-    id: []const u8,
-    meta: struct {
-        title: ?[]const u8 = null,
-        composer: ?[]const u8 = null,
-        charter: ?[]const u8 = null,
-        illustrator: ?[]const u8 = null,
-        cover: ?[]const u8 = null,
-        level: []const u8,
-        difficulty: f64,
-        bar: f64,
-        audio: ?struct { hash: []const u8, size: f64, type: []const u8 } = null,
-    },
-    offset: f64,
-    bpm: []const struct { id: []const u8, beat: f64, bpm: f64 },
-    lines: []const struct {
-        id: []const u8,
-        z: f64,
-        notes: []const struct { id: []const u8, type: f64, beat: f64, hold: f64, x: f64, above: bool, speed: f64 },
-        x: []const EvFile,
-        y: []const EvFile,
-        rotate: []const EvFile,
-        alpha: []const EvFile,
-        speed: []const EvFile,
-    },
-    blocks: ?[]const std.json.Value = null,
-};
+fn need(v: Value, key: []const u8) error{Malformed}!Value {
+    if (v != .object) return error.Malformed;
+    return v.object.get(key) orelse error.Malformed;
+}
+
+// absent or null
+fn maybe(v: Value, key: []const u8) ?Value {
+    const got = v.object.get(key) orelse return null;
+    return if (got == .null) null else got;
+}
+
+fn str(v: Value) error{Malformed}![]const u8 {
+    return if (v == .string) v.string else error.Malformed;
+}
+
+fn num(v: Value) error{Malformed}!f64 {
+    if (v == .string) return std.fmt.parseFloat(f64, v.string) catch error.Malformed;
+    return base.number(v) orelse error.Malformed;
+}
+
+fn array(v: Value) error{Malformed}![]const Value {
+    return if (v == .array) v.array.items else error.Malformed;
+}
 
 // the id of an object the document does not hold yet
-fn fresh(doc: *Doc, text: []const u8) error{ Malformed, OutOfMemory }!Id {
-    const id = try doc.intern(text);
+fn fresh(doc: *Doc, v: Value) Read!Id {
+    const id = try doc.intern(try str(try need(v, "id")));
     if (id == .meta or id == .root or doc.where(id) != null) return error.Malformed;
     return id;
 }
 
-fn fill(doc: *Doc, file: *const File) error{ Malformed, OutOfMemory }!void {
-    const meta = &file.meta;
-    inline for (.{ "title", "composer", "charter", "illustrator", "cover" }) |key| try doc.hold(&@field(doc.meta, key), @field(meta, key));
-    doc.meta.level = for (LEVELS) |known| {
-        if (std.mem.eql(u8, known, meta.level)) break known;
-    } else return error.Malformed;
-    doc.meta.difficulty = meta.difficulty;
-    doc.meta.bar = meta.bar;
-    if (meta.audio) |audio| {
-        const hash = try doc.gpa.dupe(u8, audio.hash);
-        errdefer doc.gpa.free(hash);
-        doc.meta.audio = .{ .hash = hash, .size = audio.size, .type = try doc.gpa.dupe(u8, audio.type) };
+fn read(gpa: Allocator, text: []const u8) Read!Doc {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const file = base.parse(arena.allocator(), text) catch |err| switch (err) {
+        error.Json => return error.Malformed,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    var doc: Doc = try .init(gpa, try str(try need(file, "id")));
+    errdefer doc.deinit();
+    const meta = try need(file, "meta");
+    if (meta != .object) return error.Malformed;
+    inline for (.{ "title", "composer", "charter", "illustrator", "cover" }) |key| {
+        try doc.hold(&@field(doc.meta, key), if (maybe(meta, key)) |v| try str(v) else null);
     }
-    doc.offset = file.offset;
-    for (file.bpm) |b| _ = try doc.addBpm(.{ .id = try fresh(doc, b.id), .beat = b.beat, .bpm = b.bpm });
-    for (file.lines) |l| {
-        const at = try doc.addLine(.{ .id = try fresh(doc, l.id), .z = l.z });
-        for (l.notes) |n| {
-            if (!(n.type == 1 or n.type == 2 or n.type == 3 or n.type == 4)) return error.Malformed;
-            _ = try doc.addNote(at, .{ .id = try fresh(doc, n.id), .type = @intFromFloat(n.type), .beat = n.beat, .hold = n.hold, .x = n.x, .above = n.above, .speed = n.speed });
+    const level = try str(try need(meta, "level"));
+    doc.meta.level = for (LEVELS) |known| {
+        if (std.mem.eql(u8, known, level)) break known;
+    } else return error.Malformed;
+    doc.meta.difficulty = try num(try need(meta, "difficulty"));
+    doc.meta.bar = try num(try need(meta, "bar"));
+    if (maybe(meta, "audio")) |audio| {
+        const size = try num(try need(audio, "size"));
+        const kind = try str(try need(audio, "type"));
+        const hash = try doc.gpa.dupe(u8, try str(try need(audio, "hash")));
+        errdefer doc.gpa.free(hash);
+        doc.meta.audio = .{ .hash = hash, .size = size, .type = try doc.gpa.dupe(u8, kind) };
+    }
+    doc.offset = try num(try need(file, "offset"));
+    for (try array(try need(file, "bpm"))) |b| {
+        _ = try doc.addBpm(.{ .id = try fresh(&doc, b), .beat = try num(try need(b, "beat")), .bpm = try num(try need(b, "bpm")) });
+    }
+    for (try array(try need(file, "lines"))) |l| {
+        const line = try doc.addLine(.{ .id = try fresh(&doc, l), .z = try num(try need(l, "z")) });
+        for (try array(try need(l, "notes"))) |n| {
+            const t = try num(try need(n, "type"));
+            if (!(t == 1 or t == 2 or t == 3 or t == 4)) return error.Malformed;
+            const above = try need(n, "above");
+            if (above != .bool) return error.Malformed;
+            _ = try doc.addNote(line, .{
+                .id = try fresh(&doc, n),
+                .type = @intFromFloat(t),
+                .beat = try num(try need(n, "beat")),
+                .hold = try num(try need(n, "hold")),
+                .x = try num(try need(n, "x")),
+                .above = above.bool,
+                .speed = try num(try need(n, "speed")),
+            });
         }
-        inline for (TRACKS) |track| for (@field(l, @tagName(track))) |e| {
-            _ = try doc.addEv(at, track, .{ .id = try fresh(doc, e.id), .start = e.start, .end = e.end, .from = e.from, .to = e.to, .ease = e.ease });
+        inline for (TRACKS) |track| for (try array(try need(l, @tagName(track)))) |e| {
+            _ = try doc.addEv(line, track, .{
+                .id = try fresh(&doc, e),
+                .start = try num(try need(e, "start")),
+                .end = try num(try need(e, "end")),
+                .from = try num(try need(e, "from")),
+                .to = try num(try need(e, "to")),
+                .ease = try num(try need(e, "ease")),
+            });
         };
     }
-    if (file.blocks) |blocks| doc.blocks = try std.json.Stringify.valueAlloc(doc.gpa, blocks, .{});
+    if (maybe(file, "blocks")) |blocks| {
+        _ = try array(blocks);
+        doc.blocks = try std.json.Stringify.valueAlloc(doc.gpa, blocks, .{});
+    }
+    return doc;
 }
 
 /// project.json, refusing a value of the wrong type, a missing one and an id held twice. a list out of order is
 /// sorted
 pub fn parse(gpa: Allocator, text: []const u8, diag: *base.Diagnostic) base.Error!Doc {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last };
-    const file = std.json.parseFromSliceLeaky(File, arena.allocator(), text, options) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return diag.refuse("malformed"),
+    return read(gpa, text) catch |err| switch (err) {
+        error.Malformed => diag.refuse("malformed"),
+        error.OutOfMemory => error.OutOfMemory,
     };
-    var doc: Doc = try .init(gpa, file.id);
-    errdefer doc.deinit();
-    fill(&doc, &file) catch |err| switch (err) {
-        error.Malformed => return diag.refuse("malformed"),
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    return doc;
 }
 
 // -0 as 0, as JSON.stringify writes it

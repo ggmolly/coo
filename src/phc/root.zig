@@ -266,20 +266,25 @@ const Text = struct {
     }
 
     // m with a point before its last `point` digits, both under 10^16: the digits are made all at once with their
-    // leading zeros, then copied in 16-byte blocks whose overhang the next writes cover
+    // leading zeros, then stored as blocks whose overhang the next writes cover
     fn digits(t: *Text, m: u64, point: usize) void {
         const guess = (64 - @as(usize, @clz(m | 1))) * 1233 >> 12;
         const len = @max(guess + @intFromBool(m >= POW10[guess]), point + 1);
-        var all: [48]u8 = undefined;
-        std.mem.writeInt(u64, all[16..24], eight(m / POW10[8]), .little);
-        std.mem.writeInt(u64, all[24..32], eight(m % POW10[8]), .little);
         const out = t.buf[t.n..];
         const whole = len - point;
-        out[0..16].* = all[32 - len ..][0..16].*;
-        if (point > 0) {
-            out[whole] = '.';
-            out[whole + 1 ..][0..16].* = all[32 - point ..][0..16].*;
+        if (len <= 8) {
+            // one register: its leading zeros shifted out
+            const all = eight(m);
+            std.mem.writeInt(u64, out[0..8], all >> @intCast(64 - 8 * len), .little);
+            if (point > 0) std.mem.writeInt(u64, out[whole + 1 ..][0..8], all >> @intCast(64 - 8 * point), .little);
+        } else {
+            var all: [48]u8 = undefined;
+            std.mem.writeInt(u64, all[16..24], eight(m / POW10[8]), .little);
+            std.mem.writeInt(u64, all[24..32], eight(m % POW10[8]), .little);
+            out[0..16].* = all[32 - len ..][0..16].*;
+            if (point > 0) out[whole + 1 ..][0..16].* = all[32 - point ..][0..16].*;
         }
+        if (point > 0) out[whole] = '.';
         t.n += len + @intFromBool(point > 0);
     }
 

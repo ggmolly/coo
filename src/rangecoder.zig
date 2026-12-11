@@ -52,35 +52,36 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
             out: *std.ArrayList(u8),
             gpa: Allocator,
             range: u32 = 0xFFFFFFFF,
-            // low passes 32 bits on a carry, which the bytes held back (cache, then held - 1 of 0xff) take
+            // a carry passes 32 bits, the bytes written take it
             low: u64 = 0,
-            held: u64 = 1,
-            cache: u8 = 0,
             failed: bool = false,
 
             const Self = @This();
 
+            /// the first byte is always 0
             pub fn init(out: *std.ArrayList(u8), gpa: Allocator) Self {
-                return .{ .out = out, .gpa = gpa };
+                var self: Self = .{ .out = out, .gpa = gpa };
+                self.shift();
+                return self;
             }
 
             inline fn shift(self: *Self) void {
-                if (self.low < 0xFF000000 or self.low >> 32 != 0) {
-                    const carry: u8 = @truncate(self.low >> 32);
-                    const held: usize = @intCast(self.held);
-                    if (self.out.ensureUnusedCapacity(self.gpa, held)) {
-                        self.out.appendAssumeCapacity(self.cache +% carry);
-                        for (1..held) |_| self.out.appendAssumeCapacity(0xFF +% carry);
-                    } else |_| self.failed = true;
-                    self.held = 0;
-                    self.cache = @truncate(self.low >> 24);
+                // a carry adds one to the bytes written, turning those of 0xff to 0
+                if (self.low >> 32 != 0 and !self.failed) {
+                    const items = self.out.items;
+                    var i = items.len - 1;
+                    while (items[i] == 0xFF) : (i -= 1) items[i] = 0;
+                    items[i] += 1;
                 }
-                self.held += 1;
+                self.out.append(self.gpa, @truncate(self.low >> 24)) catch {
+                    self.failed = true;
+                };
                 self.low = (self.low & 0xFFFFFF) << 8;
             }
 
             inline fn normalize(self: *Self) void {
                 while (self.range < TOP) {
+                    @branchHint(.unlikely);
                     self.range <<= 8;
                     self.shift();
                 }
@@ -118,9 +119,10 @@ pub fn Coder(comptime dir: Direction, comptime M: type) type {
                 return v & (@as(u64, 1) << n) - 1;
             }
 
-            /// 5 shifts. an allocation that failed while coding is reported here
+            /// 4 shifts, as LZMA's 5 that keep the last byte back. an allocation that failed while coding is
+            /// reported here
             pub fn finish(self: *Self) Allocator.Error!void {
-                for (0..5) |_| self.shift();
+                for (0..4) |_| self.shift();
                 if (self.failed) return error.OutOfMemory;
             }
         },

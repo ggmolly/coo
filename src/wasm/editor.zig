@@ -289,7 +289,7 @@ fn run(s: *editor.Session, call: Call, ops: []const Op, line: ?Id) Error!void {
     }
 }
 
-/// the project the document bakes to: slot 0 the chart json text as coo_phc_decode leaves it, or its .phc bytes
+/// the project the document bakes to: the packed chart as coo_phc_decode leaves it, or its .phc bytes in slot 0
 export fn coo_editor_bake(doc: u32, cache: u32, encode: u32) u32 {
     const arena = abi.arena();
     var diag = refusal();

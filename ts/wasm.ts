@@ -12,15 +12,18 @@ export const host = {
   file: (_name: string): Uint8Array | undefined => undefined,
 };
 
+// pointers and lengths come as i32: past 2 GiB of memory they read negative, so `at` takes them as u32
+const at = (ptr: number, len: number) => view().subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
+
 const env = {
-  coo_has: (ptr: number, len: number) => +host.has(decoder.decode(view().subarray(ptr, ptr + len))),
+  coo_has: (ptr: number, len: number) => +host.has(decoder.decode(at(ptr, len))),
   coo_file: (ptr: number, len: number) => {
-    const data = host.file(decoder.decode(view().subarray(ptr, ptr + len)));
+    const data = host.file(decoder.decode(at(ptr, len)));
     if (!data) return 0;
     wasm.coo_give(...bytes(data));
     return 1;
   },
-  coo_random: (ptr: number, len: number) => void crypto.getRandomValues(view().subarray(ptr, ptr + len)),
+  coo_random: (ptr: number, len: number) => void crypto.getRandomValues(at(ptr, len)),
 };
 
 const { instance } =
@@ -98,8 +101,7 @@ export function drop(ptr: number, len: number): void {
 
 /** output slot `i` of the last call, a view of the memory: copy it (`slice`) to keep it past the next call */
 export function slot(i: number): Uint8Array {
-  const ptr = wasm.coo_out(i);
-  return view().subarray(ptr, ptr + wasm.coo_len(i));
+  return at(wasm.coo_out(i), wasm.coo_len(i));
 }
 
 export function string(i: number): string {

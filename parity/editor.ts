@@ -305,44 +305,69 @@ for (const [name, text] of projects) {
     failed = true;
     apart = `step ${i} (${what}): ${found}`;
     writeFileSync(`${OUT}/${name}.txt`, `${apart}\n`);
+    console.error(`${name}: ${apart}`);
     return true;
   };
+  // a throw is a difference, named with the generator's seed before the step
+  const guarded = (from: number, f: () => string | undefined) => {
+    try {
+      return f();
+    } catch (error) {
+      return `throws (seed ${from}): ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`;
+    }
+  };
+  // the wrapper frees a document once its project is collected, which finalizers do only between turns
+  const breathe = async (i: number) => {
+    if (i % 100 !== 99) return;
+    Bun.gc(true);
+    await Bun.sleep(0);
+  };
+  console.error(`${name}: gestures`);
 
   // gestures and apply
   let old = start();
   let doc: Project = C.apply(JSON.parse(text), []).doc;
   for (let i = 0; i < STEPS; i++) {
-    const [gesture, run] = draw(old);
-    const { a, b, found: differs } = both(run, old, doc, ours, theirs);
-    let found = differs;
-    if (!found) {
+    const from = seed;
+    let gesture = "draw";
+    const found = guarded(from, () => {
+      const [named, run] = draw(old);
+      gesture = named;
+      const { a, b, found: differs } = both(run, old, doc, ours, theirs);
+      if (differs) return differs;
       old = W.apply(old, a.ops).doc;
       const next = C.apply(doc, b.ops).doc;
       const gap = differ(old, next, ours.name, theirs.name);
-      found = (gap && `doc${gap}`) ?? unshared(doc, next);
+      const prev = doc;
       doc = next;
-    }
+      return (gap && `doc${gap}`) ?? unshared(prev, next);
+    });
     // the two sides went apart: the next project
     if (fail(i, gesture, found)) break;
+    await breathe(i);
   }
   if (apart) continue;
 
   // a session on each side: gestures previewed, committed, cancelled, undone, redone, and heard from elsewhere
+  console.error(`${name}: session`);
   const heard: [Op[][], Op[][]] = [[], []];
   const oldSession = S.session(start(), (ops) => heard[0].push(ops));
   const session = C.session(C.apply(JSON.parse(text), []).doc, (ops) => void heard[1].push(ops));
   for (let i = 0; i < STEPS; i++) {
-    const [, run] = draw(oldSession.state.doc);
-    const action = pick(ACTIONS);
-    const { a, b, found: differs } = both(run, oldSession.state.doc, session.state.doc, ours, theirs);
-    let found = differs;
-    if (!found) {
+    const from = seed;
+    let action = "draw";
+    const found = guarded(from, () => {
+      const [, run] = draw(oldSession.state.doc);
+      const picked = pick(ACTIONS);
+      action = picked;
+      const { a, b, found: differs } = both(run, oldSession.state.doc, session.state.doc, ours, theirs);
+      if (differs) return differs;
       heard[0].length = heard[1].length = 0;
       const act = (s: Sessions, ops: Op[]) => {
         try {
-          if (action === "commitOps") s.commit(ops);
-          else if (action === "preview" || action === "remote") s[action](ops as C.Op[]);
-          else s[action]();
+          if (picked === "commitOps") s.commit(ops);
+          else if (picked === "preview" || picked === "remote") s[picked](ops as C.Op[]);
+          else s[picked]();
         } catch {
           return "raises";
         }
@@ -351,9 +376,10 @@ for (const [name, text] of projects) {
       const said = [act(oldSession, a.ops), act(session, b.ops)];
       const state = (s: Sessions) => ({ doc: s.state.doc, undo: s.state.canUndo, redo: s.state.canRedo });
       const gap = differ([said[0], state(oldSession), heard[0]], [said[1], state(session), heard[1]], ours.name, theirs.name);
-      found = (gap && `session${gap}`) ?? unshared(prev, session.state.doc);
-    }
+      return (gap && `session${gap}`) ?? unshared(prev, session.state.doc);
+    });
     if (fail(i, `session ${action}`, found)) break;
+    await breathe(i);
   }
 }
 

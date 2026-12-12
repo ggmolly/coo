@@ -253,7 +253,7 @@ fn near(v: i64, cap: i64) i64 {
 }
 
 // math.floor(seconds * 1e6 + 0.5), refused where lua's floor stays a float
-fn us(seconds: f32, diag: *Diagnostic) Error!i64 {
+pub fn us(seconds: f32, diag: *Diagnostic) Error!i64 {
     const micros = @floor(@as(f64, seconds) * 1e6 + 0.5);
     if (!(micros >= -0x1p63 and micros < 0x1p63)) return diag.refuse(MALFORMED);
     return @trunc(micros);

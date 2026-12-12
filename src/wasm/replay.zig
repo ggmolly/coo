@@ -83,6 +83,18 @@ export fn coo_replay_decode(ptr: u32, len: u32, signed: u32) u32 {
     return 0;
 }
 
+/// replay bytes with an upload's 96 bytes. slot 0: the replay without them, as replay.strip leaves it
+export fn coo_replay_public(ptr: u32, len: u32) u32 {
+    const arena = abi.arena();
+    var diag: base.Diagnostic = .{};
+    var play = replay.decode(arena, abi.input(ptr, len -| replay.SIGNED), &diag) catch |err| return abi.fail(err, &diag);
+    replay.strip(&play, &diag) catch |err| return abi.fail(err, &diag);
+    var out: std.ArrayList(u8) = .empty;
+    replay.encode(arena, &play, &out, &diag) catch |err| return abi.fail(err, &diag);
+    abi.out(0, out.items);
+    return 0;
+}
+
 // the header as `json` writes it, as headers.gather's source
 const Object = struct {
     floats: []const u8,

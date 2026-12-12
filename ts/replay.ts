@@ -161,6 +161,13 @@ export function framesOf(frames: number, touches: number): ReplayFrame[] {
   return out;
 }
 
+/** an uploaded replay (with its 96 last bytes) keeping only what plays and judges it, without those 96 bytes */
+export function publicReplay(data: Uint8Array): Uint8Array {
+  reset();
+  call("coo_replay_public", ...bytes(data));
+  return slot(0).slice();
+}
+
 // for the seeder (server/seed.ts): the other clocks are written as predicted from the delta times, nothing on the
 // site reads them. a position off the 1/1024 pixel grid is refused
 export function encodeReplay(header: ReplayHeader, frames: ReplayFrame[]): Uint8Array {

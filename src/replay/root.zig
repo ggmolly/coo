@@ -102,6 +102,20 @@ fn mark(all: []Frame, events: []const Event) void {
     }
 }
 
+/// keeps only what plays and judges the replay: no device, system, refresh and frame rates, mod files, skin or clocks
+pub fn strip(replay: *Replay, diag: *Diagnostic) Error!void {
+    const h = &replay.header;
+    h.device, h.os, h.files, h.skin, h.refresh, h.fps = .{ "", "", "", "", 0, 0 };
+    replay.clocks = null;
+    // each event at the time its frame gets without clocks, the mono clock summing the delta times from 0
+    var mono: i64 = 0;
+    var k: usize = 0;
+    for (replay.events) |*e| {
+        while (k < e.frame) : (k += 1) mono +%= try frames.us(replay.frames[k].dt, diag);
+        e.mono = mono;
+    }
+}
+
 /// appends the replay, written as the highest of versions 6, 7, 8 whose added field is set, else 5. without
 /// clocks, a zero residual for every clock value and focus = 1. `out` is left as it was when refused
 pub fn encode(gpa: Allocator, replay: *const Replay, out: *std.ArrayList(u8), diag: *Diagnostic) Error!void {

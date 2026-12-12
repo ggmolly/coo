@@ -18,6 +18,7 @@ const NEAR = 0.009999999776482582; // notes this close in time compete by distan
 const TAP_REACH = 1.899999976158142; // world units along the line
 const REACH = 2.0999999046325684; // for drags and flicks
 const HOLD_REACH = 1.899999976158142;
+const HELD = 20; // the fingers JudgeLineControl's fingerPositionX and Y hold
 const DRAG_WINDOW = 0.10000000149011612;
 const LAND = 0.004999999888241291; // drags and flicks are scored this close to the line
 // how far a touch must be inside a block area to lose its finger: the level sets 0.05 of the play height (10)
@@ -126,8 +127,9 @@ const Line = struct {
     theta: f64 = 0,
     // events ending in order: any frame's index walk gets the same event, so it moves only when measured
     sorted: bool,
-    // the measure its fingers were last measured in
+    // the measure its fingers were last measured in, and the game's numOfFingers then, which can pass HELD
     stamp: u64 = 0,
+    numOfFingers: usize = 0,
     // sin and cos of the angles last made of theta
     trigOf: ?f64 = null,
     sin1: f64 = 0,
@@ -261,11 +263,10 @@ pub const Judge = struct {
     // the lines that move every frame, their events out of order
     unsorted: []u32,
     areas: []blocks.Block,
-    // fingerX and fingerY of every line, `measured` per line from `capacity`, from the fingers `held` where they were
-    fingerX: []f64 = &.{},
-    fingerY: []f64 = &.{},
-    held: [][2]f64 = &.{},
-    capacity: usize = 0,
+    // fingerX and fingerY of every line, HELD each, from the first `measured` fingers `held` where they were
+    fingerX: []f64,
+    fingerY: []f64,
+    held: [HELD][2]f64 = undefined,
     measured: usize = 0,
     epoch: u64 = 0,
     // the now of the lines' last update when it was >= 0, and of the last one >= 0, then as the last measure saw them
@@ -490,14 +491,13 @@ pub const Judge = struct {
             .turns = turns,
             .unsorted = unsorted,
             .areas = areas,
+            .fingerX = try kept.alloc(f64, lines.len * HELD),
+            .fingerY = try kept.alloc(f64, lines.len * HELD),
             .total = f(@floatFromInt(notes.len)),
         };
     }
 
     pub fn deinit(self: *Judge) void {
-        self.gpa.free(self.fingerX);
-        self.gpa.free(self.fingerY);
-        self.gpa.free(self.held);
         self.fingers.deinit(self.gpa);
         self.blocked.deinit(self.gpa);
         self.hits.deinit(self.gpa);
@@ -555,12 +555,17 @@ pub const Judge = struct {
 
     fn xsOf(self: *Judge, line: u32) []f64 {
         self.measureLine(line);
-        return self.fingerX[line * self.capacity ..][0..self.measured];
+        return self.fingerX[line * HELD ..][0..@min(self.lines[line].numOfFingers, HELD)];
     }
 
     fn ysOf(self: *Judge, line: u32) []f64 {
         self.measureLine(line);
-        return self.fingerY[line * self.capacity ..][0..self.measured];
+        return self.fingerY[line * HELD ..][0..@min(self.lines[line].numOfFingers, HELD)];
+    }
+
+    // the game's walk of a line's fingers reads past its arrays and throws, ending the update that walked
+    fn walked(self: *const Judge, line: u32) error{IndexOutOfRange}!void {
+        if (self.lines[line].numOfFingers > HELD) return error.IndexOutOfRange;
     }
 
     // where finger k's tests read a note: one with a reach is moved toward the finger, as extras.lua does to the
@@ -701,11 +706,10 @@ pub const Judge = struct {
                 };
                 self.fingers.items.len = k;
             }
-            try self.measure();
-            for (self.fingers.items, 0..) |*finger, k| {
+            if (self.measure()) for (self.fingers.items, 0..) |*finger, k| {
                 if (finger.phase == replay.BEGAN) self.tap(k, P, G, B);
                 if (finger.isNewFlick) self.flick(finger, k, P);
-            }
+            };
         }
 
         // NoteUpdateManager: the lines move to now, then every note close enough judges itself
@@ -725,11 +729,22 @@ pub const Judge = struct {
             while (k > 0 and list.*[k - 1] > n) : (k -= 1) list.*[k] = list.*[k - 1];
             list.*[k] = n;
         }
+        // a note that throws leaves itself and the ones after it for the next frame
+        var thrown = false;
         for (&self.queue) |*list| {
             var k: usize = 0;
             for (list.*) |n| {
                 const note = &self.notes[n];
-                if (!(note.realTime > soon) and try self.judgeNote(note, P, G)) continue;
+                if (!thrown and !(note.realTime > soon)) {
+                    const over = self.judgeNote(note, P, G) catch |err| switch (err) {
+                        error.IndexOutOfRange => over: {
+                            thrown = true;
+                            break :over false;
+                        },
+                        else => |e| return e,
+                    };
+                    if (over) continue;
+                }
                 list.*[k] = n;
                 k += 1;
             }
@@ -744,29 +759,32 @@ pub const Judge = struct {
             try self.timeline.append(self.gpa, .{ now, self.combo, scored });
     }
 
-    // fingerX and fingerY of every line against the fingers, made when a test reads them
-    fn measure(self: *Judge) Allocator.Error!void {
+    // GetFingerPosition: fingerX and fingerY of every line against the fingers, made when a test reads them. past HELD
+    // fingers it throws on the first line, which keeps the count and HELD of them, the others what they had
+    fn measure(self: *Judge) bool {
         const fingers = self.fingers.items;
-        if (fingers.len > self.capacity) {
-            const capacity = @max(fingers.len, 2 * self.capacity, 8);
-            const size = self.lines.len * capacity;
-            self.fingerX = try self.gpa.realloc(self.fingerX, size);
-            self.fingerY = try self.gpa.realloc(self.fingerY, size);
-            self.held = try self.gpa.realloc(self.held, capacity);
-            self.capacity = capacity;
-        }
-        self.measured = fingers.len;
-        for (fingers, self.held[0..fingers.len]) |finger, *p| p.* = finger.positions[0];
+        const thrown = fingers.len > HELD and self.lines.len > 0;
+        if (thrown) for (0..self.lines.len) |i| self.measureLine(@intCast(i));
+        self.measured = @min(fingers.len, HELD);
+        for (fingers[0..self.measured], self.held[0..self.measured]) |finger, *p| p.* = finger.positions[0];
         self.epoch += 1;
         self.seen = .{ self.moved, self.turned };
+        if (thrown) {
+            self.measureLine(0);
+            self.lines[0].numOfFingers = fingers.len;
+            for (self.lines[1..]) |*line| line.stamp = self.epoch;
+            return false;
+        }
         // the others move after this, before what is measured now is read
         for (self.unsorted) |i| self.measureLine(i);
+        return true;
     }
 
     fn measureLine(self: *Judge, i: u32) void {
         const line = &self.lines[i];
         if (line.stamp == self.epoch) return;
         line.stamp = self.epoch;
+        line.numOfFingers = self.measured;
         if (self.measured == 0) return;
         if (line.sorted) {
             line.x = 0;
@@ -792,8 +810,8 @@ pub const Judge = struct {
         const sin1 = line.sin1;
         const cos1 = line.cos1;
         const sin2 = line.sin2;
-        const xs = self.fingerX[i * self.capacity ..][0..self.measured];
-        const ys = self.fingerY[i * self.capacity ..][0..self.measured];
+        const xs = self.fingerX[i * HELD ..][0..self.measured];
+        const ys = self.fingerY[i * HELD ..][0..self.measured];
         for (self.held[0..self.measured], xs, ys) |p, *x, *y| {
             const fx, const fy = p;
             x.* = f(f(f(line.y - fy) * sin1) - f(f(line.x - fx) * cos1));
@@ -864,7 +882,7 @@ pub const Judge = struct {
         }
     }
 
-    fn judgeNote(self: *Judge, note: *Note, P: f64, G: f64) Allocator.Error!bool {
+    fn judgeNote(self: *Judge, note: *Note, P: f64, G: f64) (Allocator.Error || error{IndexOutOfRange})!bool {
         const now = self.now;
         const c = &note.c;
         const d = f(note.realTime - now);
@@ -883,7 +901,10 @@ pub const Judge = struct {
                 return false;
             },
             2 => {
-                if (!(@abs(d) > DRAG_WINDOW) and !c.isJudged and self.fingersNear(note, REACH)) c.isJudged = true;
+                if (!(@abs(d) > DRAG_WINDOW) and !c.isJudged) {
+                    if (self.fingersNear(note, REACH)) c.isJudged = true;
+                    try self.walked(note.line);
+                }
                 if (d < LAND and c.isJudged) {
                     try self.score(note, PERFECT, null, now);
                     note.isJudged = true;
@@ -934,7 +955,12 @@ pub const Judge = struct {
                     }
                 }
                 if (c.judged and !c.missed and !c.over) {
-                    if (self.fingersNear(note, HOLD_REACH)) c.safe = 2 else if (c.safe >= 0) c.safe -= 1 else {
+                    const near = self.fingersNear(note, HOLD_REACH);
+                    // the game marks it missed before its walk, so a throw leaves it held to its end without a finger
+                    c.missed = !near;
+                    try self.walked(note.line);
+                    c.missed = false;
+                    if (near) c.safe = 2 else if (c.safe >= 0) c.safe -= 1 else {
                         c.over = true;
                         c.missed = true;
                         try self.score(note, MISS, null, c.head);
@@ -1017,6 +1043,32 @@ fn expectGolden(golden: base.Value, judging: *const Judge, mods: u32) !void {
     const timeline = base.get(golden, "timeline").array.items;
     try std.testing.expectEqual(timeline.len, result.timeline.len);
     for (timeline, result.timeline) |want, got| for (want.array.items, got) |w, g| try expectSame(try bitsOf(w), g);
+}
+
+test "past 20 fingers the game's lines throw, as the game judged it" {
+    const fixtures = @import("fixtures");
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    var diag: base.Diagnostic = .{};
+    const chart = try phc.decode(temp, fixtures.fingers_phc, &diag);
+    const play = try replay.decode(temp, fixtures.fingers_pigeon, &diag);
+    const h = play.header;
+    var judging: Judge = try .init(gpa, &chart, .{
+        .mods = h.mods,
+        .seed = h.seed,
+        .mirror = h.mirror == 1,
+        .challenge = h.challenge,
+        .width = @floatFromInt(h.width),
+        .height = @floatFromInt(h.height),
+        .dpi = h.dpi,
+    });
+    defer judging.deinit();
+    try judging.feed(play.frames, play.touches);
+    const r = judging.result();
+    const want = [8]f64{ @floatFromInt(h.score), @floatFromInt(h.maxcombo), @floatFromInt(h.perfect), @floatFromInt(h.good), @floatFromInt(h.bad), @floatFromInt(h.miss), @floatFromInt(h.early), @floatFromInt(h.late) };
+    try std.testing.expectEqual(want, [8]f64{ r.score, r.maxcombo, r.perfect, r.good, r.bad, r.miss, r.early, r.late });
 }
 
 test "each golden judged whole and in chunks of 30 frames" {

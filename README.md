@@ -47,8 +47,19 @@ nix-shell --run 'zig build test && zig build wasm && bun test ts'
 | `zig build wasm` | `zig-out/bin/coo.wasm`, for `ts/` |
 | `zig build lib` | `zig-out/lib/libcoo.a` with the Lua bindings, for the game |
 | `zig build cli` | `zig-out/bin/coo`, to decode, encode and build `.phc` files from a shell |
-| `zig build bench` | times every package against `bench/baseline.json` |
+| `zig build bench` | times every package against `bench/baseline.json` (see [Benchmark](#benchmark)) |
 | `zig build ir` | the release builds' LLVM IR, which CI checks with `.github/switches.awk` |
+
+## Benchmark
+
+Speed and memory weren't goals of the rewrite: coo only had to stay at or under the code it replaced. It turned out
+faster and lighter on every row, often by an order of magnitude or more.
+
+<img src="bench/results.svg" alt="Time and peak memory of each package, coo against the Lua, C or TS it replaced" width="100%">
+
+`zig build bench` runs each package over the inputs `bench/baseline.json` was measured on, the old code timed once
+before the rewrite: charts, replays, the 9815 Phira charts of `bench/pez` and a real editor project. Times are the
+best of 5 runs, memory is the peak of bytes held at once (the old code's heap usage for Lua and TS).
 
 ## Layout
 

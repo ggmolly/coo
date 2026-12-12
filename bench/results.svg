@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 948 420" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13">
+<style>
+.bg{fill:#fff;stroke:#d1d9e0}.fg{fill:#1f2328}.mu{fill:#59636e}.gr{stroke:#d1d9e0}.old{fill:#fff;stroke:#818b98}.coo{fill:#7c5ce6}.link{stroke:#7c5ce6;stroke-opacity:.35}.r{fill:#6a46e0;font-weight:600}
+@media (prefers-color-scheme:dark){.bg{fill:#0d1117;stroke:#3d444d}.fg{fill:#f0f6fc}.mu{fill:#9198a1}.gr{stroke:#3d444d}.old{fill:#0d1117;stroke:#9198a1}.coo{fill:#a38bfa}.link{stroke:#a38bfa}.r{fill:#b9a6ff}}
+</style>
+<rect class="bg" x=".5" y=".5" width="947" height="419" rx="6"/>
+<g transform="translate(24 24)">
+<text class="fg" x="128" y="20" font-weight="600">Time, best of 5</text>
+<line class="gr" x1="128.0" x2="128.0" y1="48" y2="328"/>
+<text class="mu" x="128.0" y="346" text-anchor="middle" font-size="11">10 ms</text>
+<line class="gr" x1="185.0" x2="185.0" y1="48" y2="328"/>
+<text class="mu" x="185.0" y="346" text-anchor="middle" font-size="11">0.1 s</text>
+<line class="gr" x1="242.1" x2="242.1" y1="48" y2="328"/>
+<text class="mu" x="242.1" y="346" text-anchor="middle" font-size="11">1 s</text>
+<line class="gr" x1="299.1" x2="299.1" y1="48" y2="328"/>
+<text class="mu" x="299.1" y="346" text-anchor="middle" font-size="11">10 s</text>
+<line class="gr" x1="356.1" x2="356.1" y1="48" y2="328"/>
+<text class="mu" x="356.1" y="346" text-anchor="middle" font-size="11">100 s</text>
+<line class="gr" x1="413.2" x2="413.2" y1="48" y2="328"/>
+<text class="mu" x="413.2" y="346" text-anchor="middle" font-size="11">17 min</text>
+<text class="fg" x="526.0" y="20" font-weight="600">Peak memory</text>
+<line class="gr" x1="526.0" x2="526.0" y1="48" y2="328"/>
+<text class="mu" x="526.0" y="346" text-anchor="middle" font-size="11">100 KB</text>
+<line class="gr" x1="596.0" x2="596.0" y1="48" y2="328"/>
+<text class="mu" x="596.0" y="346" text-anchor="middle" font-size="11">1 MB</text>
+<line class="gr" x1="666.0" x2="666.0" y1="48" y2="328"/>
+<text class="mu" x="666.0" y="346" text-anchor="middle" font-size="11">10 MB</text>
+<line class="gr" x1="736.0" x2="736.0" y1="48" y2="328"/>
+<text class="mu" x="736.0" y="346" text-anchor="middle" font-size="11">100 MB</text>
+<line class="gr" x1="806.0" x2="806.0" y1="48" y2="328"/>
+<text class="mu" x="806.0" y="346" text-anchor="middle" font-size="11">1 GB</text>
+<text class="mu" x="498.0" y="20" text-anchor="end" font-size="11">faster</text>
+<text class="mu" x="896.0" y="20" text-anchor="end" font-size="11">smaller</text>
+<text class="fg" x="0" y="69.0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">phc.decode</text>
+<line class="link" x1="285.7" x2="329.1" y1="65.0" y2="65.0" stroke-width="3"/>
+<circle class="old" cx="329.1" cy="65.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="337.1" y="69.0" font-size="11">c</text>
+<circle class="coo" cx="285.7" cy="65.0" r="5"/>
+<text class="r" x="498.0" y="69.0" text-anchor="end">×5.8</text>
+<line class="link" x1="723.7" x2="734.6" y1="65.0" y2="65.0" stroke-width="3"/>
+<circle class="old" cx="734.6" cy="65.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="742.6" y="69.0" font-size="11">c</text>
+<circle class="coo" cx="723.7" cy="65.0" r="5"/>
+<text class="r" x="896.0" y="69.0" text-anchor="end">×1.4</text>
+<text class="fg" x="0" y="103.0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">phc.encode</text>
+<line class="link" x1="296.7" x2="330.8" y1="99.0" y2="99.0" stroke-width="3"/>
+<circle class="old" cx="330.8" cy="99.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="338.8" y="103.0" font-size="11">c</text>
+<circle class="coo" cx="296.7" cy="99.0" r="5"/>
+<text class="r" x="498.0" y="103.0" text-anchor="end">×4.0</text>
+<line class="link" x1="690.4" x2="729.5" y1="99.0" y2="99.0" stroke-width="3"/>
+<circle class="old" cx="729.5" cy="99.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="737.5" y="103.0" font-size="11">c</text>
+<circle class="coo" cx="690.4" cy="99.0" r="5"/>
+<text class="r" x="896.0" y="103.0" text-anchor="end">×3.6</text>
+<text class="fg" x="0" y="137.0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">replay.decode</text>
+<line class="link" x1="234.3" x2="331.9" y1="133.0" y2="133.0" stroke-width="3"/>
+<circle class="old" cx="331.9" cy="133.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="339.9" y="137.0" font-size="11">lua</text>
+<circle class="coo" cx="234.3" cy="133.0" r="5"/>
+<text class="r" x="498.0" y="137.0" text-anchor="end">×52</text>
+<line class="link" x1="652.0" x2="694.7" y1="133.0" y2="133.0" stroke-width="3"/>
+<circle class="old" cx="694.7" cy="133.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="702.7" y="137.0" font-size="11">lua</text>
+<circle class="coo" cx="652.0" cy="133.0" r="5"/>
+<text class="r" x="896.0" y="137.0" text-anchor="end">×4.1</text>
+<text class="fg" x="0" y="171.0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">replay.encode</text>
+<line class="link" x1="233.1" x2="334.6" y1="167.0" y2="167.0" stroke-width="3"/>
+<circle class="old" cx="334.6" cy="167.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="342.6" y="171.0" font-size="11">lua</text>
+<circle class="coo" cx="233.1" cy="167.0" r="5"/>
+<text class="r" x="498.0" y="171.0" text-anchor="end">×60</text>
+<line class="link" x1="577.3" x2="805.8" y1="167.0" y2="167.0" stroke-width="3"/>
+<circle class="old" cx="805.8" cy="167.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="813.8" y="171.0" font-size="11">lua</text>
+<circle class="coo" cx="577.3" cy="167.0" r="5"/>
+<text class="r" x="896.0" y="171.0" text-anchor="end">×1840</text>
+<text class="fg" x="0" y="205.0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">fan.convert</text>
+<line class="link" x1="327.1" x2="418.5" y1="201.0" y2="201.0" stroke-width="3"/>
+<circle class="old" cx="418.5" cy="201.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="426.5" y="205.0" font-size="11">lua</text>
+<circle class="coo" cx="327.1" cy="201.0" r="5"/>
+<text class="r" x="498.0" y="205.0" text-anchor="end">×40</text>
+<line class="link" x1="787.2" x2="799.1" y1="201.0" y2="201.0" stroke-width="3"/>
+<circle class="old" cx="799.1" cy="201.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="807.1" y="205.0" font-size="11">lua</text>
+<circle class="coo" cx="787.2" cy="201.0" r="5"/>
+<text class="r" x="896.0" y="205.0" text-anchor="end">×1.5</text>
+<text class="fg" x="0" y="239.0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">judge</text>
+<line class="link" x1="246.7" x2="298.3" y1="235.0" y2="235.0" stroke-width="3"/>
+<circle class="old" cx="298.3" cy="235.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="306.3" y="239.0" font-size="11">ts</text>
+<circle class="coo" cx="246.7" cy="235.0" r="5"/>
+<text class="r" x="498.0" y="239.0" text-anchor="end">×8.0</text>
+<line class="link" x1="698.1" x2="755.3" y1="235.0" y2="235.0" stroke-width="3"/>
+<circle class="old" cx="755.3" cy="235.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="763.3" y="239.0" font-size="11">ts</text>
+<circle class="coo" cx="698.1" cy="235.0" r="5"/>
+<text class="r" x="896.0" y="239.0" text-anchor="end">×6.6</text>
+<text class="fg" x="0" y="273.0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">editor.bake</text>
+<line class="link" x1="134.8" x2="272.8" y1="269.0" y2="269.0" stroke-width="3"/>
+<circle class="old" cx="272.8" cy="269.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="280.8" y="273.0" font-size="11">lua</text>
+<circle class="coo" cx="134.8" cy="269.0" r="5"/>
+<text class="r" x="498.0" y="273.0" text-anchor="end">×263</text>
+<line class="link" x1="567.4" x2="660.5" y1="269.0" y2="269.0" stroke-width="3"/>
+<circle class="old" cx="660.5" cy="269.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="668.5" y="273.0" font-size="11">lua</text>
+<circle class="coo" cx="567.4" cy="269.0" r="5"/>
+<text class="r" x="896.0" y="273.0" text-anchor="end">×21</text>
+<text class="fg" x="0" y="307.0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12">editor.apply</text>
+<line class="link" x1="230.8" x2="346.8" y1="303.0" y2="303.0" stroke-width="3"/>
+<circle class="old" cx="346.8" cy="303.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="354.8" y="307.0" font-size="11">lua</text>
+<circle class="coo" cx="230.8" cy="303.0" r="5"/>
+<text class="r" x="498.0" y="307.0" text-anchor="end">×108</text>
+<line class="link" x1="573.3" x2="612.6" y1="303.0" y2="303.0" stroke-width="3"/>
+<circle class="old" cx="612.6" cy="303.0" r="4.5" stroke-width="1.5"/>
+<text class="mu" x="620.6" y="307.0" font-size="11">lua</text>
+<circle class="coo" cx="573.3" cy="303.0" r="5"/>
+<text class="r" x="896.0" y="307.0" text-anchor="end">×3.6</text>
+<circle class="old" cx="133" cy="362" r="4.5" stroke-width="1.5"/><text class="mu" x="143" y="366" font-size="12">the code coo replaced (Lua, C or TS)</text>
+<circle class="coo" cx="378" cy="362" r="5"/><text class="mu" x="388" y="366" font-size="12">coo</text>
+</g>
+</svg>

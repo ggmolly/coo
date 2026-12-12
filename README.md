@@ -21,9 +21,10 @@
 - **Fan charts** from Re:PhiEdit and PhiEditor converted to `.phc` with their extras.
 - **Chart sampling**: where every line and note is at any time, for both players.
 - **The chart editor's documents** and their operations, shared by the game's editor and the site's.
+- **JSON** for the game's Lua, written byte for byte as the Lua encoder it replaced.
 
 The game links `libcoo.a` and reaches it from Lua as `phigrospp.phc`, `phigrospp.replayfile`, `phigrospp.rules`,
-`phigrospp.fan`, `phigrospp.chart` and `phigrospp.editor`. The site loads `coo.wasm` through `ts/`:
+`phigrospp.fan`, `phigrospp.chart`, `phigrospp.editor` and `phigrospp.json`. The site loads `coo.wasm` through `ts/`:
 
 ```ts
 import { decodePhc, judge } from "./coo/ts";
@@ -60,6 +61,8 @@ faster and lighter on every row, often by an order of magnitude or more.
 `zig build bench` runs each package over the inputs `bench/baseline.json` was measured on, the old code timed once
 before the rewrite: charts, replays, the 9815 Phira charts of `bench/pez` and a real editor project. Times are the
 best of 5 runs, memory is the peak of bytes held at once (the old code's heap usage for Lua and TS).
+
+[bench/game.md](bench/game.md) measures the Lua bindings in the game itself: JSON and loading an editor project.
 
 ## Layout
 

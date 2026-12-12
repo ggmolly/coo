@@ -5,6 +5,7 @@ pub const api = @import("api.zig");
 const c = api.c;
 
 const PACKAGES = .{
+    @import("json.zig"),
     @import("phc.zig"),
     @import("replay.zig"),
     @import("rules.zig"),

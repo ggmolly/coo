@@ -7,6 +7,7 @@ const ease = @import("ease");
 const phc = @import("phc");
 const editor = @import("editor");
 const api = @import("api.zig");
+const json = @import("json.zig");
 const c = api.c;
 const State = api.State;
 
@@ -21,11 +22,9 @@ const Where = editor.Where;
 const Session = editor.Session;
 
 const NATIVE = "coo.editor.doc";
-// registry keys: the weak-keyed table of each mirror's native, the ids newId and the gestures make, and the
-// metatable phigrospp.json.list gives, on every list pushed so that phigrospp.json.encode writes an empty one as []
+// registry keys: the weak-keyed table of each mirror's native and the ids newId and the gestures make
 const DOCS = "coo.editor.docs";
 const IDS = "coo.editor.ids";
-const LIST = "coo.editor.list";
 const REGISTRY = c.LUA_REGISTRYINDEX;
 const DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz";
 // how deep a value read from lua may nest
@@ -89,18 +88,7 @@ fn setBool(L: ?*State, key: [*:0]const u8, b: bool) void {
 fn newList(L: ?*State, n: usize) void {
     c.luaL_checkstack(L, 5, null);
     c.lua_createtable(L, @intCast(n), 0);
-    if (c.lua_getfield(L, REGISTRY, LIST) == c.LUA_TNIL) {
-        c.lua_settop(L, -2);
-        _ = c.lua_getglobal(L, "phigrospp");
-        _ = c.lua_getfield(L, -1, "json");
-        _ = c.lua_getfield(L, -1, "list");
-        c.lua_callk(L, 0, 1, 0, null);
-        _ = c.lua_getmetatable(L, -1);
-        c.lua_pushvalue(L, -1);
-        c.lua_setfield(L, REGISTRY, LIST);
-        c.lua_rotate(L, -4, 1);
-        c.lua_settop(L, -4);
-    }
+    _ = c.lua_getfield(L, REGISTRY, json.LIST);
     _ = c.lua_setmetatable(L, -2);
 }
 
@@ -507,10 +495,15 @@ fn adopt(L: ?*State, ud: *?Native, doc: Doc, arena: Allocator) c_int {
 
 fn fromText(L: ?*State) callconv(.c) c_int {
     const source = api.bytes(L, 1);
+    const id = api.optBytes(L, 2);
     const scope = api.scope(L);
     const ud = api.userdata(L, ?Native, NATIVE, null);
     var diag: base.Diagnostic = .{};
-    const doc = editor.parse(api.gpa, source, &diag) catch |err| return api.fail(L, err, &diag);
+    var doc = editor.parse(api.gpa, source, &diag) catch |err| return api.fail(L, err, &diag);
+    if (id) |text| doc.keep(&doc.id, text) catch {
+        doc.deinit();
+        return fail(L, error.OutOfMemory);
+    };
     return adopt(L, ud, doc, scope.allocator());
 }
 
@@ -1547,8 +1540,9 @@ fn setStrings(L: ?*State, key: [*:0]const u8, names: anytype) void {
 
 /// adds `editor` to the table on top of the stack:
 /// - `TPB`, `TRACKS`, `CHILDREN`, `BLANK`, `META`, `HOLD_MIN`, `EASES`: the constants of model.lua, edit.lua, bake.lua
-/// - `doc(text)`, `empty(id)`: a document, a plain table shaped as model.lua's, tied to its native Doc through a
-///   weak-keyed registry table. change it only through this table's functions
+/// - `doc(text, id)`, `empty(id)`: a document (its id replaced by `id` when given), a plain table shaped as
+///   model.lua's, tied to its native Doc through a weak-keyed registry table. change it only through this table's
+///   functions
 /// - `json(doc)`, `apply(doc, ops)` → inv, dirty: on any document
 /// - `session(doc, changed, heard)`: the table session.lua returns (`doc`, `selection`, `line`, `preview`, `cancel`,
 ///   `commit`, `undo`, `redo`, `canUndo`, `canRedo`, `remote`, `select`, `busy`, `selected`) plus `load(doc)`
@@ -1560,7 +1554,7 @@ fn setStrings(L: ?*State, key: [*:0]const u8, names: anytype) void {
 /// - `outcome(mine, theirs)`, `snapshot(doc, limit)` → parts already cut, `target(transport, now)`,
 ///   `off(transport, clock, now)`: link.zig
 ///
-/// every list it gives carries the metatable of `phigrospp.json.list`, which must exist by the first call
+/// every list it gives carries the metatable of `phigrospp.json.list`
 pub fn open(L: *c.lua_State) void {
     api.class(L, ?Native, NATIVE, &.{});
     c.lua_createtable(L, 0, 0);

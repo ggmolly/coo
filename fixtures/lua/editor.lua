@@ -2,9 +2,8 @@
 -- for table, then every other function, a wrong argument type for each, corrupt bytes and errors raised by changed
 -- and heard, over and over
 local E = phigrospp.editor
--- the game's phigrospp.json.list, whose mark every list given carries
-local LIST = {}
-phigrospp.json = { list = function(t) return setmetatable(t or {}, LIST) end }
+-- the mark of phigrospp.json.list, which every list given carries
+local LIST = getmetatable(phigrospp.json.list())
 
 local function raises(message, f, ...)
   local ok, err = pcall(f, ...)

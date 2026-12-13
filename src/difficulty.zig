@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const phc = @import("phc");
 const chart = @import("chart");
+const rules = @import("rules");
 
 // what a note adds by its type (tap, drag, hold, flick): a drag or a flick asks for no press of its own
 const WEIGHT = [5]f64{ 0, 1, 0.034, 1.084, 0.3 };
@@ -32,7 +33,7 @@ fn segments(gpa: Allocator, events: []const phc.Event) Allocator.Error![]chart.S
 }
 
 // where each note is hit: its line's pose at its time, as chart.ts's parseChart and linePose place it
-fn hitsOf(gpa: Allocator, c: *const phc.Chart, hits: *std.ArrayList(Hit)) Allocator.Error!void {
+fn hitsOf(gpa: Allocator, c: *const phc.Chart, rate: f64, hits: *std.ArrayList(Hit)) Allocator.Error!void {
     for (c.lines) |l| {
         const bpm: f64 = l.bpm;
         const move = try gpa.alloc(chart.Move, l.move.len);
@@ -56,7 +57,7 @@ fn hitsOf(gpa: Allocator, c: *const phc.Chart, hits: *std.ArrayList(Hit)) Alloca
             if (sec < 0 or sec > 3600) continue;
             const pose = chart.pose(&line, sec * bpm / 1.875);
             const reach = @as(f64, n.pos) * NOTE_UNIT;
-            try hits.append(gpa, .{ .t = sec, .type = n.type, .x = pose.x + @cos(pose.rotate) * reach, .y = pose.y * ASPECT + @sin(pose.rotate) * reach });
+            try hits.append(gpa, .{ .t = sec / rate, .type = n.type, .x = pose.x + @cos(pose.rotate) * reach, .y = pose.y * ASPECT + @sin(pose.rotate) * reach });
         };
     }
 }
@@ -67,9 +68,28 @@ fn far(hand: Hand, note: Hit) f64 {
 }
 
 pub fn of(gpa: Allocator, c: *const phc.Chart) Allocator.Error!f64 {
+    return @min(20, @max(0, try rated(gpa, c, 1)));
+}
+
+/// what a play with these modifiers is worth over one without: the chart's difficulty at their speed and with their
+/// lanes over its own, times the score's percent of those changing no note (Easy, Hard Rock, Hidden, Flashlight)
+pub fn factor(gpa: Allocator, c: *phc.Chart, mods: u32, seed: u32, mirror: bool) Allocator.Error!f64 {
+    var f: f64 = 1;
+    for (rules.LIST) |m| {
+        if (mods & m.bit & (rules.EZ | rules.HR | rules.HD | rules.FL) != 0) f *= @as(f64, @floatFromInt(m.percent)) / 100;
+    }
+    if (mods & (rules.HT | rules.NC | rules.RD) == 0) return f;
+    const plain = try rated(gpa, c, 1);
+    if (plain <= 0) return f;
+    rules.modChart(c, mods, seed, mirror);
+    return f * @max(0, try rated(gpa, c, rules.rate(mods))) / plain;
+}
+
+// the fitted scale, uncapped so a ratio of two keeps its meaning past the official range
+fn rated(gpa: Allocator, c: *const phc.Chart, rate: f64) Allocator.Error!f64 {
     var hits: std.ArrayList(Hit) = .empty;
     defer hits.deinit(gpa);
-    try hitsOf(gpa, c, &hits);
+    try hitsOf(gpa, c, rate, &hits);
     const h = hits.items;
     if (h.len == 0) return 0;
     std.sort.pdq(Hit, h, {}, earlier);
@@ -136,5 +156,5 @@ pub fn of(gpa: Allocator, c: *const phc.Chart) Allocator.Error!f64 {
         strain += value * share;
         share *= 0.972;
     }
-    return @min(20, @max(0, 8.683 * std.math.pow(f64, strain, 0.22) - 8.812));
+    return 8.683 * std.math.pow(f64, strain, 0.22) - 8.812;
 }

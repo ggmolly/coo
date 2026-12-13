@@ -79,10 +79,11 @@ pub fn total(score: i64, mods: u32) i64 {
 }
 
 const EASY = [3]f64{ num.f32r(0.112), num.f32r(0.252), num.f32r(0.308) };
-const HARD = [3]f64{ num.f32r(0.057), num.f32r(0.129), num.f32r(0.157) };
+/// challenge mode's, which the judge widens each frame by half the average of the last 10 frame times
+pub const HARD = [3]f64{ num.f32r(0.04), num.f32r(0.09), num.f32r(0.14) };
 const WINDOWS = [3]f64{ num.f32r(0.08), num.f32r(0.18), num.f32r(0.22) };
 
-/// f32-rounded seconds: perfect, good, bad
+/// f32-rounded seconds: perfect, good, bad. Hard Rock's are challenge mode's before the judge widens them
 pub fn windows(mods: u32) [3]f64 {
     return if (mods & EZ != 0) EASY else if (mods & HR != 0) HARD else WINDOWS;
 }

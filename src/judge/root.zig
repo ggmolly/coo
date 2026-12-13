@@ -24,9 +24,6 @@ const LAND = 0.004999999888241291; // drags and flicks are scored this close to 
 // how far a touch must be inside a block area to lose its finger: the level sets 0.05 of the play height (10)
 const INSET = 0.5;
 
-/// perfect, good and bad windows in seconds of challenge mode, plus half the average of the last 10 delta times
-pub const CHALLENGE = [3]f64{ 0.03999999910593033, 0.09000000357627869, 0.14000000059604645 };
-
 /// what of a replay's header the judge reads
 pub const Screen = struct { mods: u32, seed: u32, mirror: bool, challenge: u8, width: f64, height: f64, dpi: f64 };
 
@@ -619,14 +616,15 @@ pub const Judge = struct {
         self.now = fr.t;
         const now = self.now;
         const dt: f64 = fr.dt;
-        // a ring of the last 10, summed in its slot order like ProgressControl.Update
-        if (self.screen.challenge == 1) {
+        // a ring of the last 10, summed in its slot order like ProgressControl.Update. Hard Rock plays with
+        // challenge mode's windows, mods/modifiers.lua widens them the same way
+        if (self.screen.challenge == 1 or self.screen.mods & rules.HR != 0) {
             self.lastDeltas[@intCast(index % 10)] = dt;
             const deltas = self.lastDeltas[0..@intCast(@min(index + 1, 10))];
             var sum: f64 = 0;
             for (deltas) |delta| sum = f(sum + delta);
             const half = f(f(sum / @as(f64, @floatFromInt(deltas.len))) * 0.5);
-            for (&self.windows, CHALLENGE) |*w, c| w.* = f(half + c);
+            for (&self.windows, rules.HARD) |*w, c| w.* = f(half + c);
         }
         const P, const G, const B = self.windows;
 

@@ -37,14 +37,14 @@ const Events = struct {
     fn push(self: *Events, s: f64, e: f64, from: f64, to: f64) Allocator.Error!void {
         var buf: [16]u8 = undefined;
         const id = try self.doc.intern(self.ids.next(&buf));
-        _ = try self.doc.addEv(self.line, self.track, .{
+        _ = try self.doc.put(doc_zig.listOf(self.track), self.line, .{ .ev = .{
             .id = id,
             .start = self.clock.tick(s),
             .end = self.clock.tick(e),
             .from = from,
             .to = to,
             .ease = 1,
-        });
+        } });
         self.made = true;
         self.cur = to;
     }
@@ -163,12 +163,12 @@ pub fn import(gpa: Allocator, chart: *const phc.Chart, meta: *const doc_zig.Meta
     var buf: [16]u8 = undefined;
     for (chart.lines, 0..) |*line, z| {
         const clock: Clock = .{ .bpm = bpm, .line = line.bpm };
-        const at = try doc.addLine(.{ .id = try doc.intern(ids.next(&buf)), .z = @floatFromInt(z) });
+        const at = try doc.put(.lines, 0, .{ .line = .{ .id = try doc.intern(ids.next(&buf)), .z = @floatFromInt(z) } });
         for ([_][]const phc.Note{ line.above, line.below }, [_]bool{ true, false }) |list, above| for (list) |n| {
             const hold = n.type == 3;
             const t: f64 = @floatFromInt(n.time);
             const speed = speedAt(line, t);
-            _ = try doc.addNote(at, .{
+            _ = try doc.put(.notes, at, .{ .note = .{
                 .id = try doc.intern(ids.next(&buf)),
                 .type = n.type,
                 .beat = clock.tick(t),
@@ -176,14 +176,15 @@ pub fn import(gpa: Allocator, chart: *const phc.Chart, meta: *const doc_zig.Meta
                 .x = n.pos,
                 .above = above,
                 .speed = if (!hold) n.speed else if (speed == 0) 1 else n.speed / speed,
-            });
+            } });
         };
-        inline for (doc_zig.TRACKS) |track| {
+        inline for (doc_zig.TRACKS[0..doc_zig.LAYERED]) |track| {
             const events = switch (track) {
                 .x, .y => line.move,
                 .rotate => line.rotate,
                 .alpha => line.alpha,
                 .speed => line.speed,
+                else => unreachable,
             };
             const segs = try gpa.alloc(Seg, events.len);
             defer gpa.free(segs);
@@ -193,7 +194,7 @@ pub fn import(gpa: Allocator, chart: *const phc.Chart, meta: *const doc_zig.Meta
         }
     }
     try doc.keep(&doc.id, ids.next(&buf));
-    _ = try doc.addBpm(.{ .id = try doc.intern(ids.next(&buf)), .beat = 0, .bpm = bpm });
+    _ = try doc.put(.bpm, 0, .{ .bpm = .{ .id = try doc.intern(ids.next(&buf)), .beat = 0, .bpm = bpm } });
 
     doc.offset = chart.offset;
     const level = for (doc_zig.LEVELS) |known| {

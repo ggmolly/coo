@@ -534,7 +534,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
             else => |e| return e,
         };
     }
-    if (!real) return diag.refuse("This chart has no notes");
+    if (!real and pkg.fixed == null) return diag.refuse("This chart has no notes");
     // the game bursts a held note every half beat of its line's bpm, so lines get the song's longest-lasting bpm,
     // which also sets the time unit notes are rounded to (1/32 beat)
     var spent: std.StringHashMapUnmanaged(f64) = .empty;
@@ -548,7 +548,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     for (named, 0..) |key, i| {
         if (spent.get(key).? > spent.get(named[best]).?) best = i;
     }
-    const bpm = try marks[best].tempo(diag);
+    const bpm = if (pkg.fixed) |f| f.bpm else try marks[best].tempo(diag);
     const tick = 1.875 / bpm;
 
     // whether the package has a file the chart names, which isn't shown without it
@@ -565,7 +565,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     const modern = clock.version(get(meta, "RPEVersion")) >= 170;
     // Phira's end of the chart (max_time): a second past the last note, move, turn, fade, scale or text. lua's
     // math.max keeps the first of its largest, as max(finish, ends) of the same events does
-    const maxTime = max(finish, ends) + 1;
+    const maxTime = if (pkg.fixed) |f| f.end else max(finish, ends) + 1;
     var top: Out = .init(arena);
     var effects: extra.Keys = .{};
     if (own) if (pkg.extra) |source| {
@@ -686,7 +686,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
         }
 
         const any_notes = above.items.len > 0 or below.items.len > 0 or fakeAbove.items.len > 0 or fakeBelow.items.len > 0;
-        if (!(any_notes or shown or truthy(attach))) continue;
+        if (!(any_notes or shown or truthy(attach)) and pkg.fixed == null) continue;
         var times: std.ArrayList(f64) = .empty;
         try times.append(scratch, 0);
         const chain = try family.chain(lc, i);
@@ -696,6 +696,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
         const turns = try bake(lc, Turn{ .family = &family, .line = chain }, 1, times.items, .{ TOL.r, 0, 0, 0 }, false);
         const incline = try cv.extended(ext.list("inclineEvents"), TOL.r, 0, 0);
         if (out.items.len > 0) try ex.s(",");
+        const lineFrom = ex.len();
         try ex.s("{");
         const more = ex.len();
         const lookFrom = looks.len();
@@ -786,6 +787,7 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
         any = any or ex.len() != more;
         ui = ui or truthy(attach);
         try ex.s("}");
+        if (pkg.fixed) |f| try f.lines.append(arena, try arena.dupe(u8, ex.since(lineFrom)));
 
         try out.append(arena, try cv.line(&t, bpm, above.items, below.items, sp, stepTimes, moves, turns, if (drawn or blank) .{ .list = @constCast(&ZERO), .n = 1 } else fades));
     }
@@ -801,7 +803,20 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     for (out.items) |ln| items += ln.speed.len + ln.above.len + ln.below.len + ln.move.len + ln.rotate.len + ln.alpha.len;
     if (t.bad or items > phc.MAX_COUNT) return t.refuse();
 
-    // the chart's own keys: its extra.json's, then its manifest's when they aren't Phira's defaults
+    try stage(&top, effects, info, ui);
+    var extras: ?[]const u8 = null;
+    if (any or top.len() > 0) {
+        try ex.s("]");
+        try ex.s(top.since(0));
+        try ex.s("}");
+        extras = ex.since(0);
+    }
+    return .{ .version = 3, .shape = 0, .notes = 0, .offset = chartOffset, .lines = out.items, .blocks = null, .extras = extras };
+}
+
+/// the chart's own keys of its extras: extra.json's effects and videos, then the manifest's when they aren't
+/// Phira's defaults. `ui` tells a line carries a part of the screen
+pub fn stage(top: *Out, effects: extra.Keys, info: Value, ui: bool) Error!void {
     if (effects.effects.len > 0) {
         try top.s(",\"effects\":[");
         try top.s(effects.effects);
@@ -826,14 +841,6 @@ pub fn convert(arena: Allocator, chart: Value, pkg: *const root.Package, diag: *
     }
     if (forced) try top.s(",\"forceAspect\":1");
     if (ui and clock.yes(get(info, "useAttachUiFix"))) try top.s(",\"uiFix\":1");
-    var extras: ?[]const u8 = null;
-    if (any or top.len() > 0) {
-        try ex.s("]");
-        try ex.s(top.since(0));
-        try ex.s("}");
-        extras = ex.since(0);
-    }
-    return .{ .version = 3, .shape = 0, .notes = 0, .offset = chartOffset, .lines = out.items, .blocks = null, .extras = extras };
 }
 
 /// a line's control lists (posControl...) as { list, value key, extras key, tol, relative }

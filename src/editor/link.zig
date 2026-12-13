@@ -18,16 +18,19 @@ pub const DRIFT = 0.02;
 pub const SAY_EVERY = 0.1;
 /// the bytes of json of the ops one message carries, an op longer than that goes alone
 pub const TEXT = 12000;
+/// what an end's ops and messages are: two ends of another version can't pair
+pub const VERSION = 2;
 
-/// id is "" for none, ahead counts the transactions the server didn't ack yet
-pub const Have = struct { id: []const u8, name: []const u8, edited: f64, count: u32, n: u32, dirty: bool, ahead: u32 };
+/// id is "" for none, ahead counts the transactions the server didn't ack yet, v is the end's VERSION
+pub const Have = struct { id: []const u8, name: []const u8, edited: f64, count: u32, n: u32, dirty: bool, ahead: u32, v: u32 = VERSION };
 
-/// live, open by a side, ask (the project when the two ids differ, else the version) or snap from a side
+/// live, open by a side, ask (the project when the two ids differ, else the version), snap from a side, or update
+/// the side of an older version
 pub const Outcome = struct {
     what: What,
     side: Side,
 
-    pub const What = enum { live, open, ask, snap };
+    pub const What = enum { live, open, ask, snap, update };
     pub const Side = enum { game, window, none };
 };
 
@@ -40,6 +43,7 @@ fn cold(have: Have) bool {
 /// mine is the game's and theirs the window's, as link.lua's outcome(game, window)
 pub fn outcome(mine: Have, theirs: Have) Outcome {
     const game, const window = .{ mine, theirs };
+    if (game.v != window.v) return .{ .what = .update, .side = if (game.v < window.v) .game else .window };
     if (game.id.len == 0 and window.id.len == 0) return .{ .what = .live, .side = .none };
     if (game.id.len == 0 or window.id.len == 0) return .{ .what = .open, .side = if (game.id.len != 0) .window else .game };
     if (!std.mem.eql(u8, game.id, window.id)) return .{ .what = .ask, .side = .none };
@@ -61,12 +65,7 @@ fn held(text: ?[]const u8) base.Value {
 
 /// the whole project as ops that build it from an empty one
 pub fn snapshot(arena: Allocator, doc: *const Doc) Allocator.Error![]Op {
-    var count: usize = 2 + doc.bpm.items.len + doc.lines.items.len + @intFromBool(doc.blocks != null);
-    for (doc.lines.items) |line| {
-        count += line.notes.items.len;
-        for (line.tracks) |track| count += track.items.len;
-    }
-    var ops: std.ArrayList(Op) = try .initCapacity(arena, count);
+    var ops: std.ArrayList(Op) = .empty;
     // the root's keys in project.ts's order, as Object.entries gives them
     const meta = &doc.meta;
     const audio: base.Value = if (meta.audio) |a|
@@ -79,27 +78,29 @@ pub fn snapshot(arena: Allocator, doc: *const Doc) Allocator.Error![]Op {
         .{ .float = meta.bar }, audio,                     held(meta.cover),
     };
     const keys = &.{ "title", "composer", "charter", "illustrator", "level", "difficulty", "bar", "audio", "cover" };
-    ops.appendAssumeCapacity(.{ .set = .{ .id = .root, .k = .meta, .v = try base.object(arena, keys, &values) } });
-    ops.appendAssumeCapacity(.{ .set = .{ .id = .root, .k = .offset, .v = .{ .float = doc.offset } } });
+    try ops.append(arena, .{ .set = .{ .id = .root, .k = .meta, .v = try base.object(arena, keys, &values) } });
+    try ops.append(arena, .{ .set = .{ .id = .root, .k = .offset, .v = .{ .float = doc.offset } } });
     if (doc.blocks) |text| {
         // the document only holds blocks it wrote itself
         const blocks = base.parse(arena, text) catch |err| switch (err) {
             error.Json => unreachable,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        ops.appendAssumeCapacity(.{ .set = .{ .id = .root, .k = .blocks, .v = blocks } });
+        try ops.append(arena, .{ .set = .{ .id = .root, .k = .blocks, .v = blocks } });
     }
-    for (doc.bpm.items) |b| ops.appendAssumeCapacity(.{ .put = .{ .list = .bpm, .in = null, .v = .{ .bpm = b } } });
-    for (doc.lines.items) |*line| {
-        ops.appendAssumeCapacity(.{ .put = .{ .list = .lines, .in = null, .v = .{ .line = doc_zig.head(line) } } });
-        for (doc_zig.CHILDREN) |list| {
-            if (list == .notes) {
-                for (line.notes.items) |o| ops.appendAssumeCapacity(.{ .put = .{ .list = list, .in = line.id, .v = .{ .note = o } } });
-            } else for (line.tracks[@backingInt(doc_zig.trackOf(list))].items) |o| {
-                ops.appendAssumeCapacity(.{ .put = .{ .list = list, .in = line.id, .v = .{ .ev = o } } });
-            }
-        }
+    const blank: doc_zig.Stage = .{};
+    inline for (@typeInfo(doc_zig.Stage).@"struct".field_names) |name| {
+        const x = @field(doc.stage, name);
+        if (!doc_zig.eql(x, @field(blank, name))) try ops.append(arena, .{ .set = .{ .id = .root, .k = @field(apply.Key, name), .v = try doc_zig.valueOf(arena, doc, .bpm, name, x) } });
     }
+    inline for (doc_zig.ROOTS) |list| for (@field(doc, @tagName(list)).items) |*o| {
+        const kind = comptime doc_zig.kindOf(list);
+        try ops.append(arena, .{ .put = .{ .list = list, .in = null, .v = @unionInit(doc_zig.Item, @tagName(kind), if (kind == .line) doc_zig.head(o) else o.*) } });
+        if (kind == .line) inline for (doc_zig.CHILDREN) |c| {
+            const of = if (c == .notes) o.notes.items else o.tracks[@backingInt(doc_zig.trackOf(c))].items;
+            for (of) |x| try ops.append(arena, .{ .put = .{ .list = c, .in = o.id, .v = @unionInit(doc_zig.Item, if (c == .notes) "note" else "ev", x) } });
+        };
+    };
     return ops.items;
 }
 
@@ -254,6 +255,9 @@ test "outcome is link.lua's for 6 x 6 haves, a snapshot applied to an empty proj
     for (HAVES, 0..) |game, g| for (HAVES, 0..) |window, w| {
         try std.testing.expectEqual(OUTCOMES[g * 6 + w], outcome(game, window));
     };
+    var old = HAVES[1];
+    old.v = 1;
+    try std.testing.expectEqual(Outcome{ .what = .update, .side = .game }, outcome(old, HAVES[1]));
     const gpa = std.testing.allocator;
     const write = doc_zig.write;
     var diag: base.Diagnostic = .{};

@@ -1,32 +1,110 @@
-//! the editor's document: a project of bpm points and lines of notes and events, lists kept sorted
+//! the editor's document: a project of bpm points, lines of notes and events, and the chart's effects, videos and
+//! files, lists kept sorted. it holds what Re:PhiEdit and Phira charts say, each object in its own units
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const base = @import("base");
+const Value = base.Value;
 
 /// ticks per beat: 2^5 * 3^2 * 5 * 7, one official tick (1/32 beat) is 315
 pub const TPB = 10080;
 
-/// an interned string, Doc.ids gives its text
-pub const Id = enum(u32) { meta, root, _ };
-pub const Track = enum(u3) { x, y, rotate, alpha, speed };
-pub const List = enum(u3) { bpm, lines, notes, x, y, rotate, alpha, speed };
+/// an interned string, Doc.ids gives its text. none is "", what a reference holds when it names nothing
+pub const Id = enum(u32) { meta, root, none, _ };
+pub const Track = enum(u4) { x, y, rotate, alpha, speed, scaleX, scaleY, color, text, incline, paint, gif };
+pub const List = enum(u5) { bpm, lines, notes, x, y, rotate, alpha, speed, scaleX, scaleY, color, text, incline, paint, gif, effects, videos, vars, files };
 
-pub const TRACKS = [_]Track{ .x, .y, .rotate, .alpha, .speed };
-pub const CHILDREN = [_]List{ .notes, .x, .y, .rotate, .alpha, .speed };
-/// a track's value when it has no event, by @intFromEnum(Track)
-pub const BLANK = [5]f64{ 0.5, 0.5, 0, 1, 1 };
+pub const TRACKS = [_]Track{ .x, .y, .rotate, .alpha, .speed, .scaleX, .scaleY, .color, .text, .incline, .paint, .gif };
+pub const CHILDREN = [_]List{ .notes, .x, .y, .rotate, .alpha, .speed, .scaleX, .scaleY, .color, .text, .incline, .paint, .gif };
+/// the lists of the document itself, in the order a snapshot puts them
+pub const ROOTS = [_]List{ .bpm, .lines, .effects, .videos, .vars, .files };
+/// the tracks before this one take events on LAYERS layers, which add up: layer 0 starts from BLANK, the others from 0
+pub const LAYERED = 5;
+pub const LAYERS = 5;
+/// a track's value when it has no event, by @intFromEnum(Track). colours are 0xRRGGBB, a text an Id's number
+pub const BLANK = [TRACKS.len]f64{ 0.5, 0.5, 0, 1, 1, 1, 1, 0xFFFFFF, @backingInt(Id.none), 0, 0, 0 };
 pub const LEVELS = [_][]const u8{ "EZ", "HD", "IN", "AT", "SP" };
 
-/// type: 1 tap, 2 drag, 3 hold, 4 flick. x in line units, speed a multiplier
-pub const Note = struct { id: Id, type: u8, beat: f64, hold: f64, x: f64, above: bool, speed: f64 };
-/// ease is the RPE easing number
-pub const Ev = struct { id: Id, start: f64, end: f64, from: f64, to: f64, ease: f64 };
+/// type: 1 tap, 2 drag, 3 hold, 4 flick. x in line units, speed a multiplier. the rest is Phira's: a fake note is
+/// never judged, visible is how many seconds before its time it shows, yOffset in RPE pixels, tint and hitTint
+/// 0xRRGGBB (hitTint -1 for none), reach scales the width it is judged over, sound a file
+pub const Note = struct {
+    id: Id,
+    type: u8,
+    beat: f64,
+    hold: f64,
+    x: f64,
+    above: bool,
+    speed: f64,
+    fake: bool = false,
+    alpha: f64 = 1,
+    size: f64 = 1,
+    visible: f64 = 999999,
+    yOffset: f64 = 0,
+    tint: f64 = 0xFFFFFF,
+    hitTint: f64 = -1,
+    reach: f64 = 1,
+    sound: Id = .none,
+};
+/// ease is the RPE easing number, 0 for the bezier of x1 y1 x2 y2. left and right crop the easing's curve
+pub const Ev = struct {
+    id: Id,
+    start: f64,
+    end: f64,
+    from: f64,
+    to: f64,
+    ease: f64,
+    layer: u8 = 0,
+    left: f64 = 0,
+    right: f64 = 1,
+    x1: f64 = 0,
+    y1: f64 = 0,
+    x2: f64 = 1,
+    y2: f64 = 1,
+};
 pub const Bpm = struct { id: Id, beat: f64, bpm: f64 };
-/// tracks by @intFromEnum(Track)
-pub const Line = struct { id: Id, z: f64, notes: std.ArrayList(Note), tracks: [5]std.ArrayList(Ev) };
-/// a line without its notes and events
-pub const Head = struct { id: Id, z: f64 };
+/// a line without its notes and events. parent is the line it moves with (turning with it when `turns`), texture a
+/// file drawn instead of the line, ui the part of the screen it carries, covers hides the notes under it, controls
+/// Phira's control lists as json text
+pub const Head = struct {
+    id: Id,
+    z: f64,
+    parent: Id = .none,
+    turns: bool = false,
+    texture: Id = .none,
+    ui: Id = .none,
+    covers: bool = true,
+    name: Id = .none,
+    controls: Id = .none,
+};
+/// Head's fields then its notes and events, tracks by @intFromEnum(Track)
+pub const Line = struct {
+    id: Id,
+    z: f64,
+    parent: Id = .none,
+    turns: bool = false,
+    texture: Id = .none,
+    ui: Id = .none,
+    covers: bool = true,
+    name: Id = .none,
+    controls: Id = .none,
+    notes: std.ArrayList(Note),
+    tracks: [TRACKS.len]std.ArrayList(Ev),
+};
+/// a shader over the chart (or under the ui when not global) from start to end: a preset's name or a file
+pub const Effect = struct { id: Id, start: f64, end: f64, shader: Id, global: bool = false };
+/// scale: 0 crops to the screen, 1 fits inside it, 2 stretches
+pub const Video = struct { id: Id, beat: f64, file: Id, scale: f64 = 0 };
+/// a number, a vec2 or a vec4 (a colour)
+pub const Vec = struct { n: u8 = 1, v: [4]f64 = @splat(0) };
+/// a value of an effect's uniform or of a video (alpha, dim) going from `from` to `to` over its time, held around it
+pub const Var = struct { id: Id, of: Id, name: Id, start: f64, end: f64, from: Vec, to: Vec, ease: f64 = 1, left: f64 = 0, right: f64 = 1 };
+/// a file of the project, its id its name: a texture, a shader, a video, a hit sound
+pub const File = struct { id: Id, hash: Id, size: f64, mime: Id };
+
+/// an object of a list, a line without its notes and events
+pub const Item = union(enum) { line: Head, bpm: Bpm, note: Note, ev: Ev, effect: Effect, video: Video, variable: Var, file: File };
+pub const Kind = std.meta.Tag(Item);
 
 pub const Audio = struct { hash: []const u8, size: f64, type: []const u8 };
 
@@ -45,12 +123,20 @@ pub const Meta = struct {
 };
 pub const META: Meta = .{};
 
-/// line is unused for bpm and lines
+/// how the chart shows: the background's dim, the screen's aspect (forced or the widest), the ui fix of Phira for
+/// lines carrying the ui, speed as RPE before 1.7 (legacy) and the RPE version a .pez says
+pub const Stage = struct { dim: f64 = 0.6, aspect: f64 = 16.0 / 9.0, forceAspect: bool = false, uiFix: bool = false, legacy: bool = false, rpe: f64 = 170 };
+
+/// line is unused for the document's own lists
 pub const Where = struct { line: u32, list: List, index: u32 };
+
+pub fn isTrack(list: List) bool {
+    return @backingInt(list) >= @backingInt(List.x) and @backingInt(list) <= @backingInt(List.gif);
+}
 
 /// the list a track's events are in
 pub fn listOf(track: Track) List {
-    return @fromBackingInt(@intCast(@as(u3, @backingInt(track)) + @backingInt(List.x)));
+    return @fromBackingInt(@intCast(@as(u5, @backingInt(track)) + @backingInt(List.x)));
 }
 
 /// the track of an event list
@@ -58,32 +144,83 @@ pub fn trackOf(list: List) Track {
     return @fromBackingInt(@intCast(@backingInt(list) - @backingInt(List.x)));
 }
 
+/// the kind of a list's objects
+pub fn kindOf(list: List) Kind {
+    if (isTrack(list)) return .ev;
+    return switch (list) {
+        .bpm => .bpm,
+        .lines => .line,
+        .notes => .note,
+        .effects => .effect,
+        .videos => .video,
+        .vars => .variable,
+        .files => .file,
+        .x, .y, .rotate, .alpha, .speed, .scaleX, .scaleY, .color, .text, .incline, .paint, .gif => unreachable,
+    };
+}
+
+/// whether objects of that list sit in a line
+pub fn child(list: List) bool {
+    return list == .notes or isTrack(list);
+}
+
+pub fn TypeOf(comptime kind: Kind) type {
+    return @FieldType(Item, @tagName(kind));
+}
+
+// what a list holds: lines with their notes and events
+fn Stored(comptime kind: Kind) type {
+    return if (kind == .line) Line else TypeOf(kind);
+}
+
+pub fn idOf(v: Item) Id {
+    return switch (v) {
+        inline else => |o| o.id,
+    };
+}
+
 // what an id names: its list, the line of a child (root for the others), and its index there
 const Place = struct { list: List, in: Id, index: u32 };
 
-fn rankOf(item: anytype) f64 {
+/// the value a list is sorted by: lines by z, bpm, notes and videos by beat, events, effects and vars by start
+pub fn rankOf(item: anytype) f64 {
     return switch (@TypeOf(item)) {
-        Line => item.z,
-        Bpm, Note => item.beat,
-        Ev => item.start,
+        Line, Head => item.z,
+        Bpm, Note, Video => item.beat,
+        Ev, Effect, Var => item.start,
+        File => 0,
         else => @compileError("not an object of a list"),
     };
 }
 
-/// lists stay sorted by `before`: lines by z, bpm and notes by beat, events by start, then the id's text.
-/// objects come and go through the add, remove, rerank and moveLine below only, which keep `where` right: a z, beat
-/// or start is never changed in place
+pub fn head(line: *const Line) Head {
+    var out: Head = undefined;
+    inline for (@typeInfo(Head).@"struct".field_names) |name| @field(out, name) = @field(line, name);
+    return out;
+}
+
+fn behead(line: *Line, h: Head) void {
+    inline for (@typeInfo(Head).@"struct".field_names) |name| @field(line, name) = @field(h, name);
+}
+
+/// lists stay sorted by `before`: by rankOf, then the id's text. objects come and go through put, remove, rerank and
+/// replace below only, which keep `where` right: a rank is never changed in place
 pub const Doc = struct {
     gpa: Allocator,
     /// the project's id, owned
     id: []const u8,
     meta: Meta = .{},
     offset: f64 = 0,
+    stage: Stage = .{},
     bpm: std.ArrayList(Bpm) = .empty,
     lines: std.ArrayList(Line) = .empty,
+    effects: std.ArrayList(Effect) = .empty,
+    videos: std.ArrayList(Video) = .empty,
+    vars: std.ArrayList(Var) = .empty,
+    files: std.ArrayList(File) = .empty,
     /// the block areas as json text, owned
     blocks: ?[]const u8 = null,
-    /// the text of each Id by its number, "meta" and "root" first. an Id lives as long as the document
+    /// the text of each Id by its number, "meta", "root" and "" first. an Id lives as long as the document
     ids: std.ArrayList([]const u8) = .empty,
     names: std.StringHashMapUnmanaged(Id) = .empty,
     /// by an Id's number: where the object of that id is, null when the document has none
@@ -96,6 +233,7 @@ pub const Doc = struct {
         errdefer self.deinit();
         _ = try self.intern("meta");
         _ = try self.intern("root");
+        _ = try self.intern("");
         return self;
     }
 
@@ -104,12 +242,16 @@ pub const Doc = struct {
         for (self.lines.items) |*line| free(gpa, line);
         self.lines.deinit(gpa);
         self.bpm.deinit(gpa);
+        self.effects.deinit(gpa);
+        self.videos.deinit(gpa);
+        self.vars.deinit(gpa);
+        self.files.deinit(gpa);
         self.places.deinit(gpa);
         self.names.deinit(gpa);
         self.ids.deinit(gpa);
         self.texts.deinit();
-        for ([_]?[]const u8{ self.meta.title, self.meta.composer, self.meta.charter, self.meta.illustrator, self.meta.cover }) |owned| {
-            if (owned) |held| gpa.free(held);
+        for ([_]?[]const u8{ self.meta.title, self.meta.composer, self.meta.charter, self.meta.illustrator, self.meta.cover }) |slot| {
+            if (slot) |held| gpa.free(held);
         }
         if (self.meta.audio) |audio| {
             gpa.free(audio.hash);
@@ -156,6 +298,13 @@ pub const Doc = struct {
         return self.ids.items[@backingInt(id)];
     }
 
+    /// the text of a text event's value, an Id's number
+    pub fn said(self: *const Doc, x: f64) []const u8 {
+        // a text event's value is an id, which a gesture working out a value in between makes no more
+        if (!(x >= 0 and x < @as(f64, @floatFromInt(self.ids.items.len)) and @floor(x) == x)) return "";
+        return self.text(@fromBackingInt(@as(u32, @intFromFloat(x))));
+    }
+
     /// which list and index holds that id
     pub fn where(self: *const Doc, id: Id) ?Where {
         const place = self.places.items[@backingInt(id)] orelse return null;
@@ -163,7 +312,13 @@ pub const Doc = struct {
         return .{ .line = line, .list = place.list, .index = place.index };
     }
 
-    /// model.lua's order of two objects of a list: x and y are their z, beat or start
+    /// the index of a line
+    pub fn lineAt(self: *const Doc, id: Id) ?u32 {
+        const at = self.where(id) orelse return null;
+        return if (at.list == .lines) at.index else null;
+    }
+
+    /// model.lua's order of two objects of a list: x and y are their rank
     pub fn before(self: *const Doc, x: f64, a: Id, y: f64, b: Id) bool {
         if (x != y) return x < y;
         return std.mem.lessThan(u8, self.text(a), self.text(b));
@@ -191,97 +346,130 @@ pub const Doc = struct {
         for (list[lo..hi], lo..) |item, i| self.places.items[@backingInt(item.id)].?.index = @intCast(i);
     }
 
-    fn add(self: *Doc, comptime T: type, list: *std.ArrayList(T), kind: List, in: Id, item: T) Allocator.Error!u32 {
-        const slot = &self.places.items[@backingInt(item.id)];
-        std.debug.assert(slot.* == null and item.id != .meta and item.id != .root);
-        const at = self.find(T, list.items, rankOf(item), item.id);
-        try list.insert(self.gpa, at, item);
-        slot.* = .{ .list = kind, .in = in, .index = at };
-        self.number(list.items, at + 1, list.items.len);
-        return at;
+    /// the list of `kind` that `list` names, in the line at index `line` for a child
+    pub fn of(self: *Doc, comptime kind: Kind, list: List, line: u32) *std.ArrayList(Stored(kind)) {
+        return switch (kind) {
+            .line => &self.lines,
+            .bpm => &self.bpm,
+            .note => &self.lines.items[line].notes,
+            .ev => &self.lines.items[line].tracks[@backingInt(trackOf(list))],
+            .effect => &self.effects,
+            .video => &self.videos,
+            .variable => &self.vars,
+            .file => &self.files,
+        };
     }
 
-    /// the four adds put an object whose id the document does not hold at its sorted place, and give its index
-    pub fn addBpm(self: *Doc, v: Bpm) Allocator.Error!u32 {
-        return self.add(Bpm, &self.bpm, .bpm, .root, v);
+    /// how many objects `list` holds (of the line at index `line` for a child)
+    pub fn count(self: *const Doc, list: List, line: u32) usize {
+        return switch (kindOf(list)) {
+            inline else => |kind| @constCast(self).of(kind, list, line).items.len,
+        };
     }
 
-    /// a line of no notes and no events
-    pub fn addLine(self: *Doc, v: Head) Allocator.Error!u32 {
-        const line: Line = .{ .id = v.id, .z = v.z, .notes = .empty, .tracks = @splat(.empty) };
-        return self.add(Line, &self.lines, .lines, .root, line);
+    pub fn itemAt(self: *const Doc, at: Where) Item {
+        const doc: *Doc = @constCast(self);
+        return switch (kindOf(at.list)) {
+            inline else => |kind| it: {
+                const o = doc.of(kind, at.list, at.line).items[at.index];
+                break :it @unionInit(Item, @tagName(kind), if (kind == .line) head(&o) else o);
+            },
+        };
     }
 
-    /// `line` is the line's index
-    pub fn addNote(self: *Doc, line: u32, v: Note) Allocator.Error!u32 {
-        const in = &self.lines.items[line];
-        return self.add(Note, &in.notes, .notes, in.id, v);
-    }
-
-    pub fn addEv(self: *Doc, line: u32, track: Track, v: Ev) Allocator.Error!u32 {
-        const in = &self.lines.items[line];
-        return self.add(Ev, &in.tracks[@backingInt(track)], listOf(track), in.id, v);
-    }
-
-    // takes the object at `index` out of a list, giving its id
-    fn cut(self: *Doc, comptime T: type, list: *std.ArrayList(T), index: u32) Id {
-        const id = list.orderedRemove(index).id;
-        self.number(list.items, index, list.items.len);
-        return id;
+    /// puts an object whose id the document does not hold at its sorted place in `list` (of the line at index
+    /// `line` for a child), a line without notes and events. gives its index
+    pub fn put(self: *Doc, list: List, line: u32, v: Item) Allocator.Error!u32 {
+        switch (v) {
+            inline else => |o, kind| {
+                const items = self.of(kind, list, line);
+                const in: Id = if (child(list)) self.lines.items[line].id else .root;
+                const slot = &self.places.items[@backingInt(o.id)];
+                std.debug.assert(slot.* == null and o.id != .meta and o.id != .root and o.id != .none);
+                const stored: Stored(kind) = if (kind == .line) blank: {
+                    var l: Line = .{ .id = o.id, .z = o.z, .notes = .empty, .tracks = @splat(.empty) };
+                    behead(&l, o);
+                    break :blank l;
+                } else o;
+                const at = self.find(Stored(kind), items.items, rankOf(o), o.id);
+                try items.insert(self.gpa, at, stored);
+                slot.* = .{ .list = list, .in = in, .index = at };
+                self.number(items.items, at + 1, items.items.len);
+                return at;
+            },
+        }
     }
 
     /// takes out what `at` names. a line goes with its notes and events
     pub fn remove(self: *Doc, at: Where) void {
         const places = self.places.items;
-        const id = switch (at.list) {
-            .bpm => self.cut(Bpm, &self.bpm, at.index),
-            .lines => id: {
-                var line = self.lines.items[at.index];
-                for (line.notes.items) |note| places[@backingInt(note.id)] = null;
-                for (line.tracks) |track| for (track.items) |ev| {
-                    places[@backingInt(ev.id)] = null;
-                };
-                free(self.gpa, &line);
-                break :id self.cut(Line, &self.lines, at.index);
+        switch (kindOf(at.list)) {
+            inline else => |kind| {
+                const items = self.of(kind, at.list, at.line);
+                if (kind == .line) {
+                    var line = items.items[at.index];
+                    for (line.notes.items) |n| places[@backingInt(n.id)] = null;
+                    for (line.tracks) |track| for (track.items) |e| {
+                        places[@backingInt(e.id)] = null;
+                    };
+                    free(self.gpa, &line);
+                }
+                const id = items.orderedRemove(at.index).id;
+                self.number(items.items, at.index, items.items.len);
+                places[@backingInt(id)] = null;
             },
-            .notes => self.cut(Note, &self.lines.items[at.line].notes, at.index),
-            .x, .y, .rotate, .alpha, .speed => |list| self.cut(Ev, &self.lines.items[at.line].tracks[@backingInt(trackOf(list))], at.index),
-        };
-        places[@backingInt(id)] = null;
+        }
     }
 
-    /// gives the bpm point, note or event at `at` the values of v, of another beat or start maybe, as a remove then
-    /// an add would. returns its new index
-    pub fn rerank(self: *Doc, comptime T: type, at: Where, v: T) u32 {
-        const list = switch (T) {
-            Bpm => self.bpm.items,
-            Line => self.lines.items,
-            Note => self.lines.items[at.line].notes.items,
-            Ev => self.lines.items[at.line].tracks[@backingInt(trackOf(at.list))].items,
-            else => @compileError("not an object of a list"),
-        };
-        const from = at.index;
-        const to = self.search(T, list, from, rankOf(v), v.id);
-        if (to > from)
-            std.mem.copyForwards(T, list[from..to], list[from + 1 .. to + 1])
-        else
-            std.mem.copyBackwards(T, list[to + 1 .. from + 1], list[to..from]);
-        list[to] = v;
-        self.number(list, @min(from, to), @max(from, to) + 1);
-        return to;
+    /// gives the object at `at` the values of v, of another rank maybe, as a remove then a put would (a line keeps
+    /// its notes and events). returns its new index
+    pub fn rerank(self: *Doc, at: Where, v: Item) u32 {
+        switch (v) {
+            inline else => |o, kind| {
+                const list = self.of(kind, at.list, at.line).items;
+                var stored = list[at.index];
+                if (kind == .line) behead(&stored, o) else stored = o;
+                const from = at.index;
+                const to = self.search(Stored(kind), list, from, rankOf(o), o.id);
+                if (to > from)
+                    std.mem.copyForwards(Stored(kind), list[from..to], list[from + 1 .. to + 1])
+                else
+                    std.mem.copyBackwards(Stored(kind), list[to + 1 .. from + 1], list[to..from]);
+                list[to] = stored;
+                self.number(list, @min(from, to), @max(from, to) + 1);
+                return to;
+            },
+        }
     }
 
-    /// gives the line at `index` another z, its notes and events staying in it. returns its new index
-    pub fn moveLine(self: *Doc, index: u32, z: f64) u32 {
-        var line = self.lines.items[index];
-        line.z = z;
-        return self.rerank(Line, .{ .line = 0, .list = .lines, .index = index }, line);
+    /// the lines a line moves with, nearest first, until one names no line or comes back
+    pub fn ancestors(self: *const Doc, line: u32, out: *[LINEAGE]u32) []u32 {
+        var n: usize = 0;
+        var at = line;
+        while (n < LINEAGE) {
+            const up = self.lineAt(self.lines.items[at].parent) orelse break;
+            if (up == line or std.mem.findScalar(u32, out[0..n], up) != null) break;
+            out[n] = up;
+            n += 1;
+            at = up;
+        }
+        return out[0..n];
+    }
+
+    /// whether giving line `id` the parent `parent` makes a loop
+    pub fn loops(self: *const Doc, id: Id, parent: Id) bool {
+        var at = parent;
+        for (0..self.lines.items.len + 1) |_| {
+            if (at == id) return true;
+            const i = self.lineAt(at) orelse return false;
+            at = self.lines.items[i].parent;
+        }
+        return true;
     }
 };
 
-pub fn head(line: *const Line) Head {
-    return .{ .id = line.id, .z = line.z };
-}
+/// the most parents a line follows
+pub const LINEAGE = 32;
 
 const DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz";
 
@@ -311,10 +499,11 @@ pub const Ids = struct {
     }
 };
 
-// project.json read as std.json read it into structs: a value of the wrong type or a missing one is malformed, a
-// number may be a string of one, what the old editors may leave out is optional
-const Read = error{ Malformed, OutOfMemory };
-const Value = base.Value;
+// json -------------------------------------------------------------------------------------------------------------
+
+// project.json and ops read as std.json read them into structs: a value of the wrong type or a missing one is
+// malformed, a number may be a string of one, what the old editors may leave out is optional
+pub const Read = error{ Malformed, OutOfMemory };
 
 fn need(v: Value, key: []const u8) error{Malformed}!Value {
     if (v != .object) return error.Malformed;
@@ -331,20 +520,202 @@ fn str(v: Value) error{Malformed}![]const u8 {
     return if (v == .string) v.string else error.Malformed;
 }
 
+fn number(v: Value) ?f64 {
+    if (v == .string) return std.fmt.parseFloat(f64, v.string) catch null;
+    return base.number(v);
+}
+
 fn num(v: Value) error{Malformed}!f64 {
-    if (v == .string) return std.fmt.parseFloat(f64, v.string) catch error.Malformed;
-    return base.number(v) orelse error.Malformed;
+    return number(v) orelse error.Malformed;
 }
 
 fn array(v: Value) error{Malformed}![]const Value {
     return if (v == .array) v.array.items else error.Malformed;
 }
 
+// a text event's values are strings
+fn textual(list: List, comptime name: []const u8) bool {
+    return list == .text and (comptime std.mem.eql(u8, name, "from") or std.mem.eql(u8, name, "to"));
+}
+
+/// a vector of 1 to 4 numbers, a number alone being one
+pub fn vec(v: Value) ?Vec {
+    if (number(v)) |x| return .{ .n = 1, .v = .{ x, 0, 0, 0 } };
+    if (v != .array or v.array.items.len < 1 or v.array.items.len > 4) return null;
+    var out: Vec = .{ .n = @intCast(v.array.items.len) };
+    for (v.array.items, 0..) |x, i| out.v[i] = number(x) orelse return null;
+    return out;
+}
+
+/// a field's value from json, null when it is of the wrong type. strings are interned
+pub fn readValue(doc: *Doc, list: List, comptime F: type, comptime name: []const u8, v: Value) Allocator.Error!?F {
+    return switch (F) {
+        f64 => if (textual(list, name))
+            (if (v == .string) @floatFromInt(@backingInt(try doc.intern(v.string))) else null)
+        else
+            number(v),
+        bool => if (v == .bool) v.bool else null,
+        u8 => if (number(v)) |n| (if (@floor(n) == n and n >= 0 and n <= 255) @intFromFloat(n) else null) else null,
+        Id => if (v == .string) try doc.intern(v.string) else null,
+        Vec => vec(v),
+        else => @compileError("no json for " ++ @typeName(F)),
+    };
+}
+
+/// a field's value as an op carries it, a vector's list in the arena
+pub fn valueOf(arena: Allocator, doc: *const Doc, list: List, comptime name: []const u8, x: anytype) Allocator.Error!Value {
+    return switch (@TypeOf(x)) {
+        f64 => if (textual(list, name)) .{ .string = doc.said(x) } else .{ .float = x },
+        bool => .{ .bool = x },
+        u8 => .{ .float = @floatFromInt(x) },
+        Id => .{ .string = doc.text(x) },
+        Vec => if (x.n == 1) .{ .float = x.v[0] } else list: {
+            const out = try arena.alloc(Value, x.n);
+            for (out, x.v[0..x.n]) |*o, c| o.* = .{ .float = c };
+            break :list base.list(out);
+        },
+        else => @compileError("no json for " ++ @typeName(@TypeOf(x))),
+    };
+}
+
+/// whether two values of a field are the same, a NaN never
+pub fn eql(a: anytype, b: @TypeOf(a)) bool {
+    if (@TypeOf(a) == Vec) {
+        if (a.n != b.n) return false;
+        for (a.v[0..a.n], b.v[0..a.n]) |x, y| if (!(x == y)) return false;
+        return true;
+    }
+    return a == b;
+}
+
+/// what no object may hold: a note type but 1 to 4, a layer on a track without layers, vectors of two sizes
+pub fn valid(list: List, v: Item) bool {
+    return switch (v) {
+        .note => |n| n.type >= 1 and n.type <= 4,
+        .ev => |e| e.layer == 0 or (e.layer < LAYERS and @backingInt(trackOf(list)) < LAYERED),
+        .variable => |x| x.from.n == x.to.n,
+        .line, .bpm, .effect, .video, .file => true,
+    };
+}
+
+/// whether an object may have that id: the document's own and none are no object's
+pub fn owned(id: Id) bool {
+    return id != .meta and id != .root and id != .none;
+}
+
+/// an object of the list from json, its id interned whether the document holds it or not, or `id` when given (a
+/// clip's objects have none). a key it lacks takes its default, a required one missing is malformed
+pub fn readItem(doc: *Doc, list: List, v: Value, id: ?Id) Read!Item {
+    if (v != .object) return error.Malformed;
+    switch (kindOf(list)) {
+        inline else => |kind| {
+            const T = TypeOf(kind);
+            const info = @typeInfo(T).@"struct";
+            var o: T = undefined;
+            inline for (info.field_names, info.field_types, 0..) |name, F, i| {
+                if (comptime std.mem.eql(u8, name, "id")) {
+                    o.id = id orelse try doc.intern(try str(maybe(v, name) orelse return error.Malformed));
+                } else if (maybe(v, name)) |got| {
+                    @field(o, name) = try readValue(doc, list, F, name, got) orelse return error.Malformed;
+                } else @field(o, name) = info.field_attrs[i].defaultValue(F) orelse return error.Malformed;
+            }
+            const item = @unionInit(Item, @tagName(kind), o);
+            return if (valid(list, item) and (id != null or owned(o.id))) item else error.Malformed;
+        },
+    }
+}
+
+fn quote(text: []const u8, w: *Writer) Writer.Error!void {
+    return std.json.Stringify.encodeJsonString(text, .{}, w);
+}
+
+/// a field's value as json
+pub fn writeValue(doc: *const Doc, list: List, comptime name: []const u8, x: anytype, w: *Writer) Writer.Error!void {
+    switch (@TypeOf(x)) {
+        f64 => if (textual(list, name)) try quote(doc.said(x), w) else try base.writeNumber(w, x),
+        bool => try w.writeAll(if (x) "true" else "false"),
+        u8 => try w.print("{d}", .{x}),
+        Id => try quote(doc.text(x), w),
+        Vec => if (x.n == 1) try base.writeNumber(w, x.v[0]) else {
+            try w.writeByte('[');
+            for (x.v[0..x.n], 0..) |c, i| {
+                if (i > 0) try w.writeByte(',');
+                try base.writeNumber(w, c);
+            }
+            try w.writeByte(']');
+        },
+        else => @compileError("no json for " ++ @typeName(@TypeOf(x))),
+    }
+}
+
+// an object's json without its closing brace: its id unless `bare`, then its fields but those at their default
+fn writeFields(doc: *const Doc, list: List, o: anytype, w: *Writer, comptime bare: bool) Writer.Error!void {
+    const T = @TypeOf(o);
+    const info = @typeInfo(T).@"struct";
+    var first = bare;
+    try w.writeByte('{');
+    if (!bare) {
+        try w.writeAll("\"id\":");
+        try quote(doc.text(o.id), w);
+    }
+    inline for (info.field_names, info.field_types, 0..) |name, F, i| {
+        if (comptime std.mem.eql(u8, name, "id")) continue;
+        const x = @field(o, name);
+        const blank = if (info.field_attrs[i].defaultValue(F)) |d| eql(x, d) else false;
+        if (!blank) {
+            try w.writeAll(if (first) "\"" ++ name ++ "\":" else ",\"" ++ name ++ "\":");
+            first = false;
+            try writeValue(doc, list, name, x, w);
+        }
+    }
+}
+
+/// an object as json, in its declaration's order, without the fields at their default, and without its id when
+/// `bare` (a clip's)
+pub fn writeItem(doc: *const Doc, list: List, v: Item, w: *Writer, comptime bare: bool) Writer.Error!void {
+    switch (v) {
+        inline else => |o| try writeFields(doc, list, o, w, bare),
+    }
+    try w.writeByte('}');
+}
+
+/// project.ts's Meta, its optional keys left out when absent
+pub fn writeMeta(meta: *const Meta, w: *Writer) Writer.Error!void {
+    try w.writeByte('{');
+    inline for (.{ "title", "composer", "charter", "illustrator" }) |key| {
+        if (@field(meta, key)) |held| {
+            try w.writeAll("\"" ++ key ++ "\":");
+            try quote(held, w);
+            try w.writeByte(',');
+        }
+    }
+    try w.writeAll("\"level\":");
+    try quote(meta.level, w);
+    try w.writeAll(",\"difficulty\":");
+    try base.writeNumber(w, meta.difficulty);
+    try w.writeAll(",\"bar\":");
+    try base.writeNumber(w, meta.bar);
+    if (meta.audio) |audio| {
+        try w.writeAll(",\"audio\":{\"hash\":");
+        try quote(audio.hash, w);
+        try w.writeAll(",\"size\":");
+        try base.writeNumber(w, audio.size);
+        try w.writeAll(",\"type\":");
+        try quote(audio.type, w);
+        try w.writeByte('}');
+    }
+    if (meta.cover) |cover| {
+        try w.writeAll(",\"cover\":");
+        try quote(cover, w);
+    }
+    try w.writeByte('}');
+}
+
 // the id of an object the document does not hold yet
-fn fresh(doc: *Doc, v: Value) Read!Id {
-    const id = try doc.intern(try str(try need(v, "id")));
-    if (id == .meta or id == .root or doc.where(id) != null) return error.Malformed;
-    return id;
+fn fresh(doc: *Doc, list: List, v: Value) Read!Item {
+    const item = try readItem(doc, list, v, null);
+    if (doc.where(idOf(item)) != null) return error.Malformed;
+    return item;
 }
 
 fn read(gpa: Allocator, text: []const u8) Read!Doc {
@@ -375,36 +746,20 @@ fn read(gpa: Allocator, text: []const u8) Read!Doc {
         doc.meta.audio = .{ .hash = hash, .size = size, .type = try doc.gpa.dupe(u8, kind) };
     }
     doc.offset = try num(try need(file, "offset"));
-    for (try array(try need(file, "bpm"))) |b| {
-        _ = try doc.addBpm(.{ .id = try fresh(&doc, b), .beat = try num(try need(b, "beat")), .bpm = try num(try need(b, "bpm")) });
+    inline for (@typeInfo(Stage).@"struct".field_names, @typeInfo(Stage).@"struct".field_types) |name, F| {
+        if (maybe(file, name)) |v| @field(doc.stage, name) = try readValue(&doc, .bpm, F, name, v) orelse return error.Malformed;
     }
-    for (try array(try need(file, "lines"))) |l| {
-        const line = try doc.addLine(.{ .id = try fresh(&doc, l), .z = try num(try need(l, "z")) });
-        for (try array(try need(l, "notes"))) |n| {
-            const t = try num(try need(n, "type"));
-            if (!(t == 1 or t == 2 or t == 3 or t == 4)) return error.Malformed;
-            const above = try need(n, "above");
-            if (above != .bool) return error.Malformed;
-            _ = try doc.addNote(line, .{
-                .id = try fresh(&doc, n),
-                .type = @intFromFloat(t),
-                .beat = try num(try need(n, "beat")),
-                .hold = try num(try need(n, "hold")),
-                .x = try num(try need(n, "x")),
-                .above = above.bool,
-                .speed = try num(try need(n, "speed")),
-            });
+    for (ROOTS) |list| {
+        const given = if (list == .bpm or list == .lines) try need(file, @tagName(list)) else maybe(file, @tagName(list)) orelse continue;
+        for (try array(given)) |o| {
+            const at = try doc.put(list, 0, try fresh(&doc, list, o));
+            if (list != .lines) continue;
+            for (CHILDREN) |c| {
+                // the tracks after speed came later
+                const items = if (@backingInt(c) <= @backingInt(List.speed)) try need(o, @tagName(c)) else maybe(o, @tagName(c)) orelse continue;
+                for (try array(items)) |v| _ = try doc.put(c, at, try fresh(&doc, c, v));
+            }
         }
-        inline for (TRACKS) |track| for (try array(try need(l, @tagName(track)))) |e| {
-            _ = try doc.addEv(line, track, .{
-                .id = try fresh(&doc, e),
-                .start = try num(try need(e, "start")),
-                .end = try num(try need(e, "end")),
-                .from = try num(try need(e, "from")),
-                .to = try num(try need(e, "to")),
-                .ease = try num(try need(e, "ease")),
-            });
-        };
     }
     if (maybe(file, "blocks")) |blocks| {
         _ = try array(blocks);
@@ -422,107 +777,74 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *base.Diagnostic) base.Erro
     };
 }
 
-// -0 as 0, as JSON.stringify writes it
-fn plain(x: f64) f64 {
-    return x + 0;
-}
-
-/// project.json, its keys in project.ts's declaration order
-pub fn write(doc: *const Doc, w: *Writer) Writer.Error!void {
-    var s: std.json.Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
-    const meta = &doc.meta;
-    try s.beginObject();
-    try s.objectField("v");
-    try s.write(1);
-    try s.objectField("id");
-    try s.write(doc.id);
-    try s.objectField("meta");
-    try s.write(.{
-        .title = meta.title,
-        .composer = meta.composer,
-        .charter = meta.charter,
-        .illustrator = meta.illustrator,
-        .level = meta.level,
-        .difficulty = plain(meta.difficulty),
-        .bar = plain(meta.bar),
-        .audio = meta.audio,
-        .cover = meta.cover,
-    });
-    try s.objectField("offset");
-    try s.write(plain(doc.offset));
-    try s.objectField("bpm");
-    try s.beginArray();
-    for (doc.bpm.items) |b| try s.write(.{ .id = doc.text(b.id), .beat = plain(b.beat), .bpm = plain(b.bpm) });
-    try s.endArray();
-    try s.objectField("lines");
-    try s.beginArray();
-    for (doc.lines.items) |*line| {
-        try s.beginObject();
-        try s.objectField("id");
-        try s.write(doc.text(line.id));
-        try s.objectField("z");
-        try s.write(plain(line.z));
-        try s.objectField("notes");
-        try s.beginArray();
-        for (line.notes.items) |n| try s.write(.{ .id = doc.text(n.id), .type = n.type, .beat = plain(n.beat), .hold = plain(n.hold), .x = plain(n.x), .above = n.above, .speed = plain(n.speed) });
-        try s.endArray();
-        inline for (TRACKS) |track| {
-            try s.objectField(@tagName(track));
-            try s.beginArray();
-            for (line.tracks[@backingInt(track)].items) |e| try s.write(.{ .id = doc.text(e.id), .start = plain(e.start), .end = plain(e.end), .from = plain(e.from), .to = plain(e.to), .ease = plain(e.ease) });
-            try s.endArray();
-        }
-        try s.endObject();
-    }
-    try s.endArray();
-    if (doc.blocks) |blocks| {
-        try s.objectField("blocks");
-        try s.print("{s}", .{blocks});
-    }
-    try s.endObject();
-}
-
-fn same(a: *const Doc, b: *const Doc) !void {
-    const t = std.testing;
-    try t.expectEqualStrings(a.id, b.id);
-    try t.expectEqualDeep(a.meta, b.meta);
-    try t.expectEqual(a.offset, b.offset);
-    try t.expectEqual(a.blocks == null, b.blocks == null);
-    if (a.blocks) |blocks| try t.expectEqualStrings(blocks, b.blocks.?);
-    try t.expectEqual(a.bpm.items.len, b.bpm.items.len);
-    for (a.bpm.items, b.bpm.items) |x, y| {
-        try t.expectEqualStrings(a.text(x.id), b.text(y.id));
-        try t.expectEqual(x.beat, y.beat);
-        try t.expectEqual(x.bpm, y.bpm);
-    }
-    try t.expectEqual(a.lines.items.len, b.lines.items.len);
-    for (a.lines.items, b.lines.items) |*x, *y| {
-        try t.expectEqualStrings(a.text(x.id), b.text(y.id));
-        try t.expectEqual(x.z, y.z);
-        try t.expectEqual(x.notes.items.len, y.notes.items.len);
-        for (x.notes.items, y.notes.items) |n, m| {
-            try t.expectEqualStrings(a.text(n.id), b.text(m.id));
-            var other = m;
-            other.id = n.id;
-            try t.expectEqual(n, other);
-        }
-        for (x.tracks, y.tracks) |ta, tb| {
-            try t.expectEqual(ta.items.len, tb.items.len);
-            for (ta.items, tb.items) |e, f| {
-                try t.expectEqualStrings(a.text(e.id), b.text(f.id));
-                var other = f;
-                other.id = e.id;
-                try t.expectEqual(e, other);
+/// project.json, its keys in project.ts's order. what a v1 project lacks (the lists after the five tracks, the
+/// effects, videos, vars and files, the stage) is only written when not empty or default, but all of it with `full`
+pub fn writeDoc(doc: *const Doc, w: *Writer, full: bool) Writer.Error!void {
+    try w.writeAll("{\"v\":1,\"id\":");
+    try quote(doc.id, w);
+    try w.writeAll(",\"meta\":");
+    try writeMeta(&doc.meta, w);
+    try w.writeAll(",\"offset\":");
+    try base.writeNumber(w, doc.offset);
+    inline for (ROOTS) |list| {
+        const items = @field(doc, @tagName(list)).items;
+        if (full or list == .bpm or list == .lines or items.len > 0) {
+            try w.writeAll(",\"" ++ @tagName(list) ++ "\":[");
+            for (items, 0..) |*o, i| {
+                if (i > 0) try w.writeByte(',');
+                if (list != .lines) {
+                    try writeItem(doc, list, @unionInit(Item, @tagName(kindOf(list)), o.*), w, false);
+                    continue;
+                }
+                try writeFields(doc, .lines, head(o), w, false);
+                inline for (CHILDREN) |c| {
+                    const of = if (c == .notes) o.notes.items else o.tracks[@backingInt(trackOf(c))].items;
+                    if (full or @backingInt(c) <= @backingInt(List.speed) or of.len > 0) {
+                        try w.writeAll(",\"" ++ @tagName(c) ++ "\":[");
+                        for (of, 0..) |x, k| {
+                            if (k > 0) try w.writeByte(',');
+                            try writeItem(doc, c, @unionInit(Item, if (c == .notes) "note" else "ev", x), w, false);
+                        }
+                        try w.writeByte(']');
+                    }
+                }
+                try w.writeByte('}');
             }
+            try w.writeByte(']');
         }
     }
+    const blank: Stage = .{};
+    inline for (@typeInfo(Stage).@"struct".field_names) |name| {
+        const x = @field(doc.stage, name);
+        if (full or !eql(x, @field(blank, name))) {
+            try w.writeAll(",\"" ++ name ++ "\":");
+            try writeValue(doc, .bpm, name, x, w);
+        }
+    }
+    if (doc.blocks) |blocks| {
+        try w.writeAll(",\"blocks\":");
+        try w.writeAll(blocks);
+    }
+    try w.writeByte('}');
+}
+
+pub fn write(doc: *const Doc, w: *Writer) Writer.Error!void {
+    return writeDoc(doc, w, false);
+}
+
+fn written(doc: *const Doc) ![]u8 {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    errdefer out.deinit();
+    try write(doc, &out.writer);
+    return out.toOwnedSlice();
 }
 
 // every id is found where it is
 fn placed(doc: *const Doc) !void {
-    for (doc.bpm.items, 0..) |b, i| try std.testing.expectEqual(Where{ .line = 0, .list = .bpm, .index = @intCast(i) }, doc.where(b.id).?);
+    inline for (ROOTS) |list| for (@field(doc, @tagName(list)).items, 0..) |o, i| {
+        try std.testing.expectEqual(Where{ .line = 0, .list = list, .index = @intCast(i) }, doc.where(o.id).?);
+    };
     for (doc.lines.items, 0..) |*line, l| {
-        try std.testing.expectEqual(Where{ .line = 0, .list = .lines, .index = @intCast(l) }, doc.where(line.id).?);
         for (line.notes.items, 0..) |n, i| try std.testing.expectEqual(Where{ .line = @intCast(l), .list = .notes, .index = @intCast(i) }, doc.where(n.id).?);
         for (line.tracks, TRACKS) |track, name| for (track.items, 0..) |e, i| {
             try std.testing.expectEqual(Where{ .line = @intCast(l), .list = listOf(name), .index = @intCast(i) }, doc.where(e.id).?);
@@ -562,12 +884,15 @@ test "a written project reads back the same, its lists follow what comes and goe
     try std.testing.expect(first.lines.items.len > 1 and first.lines.items[0].notes.items.len > 1);
     try placed(&first);
 
-    var out: Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    try write(&first, &out.writer);
-    var second = try parse(gpa, out.written(), &diag);
+    const text = try written(&first);
+    defer gpa.free(text);
+    var second = try parse(gpa, text, &diag);
     defer second.deinit();
-    try same(&first, &second);
+    const again = try written(&second);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(text, again);
+    // a v1 project has none of what came later
+    try std.testing.expect(std.mem.find(u8, text, "scaleX") == null and std.mem.find(u8, text, "effects") == null);
 
     const time = @import("time.zig");
     const marks = try time.tempo(gpa, first.bpm.items);
@@ -580,17 +905,54 @@ test "a written project reads back the same, its lists follow what comes and goe
 
     // the first line goes last with what it holds, a note moves to the end, a bpm point and a line go
     const lines: u32 = @intCast(second.lines.items.len);
-    try std.testing.expectEqual(lines - 1, second.moveLine(0, 1e9));
+    var moved = second.itemAt(.{ .line = 0, .list = .lines, .index = 0 });
+    moved.line.z = 1e9;
+    try std.testing.expectEqual(lines - 1, second.rerank(.{ .line = 0, .list = .lines, .index = 0 }, moved));
     var note = second.lines.items[lines - 1].notes.items[0];
     const notes: u32 = @intCast(second.lines.items[lines - 1].notes.items.len);
     second.remove(second.where(note.id).?);
     try std.testing.expectEqual(null, second.where(note.id));
     note.beat = 1e9;
-    try std.testing.expectEqual(notes - 1, try second.addNote(lines - 1, note));
+    try std.testing.expectEqual(notes - 1, try second.put(.notes, lines - 1, .{ .note = note }));
     second.remove(second.where(second.bpm.items[0].id).?);
     const gone = second.lines.items[0].notes.items[0].id;
     second.remove(.{ .line = 0, .list = .lines, .index = 0 });
     try std.testing.expectEqual(null, second.where(gone));
     try std.testing.expectEqual(lines - 1, second.lines.items.len);
     try placed(&second);
+}
+
+const V2 =
+    \\{"v":1,"id":"p","meta":{"level":"SP","difficulty":0,"bar":4},"offset":0,"bpm":[{"id":"b","beat":0,"bpm":120}],
+    \\"lines":[{"id":"l","z":0,"parent":"m","texture":"a.png","covers":false,"notes":[{"id":"n","type":1,"beat":0,"hold":0,
+    \\"x":0,"above":true,"speed":1,"fake":true,"tint":255,"sound":"hit.ogg"}],"x":[{"id":"e","start":0,"end":10080,"from":0,
+    \\"to":1,"ease":0,"layer":2,"x1":0.5}],"y":[],"rotate":[],"alpha":[],"speed":[],"text":[{"id":"t","start":0,"end":10080,
+    \\"from":"","to":"hello","ease":1}]},{"id":"m","z":1,"notes":[],"x":[],"y":[],"rotate":[],"alpha":[],"speed":[]}],
+    \\"effects":[{"id":"f","start":0,"end":20160,"shader":"glitch","global":true}],"videos":[{"id":"v","beat":0,"file":"bg.mp4"}],
+    \\"vars":[{"id":"u","of":"f","name":"color","start":0,"end":10080,"from":[1,0,0,1],"to":[0,0,1,1],"ease":3}],
+    \\"files":[{"id":"a.png","hash":"00","size":3,"mime":"image/png"}],"dim":0.2,"legacy":true}
+;
+
+test "what Phira charts say reads back the same, refused when malformed" {
+    const gpa = std.testing.allocator;
+    var diag: base.Diagnostic = .{};
+    var doc = try parse(gpa, std.mem.trim(u8, V2, "\n"), &diag);
+    defer doc.deinit();
+    try placed(&doc);
+    try std.testing.expectEqualStrings("hello", doc.said(doc.lines.items[0].tracks[@backingInt(Track.text)].items[0].to));
+    try std.testing.expectEqual(2, doc.lines.items[0].tracks[0].items[0].layer);
+    try std.testing.expect(doc.loops(doc.lines.items[1].id, doc.lines.items[0].id));
+    const text = try written(&doc);
+    defer gpa.free(text);
+    var again = try parse(gpa, text, &diag);
+    defer again.deinit();
+    const back = try written(&again);
+    defer gpa.free(back);
+    try std.testing.expectEqualStrings(text, back);
+    // a layer on a track without layers, vectors of two sizes
+    for ([_][]const u8{ "\"to\":\"hello\",\"ease\":1", "\"to\":[0,0,1,1]" }, [_][]const u8{ "\"to\":\"hello\",\"ease\":1,\"layer\":1", "\"to\":[0,0,1]" }) |good, bad| {
+        const broken = try std.mem.replaceOwned(u8, gpa, text, good, bad);
+        defer gpa.free(broken);
+        try std.testing.expectError(error.Refused, parse(gpa, broken, &diag));
+    }
 }

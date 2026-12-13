@@ -4,6 +4,9 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   bake,
+  CHILDREN,
+  STAGE,
+  type Line,
   chart,
   convertFan,
   createJudge,
@@ -183,9 +186,20 @@ test("an editor session of steps.json gives the lua's document, undone gives alt
     steps: { do: string; ops?: string; ids?: string[]; line?: string }[];
     final: string;
   };
+  // a mirror holds every list and the stage's keys of version 2
+  const full = (p: Project): Project =>
+    ({
+      ...STAGE,
+      effects: [],
+      videos: [],
+      vars: [],
+      files: [],
+      ...(p as Partial<Project>),
+      lines: p.lines.map((l) => ({ ...Object.fromEntries(CHILDREN.map((c) => [c, []])), ...l }) as Line),
+    }) as Project;
   const s = session(start, () => {});
   const first = s.state.doc;
-  expect(first).toEqual(start);
+  expect(first).toEqual(full(start));
   for (const step of steps.steps) {
     const ops = step.ops === undefined ? undefined : (JSON.parse(step.ops) as Op[]);
     if (step.do === "preview") s.preview(ops!);
@@ -196,10 +210,10 @@ test("an editor session of steps.json gives the lua's document, undone gives alt
     else if (step.do === "redo") s.redo();
     else s.select(step.ids!, step.line);
   }
-  expect(s.state.doc).toEqual(JSON.parse(steps.final));
+  expect(s.state.doc).toEqual(full(JSON.parse(steps.final) as Project));
   s.cancel();
   while (s.state.canUndo) s.undo();
-  expect(s.state.doc).toEqual(start);
+  expect(s.state.doc).toEqual(full(start));
   const want = decodePhc(fixture("editor/altale.phc"));
   delete want.blockAreaList;
   if (start.blocks) want.blockAreaList = start.blocks;

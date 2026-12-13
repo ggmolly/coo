@@ -109,17 +109,19 @@ for _ = 1, 200 do
   local clip = E.copy(doc, { "ctpw0016" })
   local ids
   ops, ids = E.paste(doc, clip, 0, "L3")
-  assert(#ops == 1 and ids[1] == ops[1].v.id and E.readClip(clip) == clip and E.readClip("x") == nil)
+  assert(#ops == 1 and ids[1] == ops[1].v.id and E.readClip(doc, clip) == clip and E.readClip(doc, "x") == nil)
   assert(#E.paste(doc, clip, 0) == 2 and E.baseBpm(doc) == 200)
   assert(table.concat(E.notesIn(doc.lines[1], 0, 0, -9, 9), " ") == "ctpw0016" and E.valueAt(doc.lines[2], "x", 315) == 1)
-  assert(not E.editableAt(doc.lines[2], "x", 100) and E.bpmFits(doc, 20160) and E.tapBpm({ 0, 1, 500, 1000 }) == 120)
+  assert(E.layerAt(doc.lines[2], "x", 0, 315) == 1 and E.pick(doc.lines[1], 0, 0, 1, 1) == "ctpw0016")
+  assert(not E.editableAt(doc.lines[2], "x", 0, 100) and E.bpmFits(doc, 20160) and E.tapBpm({ 0, 1, 500, 1000 }) == 120)
   assert(#E.selectAll(doc, "L3") == 1 and #E.setOffset(doc, 1) == 1 and #E.reorder(doc, "L3", 1) == 1)
   local one = { "ctpw0016" }
   for _, ops in ipairs({
-    E.setHold(doc, "ctpw0019", 10080), E.flipSide(doc, one), E.mirror(doc, one), E.setX(doc, one, 0.25),
-    E.setSpeed(doc, one, 2), E.setType(doc, one, 2), E.makeEvent(doc, "ctpw0003", "x", 600000, 610080),
-    E.moveEdge(doc, "ctpw0009", "end", 100000), E.setEvents(doc, { "ctpw0009" }, "ease", 3),
-    E.setValueAt(doc, "ctpw0003", 100000, { x = 0.5, alpha = 0 }), E.remove(doc, one), E.clone(doc, one, 10080),
+    E.setHold(doc, "ctpw0019", 10080), E.flipSide(doc, one), E.mirror(doc, one), E.setFields(doc, one, "x", 0.25),
+    E.setFields(doc, one, "speed", 2), E.setType(doc, one, 2), E.makeEvent(doc, "ctpw0003", "x", 0, 600000, 610080),
+    E.moveEdge(doc, "ctpw0009", "end", 100000), E.setFields(doc, { "ctpw0009" }, "ease", 3),
+    E.setValueAt(doc, "ctpw0003", 100000, 0, { x = 0.5, alpha = 0 }), E.remove(doc, one), E.clone(doc, one, 10080),
+    E.setStage(doc, "dim", 0.3), E.putFile(doc, "a.png", "h", 1, "image/png"),
     E.removeLine(doc, "L3"), E.addBpm(doc, 20160, 150, "beat"), E.moveBpm(doc, "b3", 20160, "time"),
     E.setBpm(doc, "b3", 150, "beat"), E.removeBpm(doc, "b3", "beat"),
   }) do
@@ -128,9 +130,11 @@ for _ = 1, 200 do
 
   assert(E.bake(doc):sub(1, 30) == '{"formatVersion":3,"offset":0.')
   assert(E.bake(doc, "L3"):sub(1, 7) == '{"bpm":' and #E.phc(doc) > 100 and #E.verify(doc, 20) > 0)
-  local have = { id = "a", name = "A", edited = 0, count = 1, n = 2, dirty = false, ahead = 0 }
+  local have = { id = "a", name = "A", edited = 0, count = 1, n = 2, dirty = false, ahead = 0, v = 2 }
   assert(E.outcome(have, have) == "live" and select(2, E.outcome(have, { id = "b", name = "B", edited = 0, count = 1,
-    n = 2, dirty = false, ahead = 0 })) == "project")
+    n = 2, dirty = false, ahead = 0, v = 2 })) == "project")
+  assert(select(2, E.outcome(have, { id = "a", name = "A", edited = 0, count = 1, n = 2, dirty = false, ahead = 0 }))
+    == "window")
   local transport = { v = 1, playing = true, at = 2, time = 1000, rate = 1 }
   assert(E.target(transport, 2000) == 3 and E.off(transport, 0, 2000) and not E.off(transport, 3, 2000))
 
@@ -139,6 +143,15 @@ for _ = 1, 200 do
   assert(E.tickOf(marks, 1 / 3) == 10080 and E.snap(1300, 4) == 2520 and E.gridOf(5040) == 2 and E.round(2.5) == 3)
   assert(E.ease(1, 0.25) == 0.25 and #E.EASES == 29 and E.head(doc.lines[1]).notes == nil and E.head(doc.lines[1]).z == 0)
   assert(E.TPB == 10080 and E.TRACKS[5] == "speed" and E.CHILDREN[1] == "notes" and E.BLANK.x == 0.5)
+  assert(E.BLANK.text == "" and E.STAGE.dim == 0.6 and #E.uniforms("glitch") > 0 and E.step(0, 4, 1) == 2520)
+  local effect
+  ops, effect = E.addEffect(doc, 0, 10080, "glitch")
+  E.apply(doc, ops)
+  E.apply(doc, E.setVar(doc, effect, "power", { 0.5 }, { 1 }, 1))
+  E.apply(doc, E.setStage(doc, "dim", 0.3))
+  assert(#doc.effects == 1 and doc.vars[1].of == effect and doc.dim == 0.3)
+  local chart, info = E.pez(doc, "song.ogg", "bg.png")
+  assert(chart:find('"RPEVersion"', 1, true) and info:find("song.ogg", 1, true))
   assert(E.META.level == "IN" and #E.newId() == 8)
 
   raises("string expected", E.doc, {})
@@ -187,10 +200,10 @@ for _ = 1, 200 do
     { "table expected", E.tempo, 1 }, { "table expected", E.tickOf, 1, 0 }, { "number expected", E.snap, 1, "x" },
     { "number expected", E.gridOf, {} }, { "table expected", E.head, 1 }, { "number expected", E.ease, "x", 0 },
     { "table expected", E.copy, 1, one }, { "table expected", E.copy, doc, 1 },
-    { "string expected", E.readClip, {} }, { "not an editor document", E.selectAll, {}, "L3" },
+    { "string expected", E.readClip, doc, {} }, { "not an editor document", E.selectAll, {}, "L3" },
     { "number expected", E.bpmFits, doc, "x" }, { "table expected", E.tapBpm, 1 },
     { "number expected", E.notesIn, doc.lines[1], "x", 0, 0, 0 }, { "string expected", E.valueAt, doc.lines[1], {}, 0 },
-    { "number expected", E.editableAt, doc.lines[1], "x", {} }, { "string expected", E.bake, doc, {} },
+    { "number expected", E.editableAt, doc.lines[1], "x", 0, {} }, { "string expected", E.bake, doc, {} },
     { "table expected", E.phc, 1 }, { "table expected", E.baseBpm, 1 },
     { "number expected", E.verify, doc, {} }, { "table expected", E.outcome, have, 1 },
     { "number expected", E.snapshot, doc, "x" }, { "table expected", E.target, 1, 0 },
@@ -198,10 +211,10 @@ for _ = 1, 200 do
     { "malformed", E.doc, text:sub(1, #text // 2) }, { "malformed", E.doc, "\0\255" .. text },
     { "table expected", E.placeNote, doc, "ctpw0003", 1 }, { "number expected", E.setHold, doc, "ctpw0019", "x" },
     { "table expected", E.flipSide, doc, 1 }, { "table expected", E.mirror, doc, "x" },
-    { "number expected", E.setX, doc, one, {} }, { "number expected", E.setSpeed, doc, one, "x" },
-    { "number expected", E.setType, doc, one, "x" }, { "number expected", E.makeEvent, doc, "ctpw0003", "x", "a", 1 },
-    { "string expected", E.moveEdge, doc, "ctpw0009", {}, 0 }, { "string expected", E.setEvents, doc, one, {}, 1 },
-    { "table expected", E.setValueAt, doc, "ctpw0003", 0, 1 }, { "table expected", E.remove, doc, 2 },
+    { "string expected", E.setFields, doc, one, {}, 1 },
+    { "number expected", E.setType, doc, one, "x" }, { "number expected", E.makeEvent, doc, "ctpw0003", "x", 0, "a", 1 },
+    { "string expected", E.moveEdge, doc, "ctpw0009", {}, 0 },
+    { "table expected", E.setValueAt, doc, "ctpw0003", 0, 0, 1 }, { "table expected", E.remove, doc, 2 },
     { "number expected", E.clone, doc, one, "x" }, { "table expected", E.addLine, 1 },
     { "string expected", E.removeLine, doc, {} }, { "number expected", E.reorder, doc, "L3", "x" },
     { "string expected", E.addBpm, doc, 0, 120, {} }, { "number expected", E.moveBpm, doc, "b3", {}, "beat" },
@@ -213,7 +226,7 @@ for _ = 1, 200 do
     local ok, err = pcall(table.unpack(case, 2))
     assert(not ok and tostring(err):find(case[1], 1, true), i .. ": " .. case[1] .. " expected, got " .. tostring(err))
   end
-  assert(#E.paste(doc, "\0\255", 0) == 0 and E.readClip(clip:sub(1, #clip // 2)) == nil)
+  assert(#E.paste(doc, "\0\255", 0) == 0 and E.readClip(doc, clip:sub(1, #clip // 2)) == nil)
   local T = E.session(E.doc(text), function() error("changed failed") end, function() end)
   raises("changed failed", T.preview, { { op = "set", id = "ctpw0016", k = "x", v = 0 } })
   raises("changed failed", T.cancel)

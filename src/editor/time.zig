@@ -53,9 +53,12 @@ pub fn snap(tick: f64, divisor: f64) f64 {
     return round(round(tick / step) * step);
 }
 
-/// the coarsest beat division tick sits on of model.lua's 1, 2, 3, 4, 6, 8, 12, 16, 0 if none
+/// the beat divisions a grid snaps to, the coarsest first
+pub const DIVISORS = [_]f64{ 1, 2, 3, 4, 6, 8, 12, 16, 24, 32 };
+
+/// the coarsest of DIVISORS tick sits on, 0 if none
 pub fn gridOf(tick: f64) f64 {
-    for ([_]f64{ 1, 2, 3, 4, 6, 8, 12, 16 }) |d| {
+    for (DIVISORS) |d| {
         // every one of them divides TPB
         if (base.num.fmod(tick, TPB / d) == 0) return d;
     }

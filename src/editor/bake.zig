@@ -1,29 +1,39 @@
-//! a document baked into the official chart, each line kept until it or the bpm list changes
+//! a document baked into the official chart, each line kept until it or the bpm list changes. a line of what the
+//! official chart says bakes here, any other (Phira's) is converted as the fan chart it exports to
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const base = @import("base");
 const num = base.num;
 const ease = @import("ease");
 const phc = @import("phc");
+const fan = @import("fan");
 const doc_zig = @import("doc.zig");
 const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
 const time = @import("time.zig");
+const rpe = @import("rpe.zig");
 const Mark = time.Mark;
 const TPB = doc_zig.TPB;
 
 // every list runs from FIRST to LAST: the game crashes on an empty list or past the last end
 const FIRST: f64 = -999999;
 const LAST: f64 = 1000000000;
+/// the seconds a converted line is baked up to, the same whatever the chart holds so its bake stays kept
+const END: f64 = 100000;
 
-/// each line's baked phc.Line by its id, owned, good for one bpm list (bake.lua's bpmKey) and one base bpm.
-/// it lives with its document: ids of another mean nothing here
+/// a line baked, its extras' object when it has any
+const Baked = struct { line: phc.Line, extras: ?[]const u8 };
+
+/// each line's baked phc.Line by its id, owned, good for one bpm list (bake.lua's bpmKey) and one base bpm, and the
+/// chart's effects and videos as extras' keys. it lives with its document: ids of another mean nothing here
 pub const Cache = struct {
     gpa: Allocator,
     /// the bpm list the lines were baked at
     key: std.ArrayList(doc_zig.Bpm) = .empty,
     base: f64 = 0,
-    lines: std.AutoHashMapUnmanaged(Id, phc.Line) = .empty,
+    lines: std.AutoHashMapUnmanaged(Id, Baked) = .empty,
+    /// the effects' and videos' keys, null until baked
+    top: ?[]const u8 = null,
     curves: Curves,
 
     pub fn init(gpa: Allocator) Cache {
@@ -37,8 +47,13 @@ pub const Cache = struct {
         self.key.deinit(self.gpa);
     }
 
-    fn free(self: *Cache, line: phc.Line) void {
-        inline for (.{ "speed", "above", "below", "move", "rotate", "alpha" }) |list| self.gpa.free(@field(line, list));
+    fn free(self: *Cache, baked: Baked) void {
+        inline for (.{ "speed", "above", "below", "move", "rotate", "alpha" }) |list| self.gpa.free(@field(baked.line, list));
+        if (baked.extras) |text| self.gpa.free(text);
+    }
+
+    fn drop(self: *Cache, id: Id) void {
+        if (self.lines.fetchRemove(id)) |kv| self.free(kv.value);
     }
 
     // bakeLine's hit: bpmKey's %.17g text of the list equal, and the base bpm by lua's == (a nan never hits)
@@ -90,21 +105,94 @@ pub fn officialClock(marks: []const Mark, base_bpm: f64, tick: f64) f64 {
     return time.round(if (marks.len == 1) tick / 315 else (time.secOf(marks, tick) * base_bpm) / 1.875);
 }
 
-/// forgets the lines of these ids (what apply gives as dirty), all of them when null
+/// forgets the lines of these ids (what apply gives as dirty), all of them when null. root among them forgets the
+/// chart's extras and every converted line, which the stage and the files change
 pub fn forget(cache: *Cache, dirty: ?[]const Id) void {
-    if (dirty) |ids| {
-        for (ids) |id| {
-            if (cache.lines.fetchRemove(id)) |kv| cache.free(kv.value);
-        }
-    } else {
-        var it = cache.lines.valueIterator();
-        while (it.next()) |line| cache.free(line.*);
-        cache.lines.clearRetainingCapacity();
+    const all: []const Id = dirty orelse &.{.root};
+    for (all) |id| if (id == .root) {
+        if (cache.top) |text| cache.gpa.free(text);
+        cache.top = null;
+        var it = cache.lines.iterator();
+        while (it.next()) |kv| if (dirty == null or kv.value_ptr.extras != null) {
+            cache.free(kv.value_ptr.*);
+            cache.lines.removeByPtr(kv.key_ptr);
+        };
+    } else cache.drop(id);
+}
+
+/// whether a line says only what the official chart says, so it bakes here: no parent, texture, ui or control, layer
+/// 0 events of an easing of 1 to 29 whole, no alpha below 0, notes looking as they do in the game
+pub fn plain(doc: *const Doc, line: *const doc_zig.Line) bool {
+    if (doc.stage.legacy or doc.stage.rpe < 170) return false;
+    const blank: doc_zig.Head = .{ .id = line.id, .z = line.z, .name = line.name, .turns = line.turns };
+    if (!std.meta.eql(doc_zig.head(line), blank)) return false;
+    for (line.tracks[doc_zig.LAYERED..]) |track| if (track.items.len > 0) return false;
+    for (line.tracks[0..doc_zig.LAYERED], 0..) |track, k| for (track.items) |e| {
+        if (e.layer != 0 or e.left != 0 or e.right != 1 or !(e.ease >= 1 and e.ease <= ease.NAMES.len and @floor(e.ease) == e.ease)) return false;
+        if (k == @backingInt(doc_zig.Track.alpha) and (e.from < 0 or e.to < 0)) return false;
+    };
+    for (line.notes.items) |n| {
+        const looks: doc_zig.Note = .{ .id = n.id, .type = n.type, .beat = n.beat, .hold = n.hold, .x = n.x, .above = n.above, .speed = n.speed };
+        if (!std.meta.eql(n, looks)) return false;
     }
+    return true;
+}
+
+// whether the document holds a file of that name
+fn hasFile(ctx: *anyopaque, name: []const u8) bool {
+    const doc: *const Doc = @ptrCast(@alignCast(ctx));
+    const id = doc.names.get(name) orelse return false;
+    const at = doc.where(id) orelse return false;
+    return at.list == .files;
+}
+
+// a line converted as the fan chart of it and the lines it follows, its lists and extras copied to gpa
+fn convertLine(arena: Allocator, gpa: Allocator, doc: *const Doc, index: u32, base_bpm: f64) base.Error!Baked {
+    var up: [doc_zig.LINEAGE]u32 = undefined;
+    const above = doc.ancestors(index, &up);
+    const chain = try arena.alloc(u32, above.len + 1);
+    for (above, 0..) |a, i| chain[above.len - 1 - i] = a;
+    chain[above.len] = index;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    rpe.writeChart(doc, chain, &text.writer) catch return error.OutOfMemory;
+    var diag: base.Diagnostic = .{};
+    const source = base.parse(arena, text.written()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Json => unreachable,
+    };
+    var fixed: fan.Fixed = .{ .bpm = base_bpm, .end = END };
+    const files: fan.Files = .{ .ctx = @constCast(doc), .has = hasFile };
+    const chart = try fan.convert(arena, source, &.{ .info = try rpe.info(arena, doc), .files = &files, .fixed = &fixed }, &diag);
+    const l = chart.lines[chart.lines.len - 1];
+    var out: Baked = .{ .line = l, .extras = null };
+    var made: usize = 0;
+    errdefer inline for (.{ "speed", "above", "below", "move", "rotate", "alpha" }, 0..) |list, i| {
+        if (i < made) gpa.free(@field(out.line, list));
+    };
+    inline for (.{ "speed", "above", "below", "move", "rotate", "alpha" }) |list| {
+        @field(out.line, list) = try gpa.dupe(@typeInfo(@TypeOf(@field(l, list))).pointer.child, @field(l, list));
+        made += 1;
+    }
+    const extras = fixed.lines.items[fixed.lines.items.len - 1];
+    if (!std.mem.eql(u8, extras, "{}")) out.extras = try gpa.dupe(u8, extras);
+    return out;
+}
+
+// the chart's effects and videos as extras' keys, which the stage's keys follow
+fn effectsOf(arena: Allocator, doc: *const Doc, base_bpm: f64) base.Error![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    if (!(rpe.writeExtra(doc, &text.writer) catch return error.OutOfMemory)) return "";
+    var diag: base.Diagnostic = .{};
+    const cx: fan.clock.Ctx = .{ .arena = arena, .diag = &diag };
+    const files: fan.Files = .{ .ctx = @constCast(doc), .has = hasFile };
+    const keys = try fan.extra.extraKeys(cx, text.written(), 1.875 / base_bpm, .{ .files = &files }, END);
+    var top: fan.write.Out = .init(arena);
+    try fan.bake.stage(&top, keys, .null, false);
+    return top.since(0);
 }
 
 /// values are f32r where the lua packs a float, lines are the cache's until forget or the next bake. refuses what
-/// the lua or phc.c refuse: no bpm, an easing not 1 to 29, a time no integer, a value no f32 holds
+/// the lua or phc.c refuse: no bpm, a time no integer, a value no f32 holds
 pub fn bake(arena: Allocator, doc: *const Doc, cache: *Cache) base.Error!phc.Chart {
     if (doc.bpm.items.len == 0) return error.Refused;
     const marks = try time.tempo(arena, doc.bpm.items);
@@ -115,21 +203,56 @@ pub fn bake(arena: Allocator, doc: *const Doc, cache: *Cache) base.Error!phc.Cha
         try cache.key.appendSlice(cache.gpa, doc.bpm.items);
         cache.base = base_bpm;
     }
-    const lines = try arena.alloc(phc.Line, doc.lines.items.len);
+    const all = doc.lines.items;
+    // a line following one baked again is baked again
+    for (all, 0..) |*line, i| if (line.parent != .none and cache.lines.contains(line.id)) {
+        var up: [doc_zig.LINEAGE]u32 = undefined;
+        for (doc.ancestors(@intCast(i), &up)) |a| if (!cache.lines.contains(all[a].id)) {
+            cache.drop(line.id);
+            break;
+        };
+    };
+    const lines = try arena.alloc(phc.Line, all.len);
+    const extras = try arena.alloc(?[]const u8, all.len);
     if (cache.curves.size > Curves.LIMIT) {
         _ = cache.curves.arena.reset(.free_all);
         cache.curves = .{ .arena = cache.curves.arena };
     }
-    for (doc.lines.items, lines) |*line, *out| {
-        if (cache.lines.get(line.id)) |hit| {
-            out.* = hit;
-            continue;
-        }
-        out.* = try bakeLine(arena, &cache.curves, cache.gpa, doc, line, marks, base_bpm);
-        cache.lines.put(cache.gpa, line.id, out.*) catch |err| {
-            cache.free(out.*);
-            return err;
+    var any = false;
+    var ui = false;
+    for (all, lines, extras, 0..) |*line, *out, *extra, i| {
+        ui = ui or line.ui != .none;
+        const baked = cache.lines.get(line.id) orelse made: {
+            const fresh: Baked = if (plain(doc, line))
+                .{ .line = try bakeLine(arena, &cache.curves, cache.gpa, doc, line, marks, base_bpm), .extras = null }
+            else
+                try convertLine(arena, cache.gpa, doc, @intCast(i), base_bpm);
+            cache.lines.put(cache.gpa, line.id, fresh) catch |err| {
+                cache.free(fresh);
+                return err;
+            };
+            break :made fresh;
         };
+        out.* = baked.line;
+        extra.* = baked.extras;
+        any = any or baked.extras != null;
+    }
+    if (cache.top == null) cache.top = try cache.gpa.dupe(u8, try effectsOf(arena, doc, base_bpm));
+    var stage: fan.write.Out = .init(arena);
+    try stage.s(cache.top.?);
+    try fan.bake.stage(&stage, .{}, try rpe.info(arena, doc), ui);
+    var chart_extras: ?[]const u8 = null;
+    if (any or stage.len() > 0) {
+        var text: fan.write.Out = .init(arena);
+        try text.s("{\"lines\":[");
+        for (extras, 0..) |e, i| {
+            if (i > 0) try text.s(",");
+            try text.s(e orelse "{}");
+        }
+        try text.s("]");
+        try text.s(stage.since(0));
+        try text.s("}");
+        chart_extras = text.since(0);
     }
     const blocks: ?[]const u8 = if (doc.blocks) |text|
         if (std.mem.eql(u8, text, "[]")) null else try std.mem.concat(arena, u8, &.{ ",\"blockAreaList\":", text, "}" })
@@ -143,7 +266,7 @@ pub fn bake(arena: Allocator, doc: *const Doc, cache: *Cache) base.Error!phc.Cha
         .offset = try float(doc.offset),
         .lines = lines,
         .blocks = blocks,
-        .extras = null,
+        .extras = chart_extras,
     };
 }
 

@@ -25,6 +25,9 @@ pub const Kind = enum {
     badBpm,
     sameBeatBpm,
     tooManyLines,
+    missingFile,
+    unknownShader,
+    parentLoop,
     noTitle,
     noComposer,
     noCharter,
@@ -35,7 +38,6 @@ pub const Kind = enum {
 /// the objects at fault, one issue per kind and line: the ui seeks to `tick` and selects `ids`
 pub const Issue = struct { kind: Kind, line: ?Id, ids: []const Id, tick: ?f64 };
 
-const GRIDS = [_]f64{ 1, 2, 3, 4, 6, 8, 12, 16, 24, 32 };
 const MAX_LINES = 100;
 /// what the bake may move a note by, in seconds: it rounds to 1/32 beat, 5 ms at most at 180 bpm
 const DRIFT = 0.01;
@@ -78,6 +80,13 @@ const Verifier = struct {
     }
 };
 
+// a reference to a file the project lacks
+fn lost(doc: *const Doc, file: Id) bool {
+    if (file == .none) return false;
+    const at = doc.where(file) orelse return true;
+    return at.list != .files;
+}
+
 // String.prototype.trim() gives "": only the white space and line ends of ECMAScript
 fn blank(held: ?[]const u8) bool {
     const text = held orelse return true;
@@ -115,6 +124,7 @@ pub fn verify(arena: Allocator, doc: *const Doc, song_seconds: ?f64, diag: *base
     for (missing) |m| if (m[1]) try v.issues.append(arena, .{ .kind = m[0], .line = null, .ids = &.{}, .tick = null });
 
     if (doc.bpm.items.len == 0) return diag.refuse("malformed");
+    const lines = doc.lines.items;
     const marks = try time.tempo(arena, doc.bpm.items);
     const base_bpm = bake.baseBpm(marks, doc);
     // chart time 0 is `offset` seconds into the music
@@ -156,7 +166,7 @@ pub fn verify(arena: Allocator, doc: *const Doc, song_seconds: ?f64, diag: *base
 
         // % of JS, NaN being no remainder
         for (notes) |n| {
-            const off = for (GRIDS) |d| {
+            const off = for (time.DIVISORS) |d| {
                 const r = @rem(n.beat, TPB / d);
                 if (r == 0 or std.math.isNan(r)) break false;
             } else true;
@@ -170,17 +180,21 @@ pub fn verify(arena: Allocator, doc: *const Doc, song_seconds: ?f64, diag: *base
         for (line.tracks) |track| for (track.items) |e| if (e.end < e.start) try v.ev(e);
         try v.found(.backwards, line.id);
 
-        for (line.tracks) |track| {
+        for (line.tracks) |track| for (0..doc_zig.LAYERS) |layer| {
             var reach: ?Ev = null;
             for (track.items) |e| {
+                if (e.layer != layer) continue;
                 if (reach) |r| if (e.start < r.end) {
                     try v.ev(r);
                     try v.ev(e);
                 };
                 if (reach == null or e.end > reach.?.end) reach = e;
             }
-        }
+        };
         try v.found(.overlap, line.id);
+
+        for (line.notes.items) |n| if (lost(doc, n.sound)) try v.note(n);
+        try v.found(.missingFile, line.id);
     }
 
     var bad: std.ArrayList(Id) = .empty;
@@ -196,8 +210,17 @@ pub fn verify(arena: Allocator, doc: *const Doc, song_seconds: ?f64, diag: *base
         const b = bpm[i];
         if (a.beat == b.beat) try v.push(.sameBeatBpm, &.{ a.id, b.id }, b.beat, null);
     }
+    var files: std.ArrayList(Id) = .empty;
+    var shaders: std.ArrayList(Id) = .empty;
+    for (lines) |*l| if (lost(doc, l.texture)) try files.append(arena, l.id);
+    for (doc.videos.items) |x| if (lost(doc, x.file)) try files.append(arena, x.id);
+    for (doc.effects.items) |e| if (edit.preset(doc.text(e.shader)) == null and doc.where(e.shader) == null) try shaders.append(arena, e.id);
+    try v.push(.missingFile, files.items, null, null);
+    try v.push(.unknownShader, shaders.items, if (shaders.items.len > 0) doc.effects.items[doc.where(shaders.items[0]).?.index].start else null, null);
+    var loops: std.ArrayList(Id) = .empty;
+    for (lines) |*l| if (l.parent != .none and doc.loops(l.id, l.parent)) try loops.append(arena, l.id);
+    try v.push(.parentLoop, loops.items, null, if (loops.items.len > 0) loops.items[0] else null);
     // the first line too many is the one to go to
-    const lines = doc.lines.items;
     if (lines.len > MAX_LINES) {
         const extra = try arena.alloc(Id, lines.len - MAX_LINES);
         for (lines[MAX_LINES..], extra) |l, *id| id.* = l.id;

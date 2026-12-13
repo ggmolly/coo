@@ -312,7 +312,7 @@ const Mirror = struct {
     bpm: std.ArrayList(Id) = .empty,
     lines: std.ArrayList(Line) = .empty,
 
-    const Line = struct { id: Id, lists: [6]std.ArrayList(Id) = @splat(.empty) };
+    const Line = struct { id: Id, lists: [doc_zig.CHILDREN.len]std.ArrayList(Id) = @splat(.empty) };
 
     fn of(arena: Allocator, doc: *const Doc) !Mirror {
         var m: Mirror = .{};

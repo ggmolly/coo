@@ -18,7 +18,7 @@ const PACKAGES = [_]Package{
     .{ .name = "fan", .root = "src/fan/root.zig", .imports = &.{ "base", "ease", "phc" } },
     .{ .name = "chart", .root = "src/chart/root.zig", .imports = &.{"base"} },
     .{ .name = "difficulty", .root = "src/difficulty.zig", .imports = &.{ "phc", "chart", "rules" }, .fixtures = false },
-    .{ .name = "editor", .root = "src/editor/root.zig", .imports = &.{ "base", "ease", "phc" } },
+    .{ .name = "editor", .root = "src/editor/root.zig", .imports = &.{ "base", "ease", "phc", "fan", "difficulty" } },
 };
 const CORE = names: {
     var all: [PACKAGES.len][]const u8 = undefined;

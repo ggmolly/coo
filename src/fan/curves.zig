@@ -106,18 +106,17 @@ pub const Bezier = struct {
         }
         return sample(b.y1, b.y2, t);
     }
+
+    pub fn of(x1: f64, y1: f64, x2: f64, y2: f64) Bezier {
+        var b: Bezier = .{ .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2, .samples = undefined };
+        for (&b.samples, 0..) |*s, i| s.* = sample(x1, x2, @as(f64, @floatFromInt(i)) * 0.05);
+        return b;
+    }
 };
 
 pub fn bezier(cx: Ctx, p: Value) Error!*const Bezier {
     const b = try cx.arena.create(Bezier);
-    b.* = .{
-        .x1 = try cx.num(idx(p, 1)),
-        .y1 = try cx.num(idx(p, 2)),
-        .x2 = try cx.num(idx(p, 3)),
-        .y2 = try cx.num(idx(p, 4)),
-        .samples = undefined,
-    };
-    for (&b.samples, 0..) |*s, i| s.* = Bezier.sample(b.x1, b.x2, @as(f64, @floatFromInt(i)) * 0.05);
+    b.* = .of(try cx.num(idx(p, 1)), try cx.num(idx(p, 2)), try cx.num(idx(p, 3)), try cx.num(idx(p, 4)));
     return b;
 }
 

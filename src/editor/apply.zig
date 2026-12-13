@@ -9,13 +9,10 @@ const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
 const List = doc_zig.List;
 const Where = doc_zig.Where;
-const Note = doc_zig.Note;
-const Ev = doc_zig.Ev;
-const Bpm = doc_zig.Bpm;
 
-pub const Item = union(enum) { line: doc_zig.Head, bpm: doc_zig.Bpm, note: doc_zig.Note, ev: doc_zig.Ev };
+pub const Item = doc_zig.Item;
 
-/// every key a set can name: of notes, events, bpm points, lines, meta, then root
+/// every key a set can name: of the objects of the lists, of meta, then of the root
 pub const Key = enum {
     type,
     beat,
@@ -23,13 +20,43 @@ pub const Key = enum {
     x,
     above,
     speed,
+    fake,
+    alpha,
+    size,
+    visible,
+    yOffset,
+    tint,
+    hitTint,
+    reach,
+    sound,
     start,
     end,
     from,
     to,
     ease,
+    layer,
+    left,
+    right,
+    x1,
+    y1,
+    x2,
+    y2,
     bpm,
     z,
+    parent,
+    turns,
+    texture,
+    ui,
+    covers,
+    name,
+    controls,
+    shader,
+    global,
+    file,
+    scale,
+    of,
+    hash,
+    mime,
     title,
     composer,
     charter,
@@ -42,7 +69,20 @@ pub const Key = enum {
     meta,
     offset,
     blocks,
+    dim,
+    aspect,
+    forceAspect,
+    uiFix,
+    legacy,
+    rpe,
 };
+
+comptime {
+    // a field of an object is a key
+    for (@typeInfo(Item).@"union".field_types) |T| for (@typeInfo(T).@"struct".field_names) |name| {
+        if (!std.mem.eql(u8, name, "id") and !@hasField(Key, name)) @compileError("no key for " ++ name);
+    };
+}
 
 /// a line put carries only its own fields. a set of id .meta or .root names the document's own.
 /// the strings, lists and maps of a set's value are only read while the op is applied
@@ -59,32 +99,15 @@ pub const Placed = struct { at: Where, id: Id };
 /// next to each other. a deleted line has its notes and events removed first, last first
 pub const Change = union(enum) { insert: Placed, remove: Placed, set: struct { at: Where, id: Id, k: Key }, meta: Key, root: Key, reset };
 
-/// the ids of the lines whose content changed, in the order model.apply first touches them
+/// the ids of the lines whose content changed, in the order model.apply first touches them, and .root when the
+/// effects, videos, vars, files or stage did
 pub const Dirty = std.AutoArrayHashMapUnmanaged(Id, void);
 
 const META_KEYS = [_]Key{ .title, .composer, .charter, .illustrator, .level, .difficulty, .bar, .audio, .cover };
+const STAGE = @typeInfo(doc_zig.Stage).@"struct";
 
 fn between(k: Key, first: Key, last: Key) bool {
     return @backingInt(k) >= @backingInt(first) and @backingInt(k) <= @backingInt(last);
-}
-
-// whether objects of that list have the key
-fn owns(list: List, k: Key) bool {
-    return switch (list) {
-        .bpm => k == .beat or k == .bpm,
-        .lines => k == .z,
-        .notes => between(k, .type, .speed),
-        .x, .y, .rotate, .alpha, .speed => between(k, .start, .ease),
-    };
-}
-
-// no else prong: llvm's bitmap over a u3 loses value 7 when an else holds 3 or more results
-fn rankKey(list: List) Key {
-    return switch (list) {
-        .bpm, .notes => .beat,
-        .lines => .z,
-        .x, .y, .rotate, .alpha, .speed => .start,
-    };
 }
 
 fn level(text: []const u8) ?[]const u8 {
@@ -92,24 +115,28 @@ fn level(text: []const u8) ?[]const u8 {
     return null;
 }
 
-fn noteType(v: f64) bool {
-    return v == 1 or v == 2 or v == 3 or v == 4;
-}
-
-// whether v is a value of the key
+// whether v is a value of the meta key
 fn fits(k: Key, v: Value) bool {
     return switch (k) {
-        .type => if (base.number(v)) |n| noteType(n) else false,
-        .above => v == .bool,
         .title, .composer, .charter, .illustrator, .cover => v == .null or v == .string,
         .level => v == .string and level(v.string) != null,
+        .difficulty, .bar => base.number(v) != null,
         .audio => v == .null or (v == .object and base.get(v, "hash") == .string and
             base.number(base.get(v, "size")) != null and base.get(v, "type") == .string),
+        else => false,
+    };
+}
+
+// whether v is a value of the root key
+fn fitsRoot(k: Key, v: Value) bool {
+    return switch (k) {
+        .offset, .dim, .aspect, .rpe => base.number(v) != null,
+        .forceAspect, .uiFix, .legacy => v == .bool,
         .blocks => v == .null or v == .array,
         .meta => v == .object and for (META_KEYS) |key| {
             if (!fits(key, base.get(v, @tagName(key)))) break false;
         } else true,
-        else => base.number(v) != null,
+        else => false,
     };
 }
 
@@ -117,64 +144,27 @@ fn fits(k: Key, v: Value) bool {
 fn shape(op: Op) bool {
     return switch (op) {
         .del => true,
-        .put => |p| idOf(p.v) != .meta and idOf(p.v) != .root and switch (p.list) {
-            .bpm => p.in == null and p.v == .bpm,
-            .lines => p.in == null and p.v == .line,
-            .notes => p.in != null and p.v == .note and noteType(@floatFromInt(p.v.note.type)),
-            .x, .y, .rotate, .alpha, .speed => p.in != null and p.v == .ev,
-        },
-        .set => |s| fits(s.k, s.v) and switch (s.id) {
-            .meta => between(s.k, .title, .cover),
-            .root => between(s.k, .meta, .blocks),
-            else => between(s.k, .type, .z),
+        .put => |p| doc_zig.valid(p.list, p.v) and doc_zig.owned(doc_zig.idOf(p.v)) and doc_zig.kindOf(p.list) == std.meta.activeTag(p.v) and (p.in != null) == doc_zig.child(p.list),
+        .set => |s| switch (s.id) {
+            .meta => fits(s.k, s.v),
+            .root => fitsRoot(s.k, s.v),
+            else => between(s.k, .type, .mime),
         },
     };
-}
-
-fn idOf(v: Item) Id {
-    return switch (v) {
-        inline else => |item| item.id,
-    };
-}
-
-// the value of an object's key as an op carries it. the object has the key
-fn read(item: Item, k: Key) Value {
-    return switch (item) {
-        inline else => |o| switch (k) {
-            inline else => |key| if (!@hasField(@TypeOf(o), @tagName(key))) unreachable else {
-                const x = @field(o, @tagName(key));
-                return switch (@TypeOf(x)) {
-                    bool => .{ .bool = x },
-                    u8 => .{ .float = @floatFromInt(x) },
-                    else => .{ .float = x },
-                };
-            },
-        },
-    };
-}
-
-// v fits the key, which the object has
-fn write(item: *Item, k: Key, v: Value) void {
-    switch (item.*) {
-        inline else => |*o| switch (k) {
-            inline else => |key| if (!@hasField(@TypeOf(o.*), @tagName(key))) unreachable else {
-                const slot = &@field(o.*, @tagName(key));
-                slot.* = switch (@TypeOf(slot.*)) {
-                    bool => v.bool,
-                    u8 => @trunc(base.number(v).?),
-                    else => base.number(v).?,
-                };
-            },
-        },
-    }
 }
 
 // model.lua's same: every field equal, so a NaN never is
 fn same(a: anytype, b: @TypeOf(a)) bool {
     inline for (@typeInfo(@TypeOf(a)).@"struct".field_names) |name| {
-        if (!(@field(a, name) == @field(b, name))) return false;
+        if (!doc_zig.eql(@field(a, name), @field(b, name))) return false;
     }
     return true;
+}
+
+fn sameItem(a: Item, b: Item) bool {
+    return switch (a) {
+        inline else => |o, tag| b == tag and same(o, @field(b, @tagName(tag))),
+    };
 }
 
 const Run = struct {
@@ -202,29 +192,19 @@ const Run = struct {
         if (lines.len == 0 or lines[lines.len - 1] != line) try dirty.put(self.doc.gpa, line, {});
     }
 
-    // the line a child at w is in
-    fn lineOf(self: *Run, w: Where) Id {
-        return self.doc.lines.items[w.line].id;
-    }
-
-    fn itemAt(self: *Run, w: Where) Item {
-        const doc = self.doc;
+    // what an object at w dirties: the line it is in, the line itself, the root for the chart's extras. a bpm point
+    // nothing, the cache being of one bpm list
+    fn owner(self: *Run, w: Where, id: Id) ?Id {
+        if (doc_zig.child(w.list)) return self.doc.lines.items[w.line].id;
         return switch (w.list) {
-            .bpm => .{ .bpm = doc.bpm.items[w.index] },
-            .lines => .{ .line = doc_zig.head(&doc.lines.items[w.index]) },
-            .notes => .{ .note = doc.lines.items[w.line].notes.items[w.index] },
-            .x, .y, .rotate, .alpha, .speed => |list| .{ .ev = doc.lines.items[w.line].tracks[@backingInt(doc_zig.trackOf(list))].items[w.index] },
+            .lines => id,
+            .bpm => null,
+            else => .root,
         };
     }
 
-    fn add(self: *Run, list: List, line: u32, v: Item) Allocator.Error!Where {
-        const doc = self.doc;
-        return switch (list) {
-            .bpm => .{ .line = 0, .list = list, .index = try doc.addBpm(v.bpm) },
-            .lines => .{ .line = 0, .list = list, .index = try doc.addLine(v.line) },
-            .notes => .{ .line = line, .list = list, .index = try doc.addNote(line, v.note) },
-            .x, .y, .rotate, .alpha, .speed => .{ .line = line, .list = list, .index = try doc.addEv(line, doc_zig.trackOf(list), v.ev) },
-        };
+    fn dirties(self: *Run, w: Where, id: Id) Allocator.Error!void {
+        if (self.owner(w, id)) |o| try self.touch(o);
     }
 
     // the inverse ops of an op are given last first: apply reverses the whole batch's at the end
@@ -243,47 +223,41 @@ const Run = struct {
     fn put(self: *Run, list: List, in: ?Id, v: Item) base.Error!void {
         const doc = self.doc;
         var line: u32 = 0;
-        if (in) |id| {
-            const w = doc.where(id) orelse return;
-            if (w.list != .lines) return;
-            line = w.index;
-        }
-        const id = idOf(v);
+        if (in) |id| line = doc.lineAt(id) orelse return;
+        const id = doc_zig.idOf(v);
         const old = doc.where(id);
         if (old) |w| if ((w.list == .lines) != (list == .lines)) return error.Refused;
         if (list == .lines) {
-            const z = v.line.z;
+            if (doc.loops(id, v.line.parent)) return error.Refused;
             if (old) |w| {
-                const was = doc.lines.items[w.index].z;
-                try self.give(.{ .put = .{ .list = .lines, .in = null, .v = .{ .line = .{ .id = id, .z = was } } } });
+                const was = doc.itemAt(w);
+                try self.give(.{ .put = .{ .list = .lines, .in = null, .v = was } });
                 try self.note(.{ .remove = .{ .at = w, .id = id } });
-                const at = doc.moveLine(w.index, z);
+                const at = doc.rerank(w, v);
                 try self.note(.{ .insert = .{ .at = .{ .line = 0, .list = .lines, .index = at }, .id = id } });
-                if (!(was == z)) try self.touch(id);
+                if (!sameItem(was, v)) try self.touch(id);
             } else {
                 try self.give(.{ .del = id });
-                const at = try self.add(.lines, 0, v);
-                try self.note(.{ .insert = .{ .at = at, .id = id } });
+                const at = try doc.put(.lines, 0, v);
+                try self.note(.{ .insert = .{ .at = .{ .line = 0, .list = .lines, .index = at }, .id = id } });
                 try self.touch(id);
             }
             return;
         }
         var changed = true;
         if (old) |w| {
-            const was = self.itemAt(w);
-            const from = if (w.list == .bpm) null else self.lineOf(w);
-            changed = !(w.list == list and from == in and switch (was) {
-                .line => unreachable,
-                inline else => |item, tag| v == tag and same(item, @field(v, @tagName(tag))),
-            });
+            const was = doc.itemAt(w);
+            const from: ?Id = if (doc_zig.child(w.list)) doc.lines.items[w.line].id else null;
+            changed = !(w.list == list and from == in and sameItem(was, v));
             try self.give(.{ .put = .{ .list = w.list, .in = from, .v = was } });
             try self.note(.{ .remove = .{ .at = w, .id = id } });
+            if (changed) try self.dirties(w, id);
             doc.remove(w);
-            if (changed) if (from) |l| try self.touch(l);
         } else try self.give(.{ .del = id });
-        const at = try self.add(list, line, v);
+        const index = try doc.put(list, line, v);
+        const at: Where = .{ .line = line, .list = list, .index = index };
         try self.note(.{ .insert = .{ .at = at, .id = id } });
-        if (changed) if (in) |l| try self.touch(l);
+        if (changed) try self.dirties(at, id);
     }
 
     fn del(self: *Run, id: Id) base.Error!void {
@@ -301,56 +275,51 @@ const Run = struct {
                 while (j > 0) {
                     j -= 1;
                     const at: Where = .{ .line = w.index, .list = list, .index = @intCast(j) };
-                    const child = self.itemAt(at);
+                    const child = doc.itemAt(at);
                     try self.give(.{ .put = .{ .list = list, .in = id, .v = child } });
-                    try self.note(.{ .remove = .{ .at = at, .id = idOf(child) } });
+                    try self.note(.{ .remove = .{ .at = at, .id = doc_zig.idOf(child) } });
                 }
             }
-            try self.give(.{ .put = .{ .list = .lines, .in = null, .v = .{ .line = doc_zig.head(line) } } });
-            try self.note(.{ .remove = .{ .at = w, .id = id } });
-            doc.remove(w);
-            try self.touch(id);
-            return;
         }
-        const from = if (w.list == .bpm) null else self.lineOf(w);
-        try self.give(.{ .put = .{ .list = w.list, .in = from, .v = self.itemAt(w) } });
+        const from: ?Id = if (doc_zig.child(w.list)) doc.lines.items[w.line].id else null;
+        try self.give(.{ .put = .{ .list = w.list, .in = from, .v = doc.itemAt(w) } });
         try self.note(.{ .remove = .{ .at = w, .id = id } });
+        try self.dirties(w, id);
         doc.remove(w);
-        if (from) |l| try self.touch(l);
     }
 
     fn set(self: *Run, id: Id, k: Key, v: Value) base.Error!void {
         const doc = self.doc;
         const w = doc.where(id) orelse return;
-        if (!owns(w.list, k)) return error.Refused;
-        var item = self.itemAt(w);
-        const old = read(item, k);
+        var item = doc.itemAt(w);
+        const old: Value = switch (item) {
+            inline else => |*o| old: {
+                const info = @typeInfo(@TypeOf(o.*)).@"struct";
+                inline for (info.field_names, info.field_types) |name, F| {
+                    if (comptime std.mem.eql(u8, name, "id")) continue;
+                    if (k == @field(Key, name)) {
+                        const x = try doc_zig.readValue(doc, w.list, F, name, v) orelse return error.Refused;
+                        const was = @field(o.*, name);
+                        @field(o.*, name) = x;
+                        break :old try doc_zig.valueOf(self.values, doc, w.list, name, was);
+                    }
+                }
+                return error.Refused;
+            },
+        };
+        if (!doc_zig.valid(w.list, item)) return error.Refused;
+        if (k == .parent and doc.loops(id, item.line.parent)) return error.Refused;
         try self.give(.{ .set = .{ .id = id, .k = k, .v = old } });
-        if (if (old == .bool) old.bool == v.bool else old.float == base.number(v).?) return;
-        const line = if (w.list == .lines) id else if (w.list == .bpm) null else self.lineOf(w);
-        write(&item, k, v);
+        if (sameItem(item, doc.itemAt(w))) return;
         // its place in the list may depend on the key
-        if (k == rankKey(w.list)) {
-            const at: Where = .{ .line = w.line, .list = w.list, .index = switch (item) {
-                .line => |o| doc.moveLine(w.index, o.z),
-                inline else => |o| doc.rerank(@TypeOf(o), w, o),
-            } };
-            if (at.index == w.index) {
-                try self.note(.{ .set = .{ .at = at, .id = id, .k = k } });
-            } else {
-                try self.note(.{ .remove = .{ .at = w, .id = id } });
-                try self.note(.{ .insert = .{ .at = at, .id = id } });
-            }
+        const at: Where = .{ .line = w.line, .list = w.list, .index = doc.rerank(w, item) };
+        if (at.index == w.index) {
+            try self.note(.{ .set = .{ .at = at, .id = id, .k = k } });
         } else {
-            switch (item) {
-                .line => unreachable,
-                .bpm => |o| doc.bpm.items[w.index] = o,
-                .note => |o| doc.lines.items[w.line].notes.items[w.index] = o,
-                .ev => |o| doc.lines.items[w.line].tracks[@backingInt(doc_zig.trackOf(w.list))].items[w.index] = o,
-            }
-            try self.note(.{ .set = .{ .at = w, .id = id, .k = k } });
+            try self.note(.{ .remove = .{ .at = w, .id = id } });
+            try self.note(.{ .insert = .{ .at = at, .id = id } });
         }
-        if (line) |l| try self.touch(l);
+        try self.dirties(w, id);
     }
 
     fn keep(self: *Run, text: []const u8) Allocator.Error![]const u8 {
@@ -444,7 +413,12 @@ const Run = struct {
                 try self.give(.{ .set = .{ .id = .root, .k = k, .v = try base.object(arena, keys.items, values.items) } });
                 inline for (META_KEYS) |key| try self.writeMeta(key, base.get(v, @tagName(key)));
             },
-            else => unreachable,
+            else => inline for (STAGE.field_names) |name| if (k == @field(Key, name)) {
+                const slot = &@field(doc.stage, name);
+                try self.give(.{ .set = .{ .id = .root, .k = k, .v = try doc_zig.valueOf(arena, doc, .bpm, name, slot.*) } });
+                slot.* = if (@TypeOf(slot.*) == bool) v.bool else base.number(v).?;
+                try self.touch(.root);
+            },
         }
         try self.note(.{ .root = k });
     }
@@ -511,46 +485,11 @@ pub fn copy(arena: Allocator, ops: []const Op) Allocator.Error![]Op {
 // what readOps calls malformed
 const Malformed = error{Malformed};
 
-fn number(v: Value) Malformed!f64 {
-    return base.number(v) orelse error.Malformed;
-}
-
 fn string(v: Value) Malformed![]const u8 {
     return if (v == .string) v.string else error.Malformed;
 }
 
-fn readItem(doc: *Doc, list: List, m: Value) (Malformed || Allocator.Error)!Item {
-    if (m != .object) return error.Malformed;
-    const id = try doc.intern(try string(base.get(m, "id")));
-    return switch (list) {
-        .lines => .{ .line = .{ .id = id, .z = try number(base.get(m, "z")) } },
-        .bpm => .{ .bpm = .{ .id = id, .beat = try number(base.get(m, "beat")), .bpm = try number(base.get(m, "bpm")) } },
-        .notes => note: {
-            const kind = try number(base.get(m, "type"));
-            const above = base.get(m, "above");
-            if (!noteType(kind) or above != .bool) return error.Malformed;
-            break :note .{ .note = .{
-                .id = id,
-                .type = @trunc(kind),
-                .beat = try number(base.get(m, "beat")),
-                .hold = try number(base.get(m, "hold")),
-                .x = try number(base.get(m, "x")),
-                .above = above.bool,
-                .speed = try number(base.get(m, "speed")),
-            } };
-        },
-        .x, .y, .rotate, .alpha, .speed => .{ .ev = .{
-            .id = id,
-            .start = try number(base.get(m, "start")),
-            .end = try number(base.get(m, "end")),
-            .from = try number(base.get(m, "from")),
-            .to = try number(base.get(m, "to")),
-            .ease = try number(base.get(m, "ease")),
-        } },
-    };
-}
-
-fn readOp(doc: *Doc, m: Value) (Malformed || Allocator.Error)!Op {
+fn readOp(doc: *Doc, m: Value) doc_zig.Read!Op {
     if (m != .object) return error.Malformed;
     const kind = try string(base.get(m, "op"));
     const op: Op = if (std.mem.eql(u8, kind, "put")) put: {
@@ -560,7 +499,7 @@ fn readOp(doc: *Doc, m: Value) (Malformed || Allocator.Error)!Op {
             .string => |text| try doc.intern(text),
             else => return error.Malformed,
         };
-        break :put .{ .put = .{ .list = list, .in = in, .v = try readItem(doc, list, base.get(m, "v")) } };
+        break :put .{ .put = .{ .list = list, .in = in, .v = try doc_zig.readItem(doc, list, base.get(m, "v"), null) } };
     } else if (std.mem.eql(u8, kind, "del"))
         .{ .del = try doc.intern(try string(base.get(m, "id"))) }
     else if (std.mem.eql(u8, kind, "set")) .{ .set = .{
@@ -587,39 +526,6 @@ pub fn readOps(arena: std.mem.Allocator, doc: *Doc, text: []const u8, diag: *bas
     return ops;
 }
 
-fn field(w: *Writer, comptime key: []const u8, x: f64) Writer.Error!void {
-    try w.writeAll("," ++ key ++ ":");
-    try base.writeNumber(w, x);
-}
-
-fn writeItem(doc: *const Doc, v: Item, w: *Writer) Writer.Error!void {
-    try w.writeAll("{\"id\":");
-    try std.json.Stringify.encodeJsonString(doc.text(idOf(v)), .{}, w);
-    switch (v) {
-        .line => |o| try field(w, "\"z\"", o.z),
-        .bpm => |o| {
-            try field(w, "\"beat\"", o.beat);
-            try field(w, "\"bpm\"", o.bpm);
-        },
-        .note => |o| {
-            try field(w, "\"type\"", @floatFromInt(o.type));
-            try field(w, "\"beat\"", o.beat);
-            try field(w, "\"hold\"", o.hold);
-            try field(w, "\"x\"", o.x);
-            try w.writeAll(if (o.above) ",\"above\":true" else ",\"above\":false");
-            try field(w, "\"speed\"", o.speed);
-        },
-        .ev => |o| {
-            try field(w, "\"start\"", o.start);
-            try field(w, "\"end\"", o.end);
-            try field(w, "\"from\"", o.from);
-            try field(w, "\"to\"", o.to);
-            try field(w, "\"ease\"", o.ease);
-        },
-    }
-    try w.writeByte('}');
-}
-
 /// an op's json, its keys in project.ts's order. a set to nothing has no v
 pub fn writeOp(doc: *const Doc, op: Op, w: *Writer) Writer.Error!void {
     switch (op) {
@@ -631,7 +537,7 @@ pub fn writeOp(doc: *const Doc, op: Op, w: *Writer) Writer.Error!void {
                 try std.json.Stringify.encodeJsonString(doc.text(in), .{}, w);
                 try w.writeAll(",\"v\":");
             } else try w.writeAll("\",\"v\":");
-            try writeItem(doc, p.v, w);
+            try doc_zig.writeItem(doc, p.list, p.v, w, false);
         },
         .del => |id| {
             try w.writeAll("{\"op\":\"del\",\"id\":");

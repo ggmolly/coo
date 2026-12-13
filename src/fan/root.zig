@@ -29,7 +29,13 @@ pub const Package = struct {
     /// extra.json's text
     extra: ?[]const u8 = null,
     files: ?*const Files = null,
+    /// the editor's: lines baked one by one, at its bpm and up to its end whatever the chart says
+    fixed: ?*Fixed = null,
 };
+
+/// every line is kept (one with nothing to show too), a chart without a real note taken, and each line's extras
+/// told apart in `lines`, "{}" for none, in the arena
+pub const Fixed = struct { bpm: f64, end: f64, lines: std.ArrayList([]const u8) = .empty };
 
 /// the package's other files: whether it has one, and one's bytes in the arena, null for none
 pub const Files = struct {

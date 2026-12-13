@@ -6,6 +6,7 @@ const Value = base.Value;
 const ease = @import("ease");
 const phc = @import("phc");
 const editor = @import("editor");
+const difficulties = @import("difficulty");
 const api = @import("api.zig");
 const json = @import("json.zig");
 const c = api.c;
@@ -118,43 +119,43 @@ fn pushValue(L: ?*State, v: Value) void {
     }
 }
 
-/// writes every field of an object into the table on top
-fn fill(L: ?*State, doc: *const Doc, item: Item) void {
+/// writes every field of an object of a list into the table on top, as json gives them
+fn fill(L: ?*State, arena: Allocator, doc: *const Doc, list: List, item: Item) Fail!void {
+    c.luaL_checkstack(L, 4, null);
     switch (item) {
         inline else => |o| inline for (@typeInfo(@TypeOf(o)).@"struct".field_names) |name| {
-            const v = @field(o, name);
-            switch (@TypeOf(v)) {
-                Id => setText(L, name, doc.text(v)),
-                bool => setBool(L, name, v),
-                u8 => setNumber(L, name, @floatFromInt(v)),
-                else => setNumber(L, name, v),
-            }
+            pushValue(L, try editor.valueOf(arena, doc, list, name, @field(o, name)));
+            c.lua_setfield(L, -2, name);
         },
     }
 }
 
-fn pushObjects(L: ?*State, doc: *const Doc, list: anytype) void {
-    newList(L, list.len);
-    for (list, 1..) |o, i| {
-        c.lua_createtable(L, 0, 7);
-        fill(L, doc, switch (@TypeOf(o)) {
-            editor.Bpm => .{ .bpm = o },
-            editor.Note => .{ .note = o },
-            else => .{ .ev = o },
-        });
-        c.lua_rawseti(L, -2, @intCast(i));
+// the list's objects, of the line at index `line` for a child
+fn pushObjects(L: ?*State, arena: Allocator, doc: *const Doc, list: List, line: u32) Fail!void {
+    const n = doc.count(list, line);
+    newList(L, n);
+    for (0..n) |i| {
+        c.lua_createtable(L, 0, 8);
+        try fill(L, arena, doc, list, doc.itemAt(.{ .list = list, .line = line, .index = @intCast(i) }));
+        c.lua_rawseti(L, -2, @intCast(i + 1));
     }
 }
 
-fn pushLine(L: ?*State, doc: *const Doc, line: *const editor.Line) void {
+fn pushLine(L: ?*State, arena: Allocator, doc: *const Doc, line: u32) Fail!void {
     c.luaL_checkstack(L, 4, null);
-    c.lua_createtable(L, 0, 8);
-    fill(L, doc, .{ .line = editor.head(line) });
-    pushObjects(L, doc, line.notes.items);
-    c.lua_setfield(L, -2, "notes");
-    inline for (editor.TRACKS) |track| {
-        pushObjects(L, doc, line.tracks[@backingInt(track)].items);
-        c.lua_setfield(L, -2, @tagName(track));
+    c.lua_createtable(L, 0, 24);
+    try fill(L, arena, doc, .lines, .{ .line = editor.head(&doc.lines.items[line]) });
+    inline for (editor.CHILDREN) |list| {
+        try pushObjects(L, arena, doc, list, line);
+        c.lua_setfield(L, -2, @tagName(list));
+    }
+}
+
+/// writes the stage's keys into the table on top
+fn fillStage(L: ?*State, stage: *const editor.Stage) void {
+    inline for (@typeInfo(editor.Stage).@"struct".field_names) |name| {
+        const v = @field(stage, name);
+        if (@TypeOf(v) == bool) setBool(L, name, v) else setNumber(L, name, v);
     }
 }
 
@@ -188,34 +189,37 @@ fn setBlocks(L: ?*State, arena: Allocator, doc: *const Doc) Fail!void {
 
 /// the document as the table model.lua holds
 fn pushDoc(L: ?*State, arena: Allocator, doc: *const Doc) Fail!void {
-    c.lua_createtable(L, 0, 7);
-    c.lua_pushinteger(L, 1);
+    c.lua_createtable(L, 0, 12);
+    c.lua_pushinteger(L, 2);
     c.lua_setfield(L, -2, "v");
     setText(L, "id", doc.id);
     c.lua_createtable(L, 0, 9);
     fillMeta(L, &doc.meta);
     c.lua_setfield(L, -2, "meta");
+    fillStage(L, &doc.stage);
     setNumber(L, "offset", doc.offset);
-    pushObjects(L, doc, doc.bpm.items);
-    c.lua_setfield(L, -2, "bpm");
-    newList(L, doc.lines.items.len);
-    for (doc.lines.items, 1..) |*line, i| {
-        pushLine(L, doc, line);
-        c.lua_rawseti(L, -2, @intCast(i));
+    inline for (editor.ROOTS) |list| {
+        if (list == .lines) {
+            newList(L, doc.lines.items.len);
+            for (0..doc.lines.items.len) |i| {
+                try pushLine(L, arena, doc, @intCast(i));
+                c.lua_rawseti(L, -2, @intCast(i + 1));
+            }
+        } else try pushObjects(L, arena, doc, list, 0);
+        c.lua_setfield(L, -2, @tagName(list));
     }
-    c.lua_setfield(L, -2, "lines");
     try setBlocks(L, arena, doc);
 }
 
-fn pushOp(L: ?*State, doc: *const Doc, op: Op) void {
+fn pushOp(L: ?*State, arena: Allocator, doc: *const Doc, op: Op) Fail!void {
     c.lua_createtable(L, 0, 4);
     switch (op) {
         .put => |p| {
             setText(L, "op", "put");
             setText(L, "list", @tagName(p.list));
             if (p.in) |in| setText(L, "in", doc.text(in));
-            c.lua_createtable(L, 0, 7);
-            fill(L, doc, p.v);
+            c.lua_createtable(L, 0, 8);
+            try fill(L, arena, doc, p.list, p.v);
             c.lua_setfield(L, -2, "v");
         },
         .del => |id| {
@@ -232,11 +236,11 @@ fn pushOp(L: ?*State, doc: *const Doc, op: Op) void {
     }
 }
 
-fn pushOps(L: ?*State, doc: *const Doc, ops: []const Op) void {
+fn pushOps(L: ?*State, arena: Allocator, doc: *const Doc, ops: []const Op) Fail!void {
     c.luaL_checkstack(L, 8, null);
     newList(L, ops.len);
     for (ops, 1..) |op, i| {
-        pushOp(L, doc, op);
+        try pushOp(L, arena, doc, op);
         c.lua_rawseti(L, -2, @intCast(i));
     }
 }
@@ -337,34 +341,7 @@ const Reader = struct {
     }
 
     fn item(self: Reader, list: List, t: c_int) Fail!Item {
-        const L = self.L;
-        if (c.lua_type(L, t) != c.LUA_TTABLE) return error.Malformed;
-        const id_ = try self.id(t, "id");
-        return switch (list) {
-            .lines => .{ .line = .{ .id = id_, .z = try number(L, t, "z") } },
-            .bpm => .{ .bpm = .{ .id = id_, .beat = try number(L, t, "beat"), .bpm = try number(L, t, "bpm") } },
-            .notes => note: {
-                const kind = try number(L, t, "type");
-                if (!(kind == 1 or kind == 2 or kind == 3 or kind == 4)) return error.Malformed;
-                break :note .{ .note = .{
-                    .id = id_,
-                    .type = @trunc(kind),
-                    .beat = try number(L, t, "beat"),
-                    .hold = try number(L, t, "hold"),
-                    .x = try number(L, t, "x"),
-                    .above = try flag(L, t, "above"),
-                    .speed = try number(L, t, "speed"),
-                } };
-            },
-            .x, .y, .rotate, .alpha, .speed => .{ .ev = .{
-                .id = id_,
-                .start = try number(L, t, "start"),
-                .end = try number(L, t, "end"),
-                .from = try number(L, t, "from"),
-                .to = try number(L, t, "to"),
-                .ease = try number(L, t, "ease"),
-            } },
-        };
+        return editor.readItem(self.doc, list, try self.value(t, 0), null);
     }
 
     // any lua value of a set: a table with keys 1..n is a list (an empty one too), else a map of string keys
@@ -526,28 +503,17 @@ fn toJson(L: ?*State) callconv(.c) c_int {
 
 // the mirror ---------------------------------------------------------------------------------------------------------
 
-fn itemAt(doc: *const Doc, w: Where) Item {
-    const lines = doc.lines.items;
-    return switch (w.list) {
-        .bpm => .{ .bpm = doc.bpm.items[w.index] },
-        .lines => .{ .line = editor.head(&lines[w.index]) },
-        .notes => .{ .note = lines[w.line].notes.items[w.index] },
-        .x, .y, .rotate, .alpha, .speed => |list| .{ .ev = lines[w.line].tracks[@backingInt(editor.trackOf(list))].items[w.index] },
-    };
-}
-
 // pushes the mirror's list that `at` is in
 fn pushList(L: ?*State, mirror: c_int, at: Where) void {
-    switch (at.list) {
-        .bpm, .lines => _ = c.lua_getfield(L, mirror, @tagName(at.list)),
-        .notes, .x, .y, .rotate, .alpha, .speed => {
-            _ = c.lua_getfield(L, mirror, "lines");
-            _ = c.lua_rawgeti(L, -1, at.line + 1);
-            _ = c.lua_getfield(L, -1, @tagName(at.list));
-            c.lua_rotate(L, -3, 1);
-            c.lua_settop(L, -3);
-        },
+    if (!editor.child(at.list)) {
+        _ = c.lua_getfield(L, mirror, @tagName(at.list));
+        return;
     }
+    _ = c.lua_getfield(L, mirror, "lines");
+    _ = c.lua_rawgeti(L, -1, at.line + 1);
+    _ = c.lua_getfield(L, -1, @tagName(at.list));
+    c.lua_rotate(L, -3, 1);
+    c.lua_settop(L, -3);
 }
 
 // table.insert(t, pos, the value on top)
@@ -575,12 +541,7 @@ fn removeAt(L: ?*State, t: c_int, pos: i64) void {
 
 // the kind of object a list holds, kept in limbo for a removed table
 fn kindOf(list: List) i64 {
-    return switch (list) {
-        .lines => 0,
-        .bpm => 1,
-        .notes => 2,
-        .x, .y, .rotate, .alpha, .speed => 3,
-    };
+    return @backingInt(editor.kindOf(list));
 }
 
 // whether the removed table on top held objects of the kind `list` holds
@@ -640,10 +601,10 @@ fn replay(L: ?*State, arena: Allocator, doc: *const Doc, mirror: c_int, changes:
             } else if (k == .meta) {
                 _ = c.lua_getfield(L, -1, "meta");
                 fillMeta(L, &doc.meta);
-            } else {
+            } else if (k == .blocks) {
                 // out of memory parsing the blocks leaves the mirror's blocks as they were
                 try setBlocks(L, arena, doc);
-            }
+            } else fillStage(L, &doc.stage);
             c.lua_settop(L, limbo);
         },
         // only Session.load logs it, after which nothing replays
@@ -659,7 +620,7 @@ fn replay(L: ?*State, arena: Allocator, doc: *const Doc, mirror: c_int, changes:
         const w = doc.where(id) orelse continue;
         pushList(L, mirror, w);
         _ = c.lua_rawgeti(L, -1, w.index + 1);
-        fill(L, doc, itemAt(doc, w));
+        try fill(L, arena, doc, w.list, doc.itemAt(w));
         c.lua_settop(L, limbo);
     }
     c.lua_settop(L, limbo - 1);
@@ -688,7 +649,7 @@ fn apply(L: ?*State) callconv(.c) c_int {
     const lines = kept[1] catch return fail(L, error.OutOfMemory);
     replay(L, arena, doc, 1, kept[2] catch return fail(L, error.OutOfMemory)) catch |err| return fail(L, err);
     editor.forget(&n.cache, lines);
-    pushOps(L, doc, kept[0] catch return fail(L, error.OutOfMemory));
+    pushOps(L, arena, doc, kept[0] catch return fail(L, error.OutOfMemory)) catch |err| return fail(L, err);
     pushDirty(L, doc, &.{lines});
     return 2;
 }
@@ -745,7 +706,7 @@ fn finish(L: ?*State, n: *Native, arena: Allocator, done: base.Error!void, befor
     const tells = s.tells();
     if (heard) |ops| {
         c.lua_pushvalue(L, up(UP_HEARD));
-        pushOps(L, &s.doc, ops);
+        pushOps(L, arena, &s.doc, ops) catch |err| return fail(L, err);
     }
     if (tells) {
         c.lua_pushvalue(L, up(UP_CHANGED));
@@ -1119,12 +1080,13 @@ const Gesture = enum {
     move,
     flipSide,
     mirror,
-    setX,
-    setSpeed,
     setType,
+    setFields,
+    quantize,
+    twin,
+    fill,
     makeEvent,
     moveEdge,
-    setEvents,
     setValueAt,
     remove,
     paste,
@@ -1132,6 +1094,12 @@ const Gesture = enum {
     addLine,
     removeLine,
     reorder,
+    addEffect,
+    addVideo,
+    setVar,
+    clearVar,
+    putFile,
+    setStage,
     addBpm,
     moveBpm,
     setBpm,
@@ -1145,6 +1113,10 @@ fn option(L: ?*State, i: c_int, comptime E: type) Fail!E {
 
 fn byte(L: ?*State, i: c_int) Fail!u8 {
     return std.math.cast(u8, c.luaL_checkinteger(L, i)) orelse error.Malformed;
+}
+
+fn vecAt(r: Reader, i: c_int) Fail!editor.Vec {
+    return editor.vec(try r.value(i, 0)) orelse error.Malformed;
 }
 
 // the gesture's arguments are read from 2 on, as edit.lua and edit.ts take them after the document
@@ -1170,22 +1142,24 @@ fn run(r: Reader, comptime g: Gesture, ids: *editor.Ids, out: *std.ArrayList(Op)
         .move => try edit.move(doc, ids, try r.ids(2), num(L, 3), c.luaL_optnumber(L, 4, 0), try r.optIdAt(5), out),
         .flipSide => try edit.flipSide(doc, ids, try r.ids(2), out),
         .mirror => try edit.mirror(doc, ids, try r.ids(2), out),
-        .setX => try edit.setX(doc, ids, try r.ids(2), num(L, 3), out),
-        .setSpeed => try edit.setSpeed(doc, ids, try r.ids(2), num(L, 3), out),
         .setType => try edit.setType(doc, ids, try r.ids(2), try byte(L, 3), out),
-        .makeEvent => try edit.makeEvent(doc, ids, try r.idAt(2), try option(L, 3, editor.Track), num(L, 4), num(L, 5), try r.optIdAt(6), out),
+        .setFields => try edit.setFields(doc, ids, try r.ids(2), try option(L, 3, editor.Key), try r.value(4, 0), out),
+        .quantize => try edit.quantize(doc, ids, try r.ids(2), num(L, 3), out),
+        .twin => try edit.twin(doc, ids, try r.ids(2), made, out),
+        .fill => try edit.fill(doc, ids, try r.idAt(2), try r.idAt(3), num(L, 4), try byte(L, 5), num(L, 6), made, out),
+        .makeEvent => try edit.makeEvent(doc, ids, try r.idAt(2), try option(L, 3, editor.Track), try byte(L, 4), num(L, 5), num(L, 6), try r.optIdAt(7), out),
         .moveEdge => try edit.moveEdge(doc, ids, try r.idAt(2), try option(L, 3, edit.Edge), num(L, 4), out),
-        .setEvents => try edit.setEvents(doc, ids, try r.ids(2), try option(L, 3, editor.Key), num(L, 4), out),
+        // values by track name, those absent left as they are
         .setValueAt => {
-            c.luaL_checktype(L, 4, c.LUA_TTABLE);
-            var values: [5]?f64 = @splat(null);
+            c.luaL_checktype(L, 5, c.LUA_TTABLE);
+            var values: [editor.TRACKS.len]?f64 = @splat(null);
             inline for (editor.TRACKS, &values) |track, *v| {
-                if (c.lua_getfield(L, 4, @tagName(track)) == c.LUA_TNIL) c.lua_settop(L, -2) else {
+                if (c.lua_getfield(L, 5, @tagName(track)) == c.LUA_TNIL) c.lua_settop(L, -2) else {
                     c.lua_settop(L, -2);
-                    v.* = try number(L, 4, @tagName(track));
+                    v.* = try number(L, 5, @tagName(track));
                 }
             }
-            try edit.setValueAt(doc, ids, try r.idAt(2), num(L, 3), values, out);
+            try edit.setValueAt(doc, ids, try r.idAt(2), num(L, 3), try byte(L, 4), values, out);
         },
         .remove => try edit.remove(doc, ids, try r.ids(2), out),
         // a clip is the text copy() gives, nil or anything else pastes nothing. a nil line leaves each object on its
@@ -1193,13 +1167,13 @@ fn run(r: Reader, comptime g: Gesture, ids: *editor.Ids, out: *std.ArrayList(Op)
         .paste => {
             const tick = num(L, 3);
             const into = api.optBytes(L, 4);
-            const clip = try edit.readClip(r.arena, api.optBytes(L, 2) orelse return null) orelse return null;
+            const clip = try edit.readClip(r.arena, doc, api.optBytes(L, 2) orelse return null) orelse return null;
             if (clip.items.len == 0) return null;
             const line = try r.doc.intern(into orelse clip.items[0].line);
             try edit.paste(doc, ids, &clip, tick, line, made, out);
         },
         .clone => try edit.clone(doc, ids, try r.ids(2), num(L, 3), made, out),
-        .addLine => return try edit.addLine(doc, ids, out),
+        .addLine => return try edit.addLine(doc, ids, try r.optIdAt(2), c.luaL_optnumber(L, 3, 0), out),
         .removeLine => try edit.removeLine(doc, ids, try r.idAt(2), out),
         // index counts from 1, as lua lists do
         .reorder => {
@@ -1207,6 +1181,12 @@ fn run(r: Reader, comptime g: Gesture, ids: *editor.Ids, out: *std.ArrayList(Op)
             if (index == 0) return error.Malformed;
             try edit.reorder(doc, ids, try r.idAt(2), index - 1, out);
         },
+        .addEffect => return try edit.addEffect(doc, ids, num(L, 2), num(L, 3), api.bytes(L, 4), out),
+        .addVideo => return try edit.addVideo(doc, ids, num(L, 2), api.bytes(L, 3), out),
+        .setVar => try edit.setVar(doc, ids, try r.idAt(2), api.bytes(L, 3), try vecAt(r, 4), try vecAt(r, 5), num(L, 6), out),
+        .clearVar => try edit.clearVar(doc, ids, try r.idAt(2), api.bytes(L, 3), out),
+        .putFile => try edit.putFile(doc, ids, api.bytes(L, 2), api.bytes(L, 3), num(L, 4), api.bytes(L, 5), out),
+        .setStage => try edit.setStage(doc, ids, try option(L, 2, editor.Key), try r.value(3, 0), out),
         .addBpm => try edit.addBpm(doc, ids, num(L, 2), num(L, 3), try option(L, 4, edit.Keep), try r.optIdAt(5), out),
         .moveBpm => try edit.moveBpm(doc, ids, try r.idAt(2), num(L, 3), try option(L, 4, edit.Keep), out),
         .setBpm => try edit.setBpm(doc, ids, try r.idAt(2), num(L, 3), try option(L, 4, edit.Keep), out),
@@ -1216,14 +1196,14 @@ fn run(r: Reader, comptime g: Gesture, ids: *editor.Ids, out: *std.ArrayList(Op)
     return null;
 }
 
-/// (doc, …) → ops, and the ids made for paste and clone, the line's id for addLine
+/// (doc, …) → ops, and the ids made for paste, clone, twin and fill, the id made for addLine, addEffect and addVideo
 fn gesture(comptime g: Gesture) api.Function {
     return struct {
         fn call(L: ?*State) callconv(.c) c_int {
             const n = nativeOf(L, 1) orelse return notDoc(L, 1);
             const ids = idsOf(L);
             // absent arguments read as nil, not as the scope above them
-            c.lua_settop(L, 6);
+            c.lua_settop(L, 7);
             const scope = api.scope(L);
             const arena = scope.allocator();
             const doc = n.doc();
@@ -1235,17 +1215,19 @@ fn gesture(comptime g: Gesture) api.Function {
             const news = arena.dupe(Id, made.items);
             out.deinit(doc.gpa);
             made.deinit(doc.gpa);
-            const line = done catch |err| return fail(L, err);
-            pushOps(L, doc, ops catch return fail(L, error.OutOfMemory));
-            if (g == .paste or g == .clone) {
-                pushIds(L, doc, news catch return fail(L, error.OutOfMemory));
-                return 2;
+            const one = done catch |err| return fail(L, err);
+            pushOps(L, arena, doc, ops catch return fail(L, error.OutOfMemory)) catch |err| return fail(L, err);
+            switch (g) {
+                .paste, .clone, .twin, .fill => {
+                    pushIds(L, doc, news catch return fail(L, error.OutOfMemory));
+                    return 2;
+                },
+                .addLine, .addEffect, .addVideo => {
+                    api.pushBytes(L, doc.text(one.?));
+                    return 2;
+                },
+                else => return 1,
             }
-            if (g == .addLine) {
-                api.pushBytes(L, doc.text(line.?));
-                return 2;
-            }
-            return 1;
         }
     }.call;
 }
@@ -1259,22 +1241,23 @@ fn copy(L: ?*State) callconv(.c) c_int {
     const r: Reader = .{ .L = L, .doc = n.doc(), .arena = arena };
     const clip = edit.copy(arena, n.doc(), r.ids(2) catch |err| return fail(L, err)) catch return fail(L, error.OutOfMemory);
     var out: std.Io.Writer.Allocating = .init(arena);
-    edit.writeClip(&clip, &out.writer) catch return fail(L, error.OutOfMemory);
+    edit.writeClip(n.doc(), &clip, &out.writer) catch return fail(L, error.OutOfMemory);
     api.pushBytes(L, out.written());
     return 1;
 }
 
-// readClip(text) → the clip's text as copy() writes it, nil when the text is no clip
+// readClip(doc, text) → the clip's text as copy() writes it, nil when the text is no clip
 fn readClip(L: ?*State) callconv(.c) c_int {
-    const source = api.bytes(L, 1);
+    const n = nativeOf(L, 1) orelse return notDoc(L, 1);
+    const source = api.bytes(L, 2);
     const scope = api.scope(L);
     const arena = scope.allocator();
-    const clip = (edit.readClip(arena, source) catch return fail(L, error.OutOfMemory)) orelse {
+    const clip = (edit.readClip(arena, n.doc(), source) catch return fail(L, error.OutOfMemory)) orelse {
         c.lua_pushnil(L);
         return 1;
     };
     var out: std.Io.Writer.Allocating = .init(arena);
-    edit.writeClip(&clip, &out.writer) catch return fail(L, error.OutOfMemory);
+    edit.writeClip(n.doc(), &clip, &out.writer) catch return fail(L, error.OutOfMemory);
     api.pushBytes(L, out.written());
     return 1;
 }
@@ -1286,6 +1269,31 @@ fn selectAll(L: ?*State) callconv(.c) c_int {
     const r: Reader = .{ .L = L, .doc = n.doc(), .arena = scope.allocator() };
     const line = r.idAt(2) catch |err| return fail(L, err);
     pushIds(L, n.doc(), edit.selectAll(r.arena, n.doc(), line) catch |err| return fail(L, err));
+    return 1;
+}
+
+// selectType(doc, line, type) → the ids of the line's notes of that type
+fn selectType(L: ?*State) callconv(.c) c_int {
+    const n = nativeOf(L, 1) orelse return notDoc(L, 1);
+    c.lua_settop(L, 3);
+    const scope = api.scope(L);
+    const r: Reader = .{ .L = L, .doc = n.doc(), .arena = scope.allocator() };
+    const line = r.idAt(2) catch |err| return fail(L, err);
+    const kind = byte(L, 3) catch |err| return fail(L, err);
+    pushIds(L, n.doc(), edit.selectType(r.arena, n.doc(), line, kind) catch |err| return fail(L, err));
+    return 1;
+}
+
+// eventsIn(doc, line, t0, t1) → the ids of the line's events touching ticks t0 to t1
+fn eventsIn(L: ?*State) callconv(.c) c_int {
+    const n = nativeOf(L, 1) orelse return notDoc(L, 1);
+    c.lua_settop(L, 4);
+    const scope = api.scope(L);
+    const doc = n.doc();
+    const r: Reader = .{ .L = L, .doc = doc, .arena = scope.allocator() };
+    const index = doc.lineAt(r.idAt(2) catch |err| return fail(L, err)) orelse return fail(L, error.Malformed);
+    const ids = edit.eventsIn(r.arena, &doc.lines.items[index], c.luaL_checknumber(L, 3), c.luaL_checknumber(L, 4)) catch return fail(L, error.OutOfMemory);
+    pushIds(L, doc, ids);
     return 1;
 }
 
@@ -1312,43 +1320,40 @@ fn tapBpm(L: ?*State) callconv(.c) c_int {
     return 1;
 }
 
-// the list of the mirror's line at 1 read back into a line, what notesIn and valueAt read of it. an id is its
-// object's index in the list, `names` keeps their text
-fn lineAt(L: ?*State, arena: Allocator, comptime list: List, names: *[]const []const u8) Fail!editor.Line {
+// the list of the mirror's line at 1 read back into a line, what the readings of a line take. an id is its object's
+// index in the list, `names` keeps their text
+fn lineAt(L: ?*State, arena: Allocator, list: List, names: *[]const []const u8) Fail!editor.Line {
     c.luaL_checktype(L, 1, c.LUA_TTABLE);
+    // the text of a text event is interned in a document of the call
+    var scratch = try Doc.init(arena, "");
+    const r: Reader = .{ .L = L, .doc = &scratch, .arena = arena };
     var line: editor.Line = .{ .id = .root, .z = 0, .notes = .empty, .tracks = @splat(.empty) };
     if (c.lua_getfield(L, 1, @tagName(list)) != c.LUA_TTABLE) return error.Malformed;
     const t = c.lua_gettop(L);
-    const count = c.lua_rawlen(L, t);
-    const texts = try arena.alloc([]const u8, count);
-    const items = try arena.alloc(if (list == .notes) editor.Note else editor.Ev, count);
-    for (items, texts, 0..) |*o, *name, k| {
+    const n = c.lua_rawlen(L, t);
+    const texts = try arena.alloc([]const u8, n);
+    var notes: std.ArrayList(editor.Note) = .empty;
+    var evs: std.ArrayList(editor.Ev) = .empty;
+    for (texts, 0..) |*name, k| {
         if (c.lua_rawgeti(L, t, @intCast(k + 1)) != c.LUA_TTABLE) return error.Malformed;
         const at = c.lua_gettop(L);
         name.* = try string(L, at, "id");
-        const id: Id = @fromBackingInt(@intCast(k));
-        o.* = if (list == .notes) .{
-            .id = id,
-            .type = 0,
-            .beat = try number(L, at, "beat"),
-            .hold = try number(L, at, "hold"),
-            .x = try number(L, at, "x"),
-            .above = false,
-            .speed = 0,
-        } else .{
-            .id = id,
-            .start = try number(L, at, "start"),
-            .end = try number(L, at, "end"),
-            .from = try number(L, at, "from"),
-            .to = try number(L, at, "to"),
-            .ease = try number(L, at, "ease"),
-        };
+        switch (try editor.readItem(&scratch, list, try r.value(at, 0), @fromBackingInt(@intCast(k)))) {
+            .note => |o| try notes.append(arena, o),
+            .ev => |o| try evs.append(arena, o),
+            else => return error.Malformed,
+        }
         c.lua_settop(L, t);
     }
     c.lua_settop(L, t - 1);
     names.* = texts;
-    if (list == .notes) line.notes = .fromOwnedSlice(items) else line.tracks[@backingInt(editor.trackOf(list))] = .fromOwnedSlice(items);
+    line.notes = notes;
+    if (list != .notes) line.tracks[@backingInt(editor.trackOf(list))] = evs;
     return line;
+}
+
+fn pushName(L: ?*State, names: []const []const u8, id: ?Id) void {
+    if (id) |found| api.pushBytes(L, names[@backingInt(found)]) else c.lua_pushnil(L);
 }
 
 // notesIn(line, t0, t1, x0, x1) → the ids of the notes touching a box, of a line of the mirror
@@ -1362,29 +1367,76 @@ fn notesIn(L: ?*State) callconv(.c) c_int {
     const ids = edit.notesIn(arena, &line, box[0], box[1], box[2], box[3]) catch return fail(L, error.OutOfMemory);
     newList(L, ids.len);
     for (ids, 1..) |id, i| {
-        api.pushBytes(L, names[@backingInt(id)]);
+        pushName(L, names, id);
         c.lua_rawseti(L, -2, @intCast(i));
     }
     return 1;
 }
 
-// valueAt(line, track, tick) and editableAt(line, track, tick), of a line of the mirror
-fn atTick(comptime T: type, comptime function: fn (*const editor.Line, editor.Track, f64) T) api.Function {
+// pick(line, tick, x, dt, dx) → the id of the note nearest, nil for none
+fn pick(L: ?*State) callconv(.c) c_int {
+    const at = .{ c.luaL_checknumber(L, 2), c.luaL_checknumber(L, 3), c.luaL_checknumber(L, 4), c.luaL_checknumber(L, 5) };
+    c.lua_settop(L, 1);
+    const scope = api.scope(L);
+    var names: []const []const u8 = &.{};
+    const line = lineAt(L, scope.allocator(), .notes, &names) catch |err| return fail(L, err);
+    pushName(L, names, edit.pick(&line, at[0], at[1], at[2], at[3]));
+    return 1;
+}
+
+// valueAt(line, track, tick), layerAt(line, track, layer, tick), editableAt(line, track, layer, tick) and
+// eventAt(line, track, layer, tick) → an id or nil, of a line of the mirror
+fn atTick(comptime function: anytype) api.Function {
     return struct {
         fn call(L: ?*State) callconv(.c) c_int {
             const track = option(L, 2, editor.Track) catch |err| return fail(L, err);
-            const tick = c.luaL_checknumber(L, 3);
+            const layered = @typeInfo(@TypeOf(function)).@"fn".param_types.len == 4;
+            const layer: u8 = if (layered) byte(L, 3) catch |err| return fail(L, err) else 0;
+            const tick = c.luaL_checknumber(L, if (layered) 4 else 3);
             c.lua_settop(L, 1);
             const scope = api.scope(L);
             var names: []const []const u8 = &.{};
-            const line = switch (track) {
-                inline .x, .y, .rotate, .alpha, .speed => |known| lineAt(L, scope.allocator(), comptime editor.listOf(known), &names),
-            } catch |err| return fail(L, err);
-            const got = function(&line, track, tick);
-            if (T == bool) c.lua_pushboolean(L, @intFromBool(got)) else c.lua_pushnumber(L, got);
+            const line = lineAt(L, scope.allocator(), editor.listOf(track), &names) catch |err| return fail(L, err);
+            const got = if (layered) function(&line, track, layer, tick) else function(&line, track, tick);
+            switch (@TypeOf(got)) {
+                bool => c.lua_pushboolean(L, @intFromBool(got)),
+                f64 => c.lua_pushnumber(L, got),
+                else => pushName(L, names, got),
+            }
             return 1;
         }
     }.call;
+}
+
+fn snapX(L: ?*State) callconv(.c) c_int {
+    pushNumber(L, edit.snapX(c.luaL_checknumber(L, 1), c.luaL_checknumber(L, 2)));
+    return 1;
+}
+
+fn step(L: ?*State) callconv(.c) c_int {
+    pushNumber(L, edit.step(c.luaL_checknumber(L, 1), c.luaL_checknumber(L, 2), c.luaL_checknumber(L, 3)));
+    return 1;
+}
+
+// uniforms(shader) → { { name, default = { … }, min, max } } of a preset, those of a shader file's text
+fn uniforms(L: ?*State) callconv(.c) c_int {
+    const scope = api.scope(L);
+    const list = edit.uniforms(scope.allocator(), api.bytes(L, 1)) catch return fail(L, error.OutOfMemory);
+    newList(L, list.len);
+    for (list, 1..) |u, i| {
+        c.lua_createtable(L, 0, 4);
+        setText(L, "name", u.name);
+        newList(L, u.default.n);
+        for (u.default.v[0..u.default.n], 1..) |x, k| {
+            c.lua_pushnumber(L, x);
+            c.lua_rawseti(L, -2, @intCast(k));
+        }
+        c.lua_setfield(L, -2, "default");
+        if (u.min) |x| setNumber(L, "min", x);
+        if (u.max) |x| setNumber(L, "max", x);
+        c.lua_rawseti(L, -2, @intCast(i));
+    }
+    return 1;
 }
 
 // bake, verify, link ---------------------------------------------------------------------------------------------------
@@ -1456,6 +1508,52 @@ fn verify(L: ?*State) callconv(.c) c_int {
     return 1;
 }
 
+/// difficulty(doc) → how hard the chart is on the scale of the game's constants, from its notes alone
+fn difficulty(L: ?*State) callconv(.c) c_int {
+    const n = nativeOf(L, 1) orelse return notDoc(L, 1);
+    const scope = api.scope(L);
+    const arena = scope.allocator();
+    const chart = editor.bake(arena, n.doc(), &n.cache) catch |err| return fail(L, err);
+    c.lua_pushnumber(L, difficulties.of(arena, &chart) catch return fail(L, error.OutOfMemory));
+    return 1;
+}
+
+/// pez(doc, song, picture) → chart.json, info.yml and extra.json (nil for none) of the document as a .pez
+fn pez(L: ?*State) callconv(.c) c_int {
+    const n = nativeOf(L, 1) orelse return notDoc(L, 1);
+    const names: editor.rpe.Names = .{ .song = api.bytes(L, 2), .picture = api.bytes(L, 3) };
+    const scope = api.scope(L);
+    const arena = scope.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    editor.rpe.writeChart(n.doc(), null, &out.writer) catch return fail(L, error.OutOfMemory);
+    api.pushBytes(L, out.written());
+    out = .init(arena);
+    editor.rpe.writeInfo(n.doc(), names, &out.writer) catch return fail(L, error.OutOfMemory);
+    api.pushBytes(L, out.written());
+    out = .init(arena);
+    const any = editor.rpe.writeExtra(n.doc(), &out.writer) catch return fail(L, error.OutOfMemory);
+    if (any) api.pushBytes(L, out.written()) else c.lua_pushnil(L);
+    return 3;
+}
+
+/// openPez(chart, info, extra) → a document of a .pez's chart.json text, its info.yml's keys as a table and its
+/// extra.json text or nil
+fn openPez(L: ?*State) callconv(.c) c_int {
+    const source = api.bytes(L, 1);
+    c.luaL_checktype(L, 2, c.LUA_TTABLE);
+    const extra = api.optBytes(L, 3);
+    c.lua_settop(L, 3);
+    const scope = api.scope(L);
+    const arena = scope.allocator();
+    var scratch = Doc.init(arena, "") catch return fail(L, error.OutOfMemory);
+    const manifest = (Reader{ .L = L, .doc = &scratch, .arena = arena }).value(2, 0) catch |err| return fail(L, err);
+    var diag: base.Diagnostic = .{};
+    const chart = editor.rpe.chartOf(arena, source, &diag) catch |err| return api.fail(L, err, &diag);
+    const ud = api.userdata(L, ?Native, NATIVE, null);
+    const doc = editor.rpe.open(api.gpa, chart, manifest, extra, idsOf(L), &diag) catch |err| return api.fail(L, err, &diag);
+    return adopt(L, ud, doc, arena);
+}
+
 fn have(L: ?*State, i: c_int) Fail!editor.Have {
     c.luaL_checktype(L, i, c.LUA_TTABLE);
     return .{
@@ -1466,10 +1564,13 @@ fn have(L: ?*State, i: c_int) Fail!editor.Have {
         .n = try whole(L, i, "n"),
         .dirty = try flag(L, i, "dirty"),
         .ahead = try whole(L, i, "ahead"),
+        // the ends before versions were told are the first
+        .v = if (try optNumber(L, i, "v")) |_| try whole(L, i, "v") else 1,
     };
 }
 
-/// outcome(game, window) → what, and the side, or for "ask" whether it is about the "project" or the "version"
+/// outcome(game, window) → what, and the side (the older one for "update"), or for "ask" whether it is about the
+/// "project" or the "version"
 fn outcome(L: ?*State) callconv(.c) c_int {
     const mine = have(L, 1) catch |err| return fail(L, err);
     const theirs = have(L, 2) catch |err| return fail(L, err);
@@ -1495,7 +1596,7 @@ fn snapshot(L: ?*State) callconv(.c) c_int {
     const parts = link.cut(arena, doc, ops, limit) catch return fail(L, error.OutOfMemory);
     newList(L, parts.len);
     for (parts, 1..) |part, i| {
-        pushOps(L, doc, part);
+        pushOps(L, arena, doc, part) catch |err| return fail(L, err);
         c.lua_rawseti(L, -2, @intCast(i));
     }
     return 1;
@@ -1526,6 +1627,15 @@ fn off(L: ?*State) callconv(.c) c_int {
     return 1;
 }
 
+fn setNumbers(L: ?*State, key: [*:0]const u8, list: []const f64) void {
+    c.lua_createtable(L, @intCast(list.len), 0);
+    for (list, 1..) |x, i| {
+        pushNumber(L, x);
+        c.lua_rawseti(L, -2, @intCast(i));
+    }
+    c.lua_setfield(L, -2, key);
+}
+
 fn setStrings(L: ?*State, key: [*:0]const u8, names: anytype) void {
     c.lua_createtable(L, @intCast(names.len), 0);
     for (names, 1..) |name, i| {
@@ -1539,18 +1649,21 @@ fn setStrings(L: ?*State, key: [*:0]const u8, names: anytype) void {
 }
 
 /// adds `editor` to the table on top of the stack:
-/// - `TPB`, `TRACKS`, `CHILDREN`, `BLANK`, `META`, `HOLD_MIN`, `EASES`: the constants of model.lua, edit.lua, bake.lua
-/// - `doc(text, id)`, `empty(id)`: a document (its id replaced by `id` when given), a plain table shaped as
-///   model.lua's, tied to its native Doc through a weak-keyed registry table. change it only through this table's
-///   functions
+/// - `TPB`, `TRACKS`, `LAYERED`, `LAYERS`, `CHILDREN`, `ROOTS`, `BLANK`, `STAGE`, `META`, `HOLD_MIN`, `HOLD`, `EASES`,
+///   `QUICK_EASES`, `DIVISORS`, `X_GRIDS`, `SHADERS`: the constants of the document and its gestures
+/// - `doc(text, id)`, `empty(id)`, `openPez(chart, info, extra)`: a document (its id replaced by `id` when given), a
+///   plain table of every list and the stage, tied to its native Doc through a weak-keyed registry table. change it
+///   only through this table's functions
 /// - `json(doc)`, `apply(doc, ops)` → inv, dirty: on any document
 /// - `session(doc, changed, heard)`: the table session.lua returns (`doc`, `selection`, `line`, `preview`, `cancel`,
 ///   `commit`, `undo`, `redo`, `canUndo`, `canRedo`, `remote`, `select`, `busy`, `selected`) plus `load(doc)`
-/// - `newId()`, `round`, `tempo`, `secOf`, `tickOf`, `snap`, `gridOf`, `head`, `ease(n, t)`: as model.lua, bake.lua
-/// - every gesture of edit.zig: `(doc, …)` → ops as lua tables (`paste`, `clone` → ops, ids, `addLine` → ops, id),
-///   `copy` → a clip as text, which `paste` takes. `notesIn`, `valueAt`, `editableAt` take a line of the mirror
+/// - `newId()`, `round`, `tempo`, `secOf`, `tickOf`, `snap`, `gridOf`, `step`, `snapX`, `head`, `ease(n, t)`
+/// - every gesture of edit.zig: `(doc, …)` → ops as lua tables (`paste`, `clone`, `twin`, `fill` → ops, ids,
+///   `addLine`, `addEffect`, `addVideo` → ops, id), `copy` → a clip as text, which `paste` takes. `notesIn`, `pick`,
+///   `valueAt`, `layerAt`, `eventAt`, `editableAt` take a line of the mirror, `selectType`, `eventsIn` the document
 /// - `baseBpm(doc)`, `bake(doc, line)` → chart json text (of one line when given), `phc(doc)` → bytes,
-///   `verify(doc, seconds)` → issues: the bake cache lives with the document
+///   `verify(doc, seconds)` → issues, `difficulty(doc)` → the constant it plays like: the bake cache lives with the
+///   document. `pez(doc, song, picture)` → chart.json, info.yml, extra.json, `uniforms(shader)`
 /// - `outcome(mine, theirs)`, `snapshot(doc, limit)` → parts already cut, `target(transport, now)`,
 ///   `off(transport, clock, now)`: link.zig
 ///
@@ -1568,27 +1681,46 @@ pub fn open(L: *c.lua_State) void {
     c.lua_setfield(L, -2, "TPB");
     c.lua_pushinteger(L, edit.HOLD_MIN);
     c.lua_setfield(L, -2, "HOLD_MIN");
+    c.lua_pushinteger(L, edit.HOLD);
+    c.lua_setfield(L, -2, "HOLD");
+    c.lua_pushinteger(L, editor.LAYERS);
+    c.lua_setfield(L, -2, "LAYERS");
     setStrings(L, "TRACKS", editor.TRACKS);
+    setStrings(L, "LAYERED", editor.TRACKS[0..editor.LAYERED]);
     setStrings(L, "CHILDREN", editor.CHILDREN);
+    setStrings(L, "ROOTS", editor.ROOTS);
     setStrings(L, "EASES", ease.NAMES);
-    c.lua_createtable(L, 0, 5);
-    for (editor.TRACKS, editor.BLANK) |track, blank| setNumber(L, @tagName(track), blank);
+    setStrings(L, "SHADERS", edit.SHADERS);
+    setNumbers(L, "DIVISORS", &editor.DIVISORS);
+    setNumbers(L, "X_GRIDS", &edit.X_GRIDS);
+    setNumbers(L, "QUICK_EASES", &edit.EASES);
+    c.lua_createtable(L, 0, editor.TRACKS.len);
+    for (editor.TRACKS, editor.BLANK) |track, blank| {
+        if (track == .text) setText(L, "text", "") else setNumber(L, @tagName(track), blank);
+    }
     c.lua_setfield(L, -2, "BLANK");
+    c.lua_createtable(L, 0, 6);
+    fillStage(L, &editor.Stage{});
+    c.lua_setfield(L, -2, "STAGE");
     c.lua_createtable(L, 0, 7);
     fillMeta(L, &editor.META);
     c.lua_setfield(L, -2, "META");
 
     inline for (.{
-        .{ "doc", fromText },                              .{ "empty", empty },         .{ "json", toJson },
-        .{ "apply", apply },                               .{ "session", session },     .{ "newId", newId },
-        .{ "round", round },                               .{ "tempo", tempo },         .{ "secOf", timed("tick", editor.secOf, true) },
-        .{ "tickOf", timed("sec", editor.tickOf, false) }, .{ "snap", snap },           .{ "gridOf", gridOf },
-        .{ "head", head },                                 .{ "ease", easeAt },         .{ "copy", copy },
-        .{ "readClip", readClip },                         .{ "selectAll", selectAll }, .{ "bpmFits", bpmFits },
-        .{ "tapBpm", tapBpm },                             .{ "notesIn", notesIn },     .{ "valueAt", atTick(f64, edit.valueAt) },
-        .{ "editableAt", atTick(bool, edit.editableAt) },  .{ "bake", bake },           .{ "phc", toPhc },
-        .{ "baseBpm", baseBpm },                           .{ "verify", verify },       .{ "outcome", outcome },
-        .{ "snapshot", snapshot },                         .{ "target", target },       .{ "off", off },
+        .{ "doc", fromText },                              .{ "empty", empty },                  .{ "json", toJson },
+        .{ "apply", apply },                               .{ "session", session },              .{ "newId", newId },
+        .{ "round", round },                               .{ "tempo", tempo },                  .{ "secOf", timed("tick", editor.secOf, true) },
+        .{ "tickOf", timed("sec", editor.tickOf, false) }, .{ "snap", snap },                    .{ "gridOf", gridOf },
+        .{ "head", head },                                 .{ "ease", easeAt },                  .{ "copy", copy },
+        .{ "readClip", readClip },                         .{ "selectAll", selectAll },          .{ "bpmFits", bpmFits },
+        .{ "tapBpm", tapBpm },                             .{ "notesIn", notesIn },              .{ "valueAt", atTick(edit.valueAt) },
+        .{ "layerAt", atTick(edit.layerAt) },              .{ "eventAt", atTick(edit.eventAt) }, .{ "editableAt", atTick(edit.editableAt) },
+        .{ "bake", bake },                                 .{ "phc", toPhc },                    .{ "baseBpm", baseBpm },
+        .{ "verify", verify },                             .{ "outcome", outcome },              .{ "snapshot", snapshot },
+        .{ "target", target },                             .{ "off", off },                      .{ "selectType", selectType },
+        .{ "eventsIn", eventsIn },                         .{ "pick", pick },                    .{ "snapX", snapX },
+        .{ "step", step },                                 .{ "uniforms", uniforms },            .{ "difficulty", difficulty },
+        .{ "pez", pez },                                   .{ "openPez", openPez },
     }) |entry| api.set(L, entry[0], entry[1]);
     inline for (@typeInfo(Gesture).@"enum".field_names) |name| api.set(L, name, gesture(@field(Gesture, name)));
     c.lua_settop(L, -2);

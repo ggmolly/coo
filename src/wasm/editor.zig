@@ -7,6 +7,7 @@ const base = @import("base");
 const Value = base.Value;
 const phc = @import("phc");
 const editor = @import("editor");
+const difficulty = @import("difficulty");
 const edit = editor.edit;
 const link = editor.link;
 const abi = @import("abi.zig");
@@ -99,14 +100,20 @@ export fn coo_editor_open_free(handle: u32) void {
     abi.free(Open, handle);
 }
 
-/// slot 0: the document's project.json
+// project.json with every list and the stage, what a mirror holds
+fn mirror(doc: *const Doc, w: *Writer) Writer.Error!void {
+    return editor.writeDoc(doc, w, true);
+}
+
+/// slot 0: the document's project.json, every list and the stage in it
 export fn coo_editor_mirror(doc: u32) u32 {
-    abi.out(0, print(editor.write, .{abi.at(Doc, doc)}) catch return abi.refuse("out of memory"));
+    abi.out(0, print(mirror, .{abi.at(Doc, doc)}) catch return abi.refuse("out of memory"));
     return 0;
 }
 
 // the change log the wrapper replays: ["i", list, line, index, id, put], ["r", list, line, index], ["s", list, line,
-// index, put], ["m", meta], ["o", offset], ["b", blocks]. put is the object's value at the end, null once removed
+// index, put], ["m", meta], ["o", offset], ["b", blocks], ["g", key, value] of the stage. put is the object's value at
+// the end, null once removed
 fn writeChanges(doc: *const Doc, changes: []const editor.Change, w: *Writer) Writer.Error!void {
     try w.writeByte('[');
     for (changes, 0..) |change, i| {
@@ -132,7 +139,11 @@ fn writeChanges(doc: *const Doc, changes: []const editor.Change, w: *Writer) Wri
                     try base.writeNumber(w, doc.offset);
                 },
                 .blocks => try w.print("[\"b\",{s}", .{doc.blocks orelse "null"}),
-                else => try writeMeta(w, &doc.meta),
+                .meta => try writeMeta(w, &doc.meta),
+                else => inline for (@typeInfo(editor.Stage).@"struct".field_names) |name| if (k == @field(editor.Key, name)) {
+                    try w.writeAll("[\"g\",\"" ++ name ++ "\",");
+                    try editor.writeValue(doc, .bpm, name, @field(doc.stage, name), w);
+                },
             },
             // a session's load, which the wrapper never calls
             .reset => try w.writeAll("[\"reset\""),
@@ -148,47 +159,13 @@ fn place(w: *Writer, comptime kind: []const u8, at: editor.Where) Writer.Error!v
 
 fn final(w: *Writer, doc: *const Doc, id: Id) Writer.Error!void {
     const at = doc.where(id) orelse return w.writeAll("null");
-    const lines = doc.lines.items;
-    try editor.writeOp(doc, .{ .put = switch (at.list) {
-        .bpm => .{ .list = .bpm, .in = null, .v = .{ .bpm = doc.bpm.items[at.index] } },
-        .lines => .{ .list = .lines, .in = null, .v = .{ .line = editor.head(&lines[at.index]) } },
-        .notes => .{ .list = .notes, .in = lines[at.line].id, .v = .{ .note = lines[at.line].notes.items[at.index] } },
-        .x, .y, .rotate, .alpha, .speed => |list| .{ .list = list, .in = lines[at.line].id, .v = .{
-            .ev = lines[at.line].tracks[@backingInt(editor.trackOf(list))].items[at.index],
-        } },
-    } }, w);
+    const in: ?Id = if (editor.child(at.list)) doc.lines.items[at.line].id else null;
+    try editor.writeOp(doc, .{ .put = .{ .list = at.list, .in = in, .v = doc.itemAt(at) } }, w);
 }
 
-// project.ts's Meta, its optional keys left out when absent
 fn writeMeta(w: *Writer, meta: *const editor.Meta) Writer.Error!void {
-    try w.writeAll("[\"m\",{");
-    inline for (.{ "title", "composer", "charter", "illustrator" }) |key| {
-        if (@field(meta, key)) |held| {
-            try w.writeAll("\"" ++ key ++ "\":");
-            try std.json.Stringify.encodeJsonString(held, .{}, w);
-            try w.writeByte(',');
-        }
-    }
-    try w.writeAll("\"level\":");
-    try std.json.Stringify.encodeJsonString(meta.level, .{}, w);
-    try w.writeAll(",\"difficulty\":");
-    try base.writeNumber(w, meta.difficulty);
-    try w.writeAll(",\"bar\":");
-    try base.writeNumber(w, meta.bar);
-    if (meta.audio) |audio| {
-        try w.writeAll(",\"audio\":{\"hash\":");
-        try std.json.Stringify.encodeJsonString(audio.hash, .{}, w);
-        try w.writeAll(",\"size\":");
-        try base.writeNumber(w, audio.size);
-        try w.writeAll(",\"type\":");
-        try std.json.Stringify.encodeJsonString(audio.type, .{}, w);
-        try w.writeByte('}');
-    }
-    if (meta.cover) |cover| {
-        try w.writeAll(",\"cover\":");
-        try std.json.Stringify.encodeJsonString(cover, .{}, w);
-    }
-    try w.writeByte('}');
+    try w.writeAll("[\"m\",");
+    try editor.writeMeta(meta, w);
 }
 
 fn quote(text: []const u8, w: *Writer) Writer.Error!void {
@@ -323,11 +300,42 @@ export fn coo_editor_import(ptr: u32, len: u32, meta_ptr: u32, meta_len: u32) u3
     const doc = editor.import(gpa, &chart, &shell.meta, ids(), &diag) catch |err| return none(err, &diag);
     const handle = hold(doc);
     if (handle == 0) return 0;
-    abi.out(1, print(editor.write, .{&abi.at(Open, handle).doc}) catch {
+    abi.out(1, print(mirror, .{&abi.at(Open, handle).doc}) catch {
         coo_editor_open_free(handle);
         return none(error.OutOfMemory, &.{});
     });
     return handle;
+}
+
+/// a .pez's chart.json, info.yml's keys as json and extra.json text or none -> a document handle as
+/// coo_editor_open, slot 1 its project.json
+export fn coo_editor_open_pez(ptr: u32, len: u32, info_ptr: u32, info_len: u32, extra_ptr: u32, extra_len: u32) u32 {
+    const arena = abi.arena();
+    var diag: base.Diagnostic = .{};
+    const chart = editor.rpe.chartOf(arena, abi.input(ptr, len), &diag) catch |err| return none(err, &diag);
+    const info = base.parse(arena, abi.input(info_ptr, info_len)) catch return none(error.Refused, &refusal());
+    const extra: ?[]const u8 = if (extra_len == 0) null else abi.input(extra_ptr, extra_len);
+    const doc = editor.rpe.open(gpa, chart, info, extra, ids(), &diag) catch |err| return none(err, &diag);
+    const handle = hold(doc);
+    if (handle == 0) return 0;
+    abi.out(1, print(mirror, .{&abi.at(Open, handle).doc}) catch {
+        coo_editor_open_free(handle);
+        return none(error.OutOfMemory, &.{});
+    });
+    return handle;
+}
+
+/// the document as a .pez holds it, its song and picture named so. slot 0: chart.json, 1: info.yml, 2: extra.json
+/// (empty for none)
+export fn coo_editor_pez(doc_ptr: u32, song_ptr: u32, song_len: u32, picture_ptr: u32, picture_len: u32) u32 {
+    const doc = abi.at(Doc, doc_ptr);
+    const names: editor.rpe.Names = .{ .song = abi.input(song_ptr, song_len), .picture = abi.input(picture_ptr, picture_len) };
+    abi.out(0, print(editor.rpe.writeChart, .{ doc, null }) catch return abi.refuse("out of memory"));
+    abi.out(1, print(editor.rpe.writeInfo, .{ doc, names }) catch return abi.refuse("out of memory"));
+    var extra: Writer.Allocating = .init(abi.arena());
+    const any = editor.rpe.writeExtra(doc, &extra.writer) catch return abi.refuse("out of memory");
+    abi.out(2, if (any) extra.written() else "");
+    return 0;
 }
 
 const Malformed = error{Malformed};
@@ -386,6 +394,19 @@ const Args = struct {
         return if (self.at(i) == .null) null else try self.id(i);
     }
 
+    fn vec(self: Args, i: usize) Malformed!editor.Vec {
+        const v = self.at(i);
+        if (v != .array or v.array.items.len == 0 or v.array.items.len > 4) return error.Malformed;
+        var out: editor.Vec = .{ .n = @intCast(v.array.items.len) };
+        for (v.array.items, 0..) |x, k| out.v[k] = base.number(x) orelse return error.Malformed;
+        return out;
+    }
+
+    fn line(self: Args, i: usize) (Malformed || Allocator.Error)!*editor.Line {
+        const doc = self.doc.?;
+        return &doc.lines.items[doc.lineAt(try self.id(i)) orelse return error.Malformed];
+    }
+
     fn sel(self: Args, i: usize) (Malformed || Allocator.Error)![]Id {
         const v = self.at(i);
         if (v != .array) return error.Malformed;
@@ -397,7 +418,7 @@ const Args = struct {
     fn have(self: Args, i: usize) Malformed!link.Have {
         const v = self.at(i);
         if (v != .object) return error.Malformed;
-        const of: Args = .{ .doc = null, .list = &.{ base.get(v, "id"), base.get(v, "name"), base.get(v, "edited"), base.get(v, "count"), base.get(v, "n"), base.get(v, "ahead") } };
+        const of: Args = .{ .doc = null, .list = &.{ base.get(v, "id"), base.get(v, "name"), base.get(v, "edited"), base.get(v, "count"), base.get(v, "n"), base.get(v, "ahead"), base.get(v, "v") } };
         const dirty = base.get(v, "dirty");
         if (dirty != .bool) return error.Malformed;
         return .{
@@ -408,6 +429,8 @@ const Args = struct {
             .n = try of.int(u32, 4),
             .dirty = dirty.bool,
             .ahead = try of.int(u32, 5),
+            // the ends before versions were told are the first
+            .v = if (of.at(6) == .null) 1 else try of.int(u32, 6),
         };
     }
 };
@@ -418,20 +441,30 @@ const Name = enum {
     move,
     flipSide,
     mirror,
-    setX,
-    setSpeed,
     setType,
+    setFields,
+    quantize,
+    twin,
+    fill,
     makeEvent,
     moveEdge,
-    setEvents,
     setValueAt,
     remove,
     copy,
     paste,
     clone,
     selectAll,
+    selectType,
+    eventsIn,
     addLine,
+    removeLine,
     reorder,
+    addEffect,
+    addVideo,
+    setVar,
+    clearVar,
+    putFile,
+    setStage,
     bpmFits,
     addBpm,
     moveBpm,
@@ -441,9 +474,12 @@ const Name = enum {
     baseBpm,
     snapshot,
     verify,
-    newId,
+    difficulty,
     readClip,
+    newId,
     outcome,
+    shaders,
+    uniforms,
 };
 
 fn writeIds(w: *Writer, doc: *const Doc, list: []const Id) Writer.Error!void {
@@ -502,16 +538,22 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
             var buf: [16]u8 = undefined;
             return std.json.Stringify.encodeJsonString(ids().next(&buf), .{}, w);
         },
-        .readClip => {
-            const clip = try edit.readClip(abi.arena(), try a.text(0)) orelse return w.writeAll("null");
-            return edit.writeClip(&clip, w);
+        .shaders => {
+            try w.writeByte('[');
+            for (edit.SHADERS, 0..) |shader, i| {
+                if (i > 0) try w.writeByte(',');
+                try quote(shader, w);
+            }
+            return w.writeByte(']');
         },
+        .uniforms => return writeUniforms(w, try edit.uniforms(abi.arena(), try a.text(0))),
         .outcome => {
             const o = editor.outcome(try a.have(0), try a.have(1));
             return switch (o.what) {
                 .live => w.writeAll("{\"do\":\"live\"}"),
                 .open => w.print("{{\"do\":\"open\",\"by\":\"{s}\"}}", .{@tagName(o.side)}),
                 .snap => w.print("{{\"do\":\"snap\",\"from\":\"{s}\"}}", .{@tagName(o.side)}),
+                .update => w.print("{{\"do\":\"update\",\"side\":\"{s}\"}}", .{@tagName(o.side)}),
                 .ask => w.print("{{\"do\":\"ask\",\"what\":\"{s}\"}}", .{
                     if (std.mem.eql(u8, (try a.have(0)).id, (try a.have(1)).id)) "version" else "project",
                 }),
@@ -527,7 +569,7 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
     defer made.deinit(gpa);
     const made_ids = ids();
     switch (name) {
-        .newId, .readClip, .outcome => unreachable,
+        .newId, .outcome, .shaders, .uniforms => unreachable,
         .placeNote => {
             const at = a.at(1);
             if (at != .object) return error.Malformed;
@@ -546,48 +588,52 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
         .move => try edit.move(doc, made_ids, try a.sel(0), try a.num(1), try a.optNum(2) orelse 0, try a.optId(3), &out),
         .flipSide => try edit.flipSide(doc, made_ids, try a.sel(0), &out),
         .mirror => try edit.mirror(doc, made_ids, try a.sel(0), &out),
-        .setX => try edit.setX(doc, made_ids, try a.sel(0), try a.num(1), &out),
-        .setSpeed => try edit.setSpeed(doc, made_ids, try a.sel(0), try a.num(1), &out),
         .setType => try edit.setType(doc, made_ids, try a.sel(0), try a.int(u8, 1), &out),
-        .makeEvent => try edit.makeEvent(doc, made_ids, try a.id(0), try a.named(editor.Track, 1), try a.num(2), try a.num(3), try a.optId(4), &out),
+        .setFields => try edit.setFields(doc, made_ids, try a.sel(0), try a.named(editor.Key, 1), a.at(2), &out),
+        .quantize => try edit.quantize(doc, made_ids, try a.sel(0), try a.num(1), &out),
+        .twin => try edit.twin(doc, made_ids, try a.sel(0), &made, &out),
+        .fill => try edit.fill(doc, made_ids, try a.id(0), try a.id(1), try a.num(2), try a.int(u8, 3), try a.num(4), &made, &out),
+        .makeEvent => try edit.makeEvent(doc, made_ids, try a.id(0), try a.named(editor.Track, 1), try a.int(u8, 2), try a.num(3), try a.num(4), try a.optId(5), &out),
         .moveEdge => try edit.moveEdge(doc, made_ids, try a.id(0), try a.named(edit.Edge, 1), try a.num(2), &out),
-        .setEvents => {
-            const k = try a.named(editor.Key, 1);
-            if (k != .from and k != .to and k != .ease) return error.Malformed;
-            try edit.setEvents(doc, made_ids, try a.sel(0), k, try a.num(2), &out);
-        },
         .setValueAt => {
-            const v = a.at(2);
-            if (v != .array or v.array.items.len != 5) return error.Malformed;
+            const v = a.at(3);
+            if (v != .array or v.array.items.len != editor.TRACKS.len) return error.Malformed;
             const of: Args = .{ .doc = doc, .list = v.array.items };
-            var values: [5]?f64 = undefined;
+            var values: [editor.TRACKS.len]?f64 = undefined;
             for (&values, 0..) |*value, i| value.* = try of.optNum(i);
-            try edit.setValueAt(doc, made_ids, try a.id(0), try a.num(1), values, &out);
+            try edit.setValueAt(doc, made_ids, try a.id(0), try a.num(1), try a.int(u8, 2), values, &out);
         },
         .remove => try edit.remove(doc, made_ids, try a.sel(0), &out),
         .copy => {
             const clip = try edit.copy(arena, doc, try a.sel(0));
-            try edit.writeClip(&clip, w);
+            try edit.writeClip(doc, &clip, w);
             try extra.writeByte('[');
             for (clip.items, 0..) |item, i| {
                 if (i > 0) try extra.writeByte(',');
-                try std.json.Stringify.encodeJsonString(doc.text(switch (item.v) {
-                    inline .note, .ev => |o| o.id,
-                    .line, .bpm => unreachable,
-                }), .{}, extra);
+                try quote(doc.text(editor.idOf(item.v)), extra);
             }
             return extra.writeByte(']');
         },
         .paste => {
-            const clip = try edit.readClip(arena, try a.text(0)) orelse return error.Malformed;
+            const clip = try edit.readClip(arena, doc, try a.text(0)) orelse return error.Malformed;
             try edit.paste(doc, made_ids, &clip, try a.num(1), try a.id(2), &made, &out);
         },
         .clone => try edit.clone(doc, made_ids, try a.sel(0), try a.num(1), &made, &out),
-        .selectAll => return writeIds(w, doc, try edit.selectAll(arena, doc, try a.id(0))),
-        .addLine => {
-            const id = try edit.addLine(doc, made_ids, &out);
-            try std.json.Stringify.encodeJsonString(doc.text(id), .{}, extra);
+        .readClip => {
+            const clip = try edit.readClip(arena, doc, try a.text(0)) orelse return w.writeAll("null");
+            return edit.writeClip(doc, &clip, w);
         },
+        .selectAll => return writeIds(w, doc, try edit.selectAll(arena, doc, try a.id(0))),
+        .selectType => return writeIds(w, doc, try edit.selectType(arena, doc, try a.id(0), try a.int(u8, 1))),
+        .eventsIn => return writeIds(w, doc, try edit.eventsIn(arena, try a.line(0), try a.num(1), try a.num(2))),
+        .addLine => try quote(doc.text(try edit.addLine(doc, made_ids, try a.optId(0), try a.num(1), &out)), extra),
+        .removeLine => try edit.removeLine(doc, made_ids, try a.id(0), &out),
+        .addEffect => try quote(doc.text(try edit.addEffect(doc, made_ids, try a.num(0), try a.num(1), try a.text(2), &out)), extra),
+        .addVideo => try quote(doc.text(try edit.addVideo(doc, made_ids, try a.num(0), try a.text(1), &out)), extra),
+        .setVar => try edit.setVar(doc, made_ids, try a.id(0), try a.text(1), try a.vec(2), try a.vec(3), try a.num(4), &out),
+        .clearVar => try edit.clearVar(doc, made_ids, try a.id(0), try a.text(1), &out),
+        .putFile => try edit.putFile(doc, made_ids, try a.text(0), try a.text(1), try a.num(2), try a.text(3), &out),
+        .setStage => try edit.setStage(doc, made_ids, try a.named(editor.Key, 0), a.at(1), &out),
         .reorder => {
             // as rest[index] in js: an index no list holds (negative, fractional) names no neighbour
             const x = try a.num(1);
@@ -606,9 +652,34 @@ fn dispatch(a: Args, name: Name, w: *Writer, extra: *Writer, diag: *base.Diagnos
         },
         .snapshot => return editor.writeOps(doc, try editor.snapshot(arena, doc), w),
         .verify => return writeIssues(w, doc, try editor.verify(arena, doc, try a.optNum(0), diag)),
+        .difficulty => {
+            var cache: editor.Cache = .init(gpa);
+            defer cache.deinit();
+            const chart = try editor.bake(arena, doc, &cache);
+            return base.writeNumber(w, try difficulty.of(arena, &chart));
+        },
     }
     try editor.writeOps(doc, out.items, w);
-    if (name == .paste or name == .clone) try writeIds(extra, doc, made.items);
+    if (name == .paste or name == .clone or name == .twin or name == .fill) try writeIds(extra, doc, made.items);
+}
+
+fn writeUniforms(w: *Writer, list: []const edit.Uniform) Writer.Error!void {
+    try w.writeByte('[');
+    for (list, 0..) |u, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try quote(u.name, w);
+        try w.writeAll(",\"default\":[");
+        for (u.default.v[0..u.default.n], 0..) |x, k| {
+            if (k > 0) try w.writeByte(',');
+            try base.writeNumber(w, x);
+        }
+        try w.writeByte(']');
+        if (u.min) |x| try w.print(",\"min\":{d}", .{x});
+        if (u.max) |x| try w.print(",\"max\":{d}", .{x});
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
 }
 
 // the bytes of the f64 at i of an input, which the call arena may not align
@@ -616,18 +687,41 @@ fn float(data: []const u8, i: usize) f64 {
     return @bitCast(std.mem.readInt(u64, data[i * 8 ..][0..8], .little));
 }
 
-/// a list of a mirror kept for the readings that take one: a line holding only events (in all five tracks) or
-/// only notes (each note's id is its index), or tempo marks
+/// a list of a mirror kept for the readings that take one: a line holding only the events of a track (in all its
+/// tracks) or only notes, each one's id its index, or tempo marks
 const Kept = union(enum) { line: editor.Line, marks: []editor.Mark };
 
-/// kind 0: n events as start, end, from, to, ease; 1: n notes as beat, hold, x; 2: n marks as tick, sec, bpm.
-/// f64 each -> a handle, 0 when memory ran out
+const EV = 12;
+
+/// kind 0: n events as start, end, from, to, ease, layer, left, right, x1, y1, x2, y2; 1: n notes as beat, hold, x;
+/// 2: n marks as tick, sec, bpm. f64 each -> a handle, 0 when memory ran out
 export fn coo_editor_keep(kind: u32, ptr: u32, n: u32) u32 {
-    const data = abi.input(ptr, n * 8 * @as(u32, if (kind == 0) 5 else 3));
+    const data = abi.input(ptr, n * 8 * @as(u32, if (kind == 0) EV else 3));
     const kept: Kept = switch (kind) {
         0 => events: {
             const evs = gpa.alloc(editor.Ev, n) catch return 0;
-            for (evs, 0..) |*e, i| e.* = .{ .id = .root, .start = float(data, i * 5), .end = float(data, i * 5 + 1), .from = float(data, i * 5 + 2), .to = float(data, i * 5 + 3), .ease = float(data, i * 5 + 4) };
+            for (evs, 0..) |*e, i| {
+                const f = struct {
+                    fn at(d: []const u8, k: usize, field: usize) f64 {
+                        return float(d, k * EV + field);
+                    }
+                }.at;
+                e.* = .{
+                    .id = @fromBackingInt(@intCast(i)),
+                    .start = f(data, i, 0),
+                    .end = f(data, i, 1),
+                    .from = f(data, i, 2),
+                    .to = f(data, i, 3),
+                    .ease = f(data, i, 4),
+                    .layer = @intFromFloat(f(data, i, 5)),
+                    .left = f(data, i, 6),
+                    .right = f(data, i, 7),
+                    .x1 = f(data, i, 8),
+                    .y1 = f(data, i, 9),
+                    .x2 = f(data, i, 10),
+                    .y2 = f(data, i, 11),
+                };
+            }
             break :events .{ .line = .{ .id = .root, .z = 0, .notes = .empty, .tracks = @splat(.fromOwnedSlice(evs)) } };
         },
         1 => notes: {
@@ -655,7 +749,7 @@ export fn coo_editor_keep(kind: u32, ptr: u32, n: u32) u32 {
 
 export fn coo_editor_keep_free(handle: u32) void {
     switch (abi.at(Kept, handle).*) {
-        // the five tracks share one list
+        // the tracks share one list
         .line => |line| {
             gpa.free(line.notes.items);
             gpa.free(line.tracks[0].items);
@@ -669,13 +763,38 @@ fn trackOf(track: u32) ?editor.Track {
     return std.enums.fromInt(editor.Track, track);
 }
 
-/// edit's valueAt on a line of events, NaN for no track
+/// edit's valueAt on a line of events, every layer summed, NaN for no track
 export fn coo_editor_value(line: u32, track: u32, tick: f64) f64 {
     return edit.valueAt(&abi.at(Kept, line).line, trackOf(track) orelse return std.math.nan(f64), tick);
 }
 
-export fn coo_editor_editable(line: u32, track: u32, tick: f64) u32 {
-    return @intFromBool(edit.editableAt(&abi.at(Kept, line).line, trackOf(track) orelse return 0, tick));
+/// a layer's value, NaN for no track
+export fn coo_editor_layer(line: u32, track: u32, layer: u32, tick: f64) f64 {
+    return edit.layerAt(&abi.at(Kept, line).line, trackOf(track) orelse return std.math.nan(f64), @intCast(layer), tick);
+}
+
+export fn coo_editor_editable(line: u32, track: u32, layer: u32, tick: f64) u32 {
+    return @intFromBool(edit.editableAt(&abi.at(Kept, line).line, trackOf(track) orelse return 0, @intCast(layer), tick));
+}
+
+/// the index of the event of a layer covering a tick plus 1, 0 for none
+export fn coo_editor_event_at(line: u32, track: u32, layer: u32, tick: f64) u32 {
+    const id = edit.eventAt(&abi.at(Kept, line).line, trackOf(track) orelse return 0, @intCast(layer), tick) orelse return 0;
+    return @backingInt(id) + 1;
+}
+
+/// on a line of notes, the index of the note nearest (tick, x) plus 1, 0 for none
+export fn coo_editor_pick(line: u32, tick: f64, x: f64, dt: f64, dx: f64) u32 {
+    const id = edit.pick(&abi.at(Kept, line).line, tick, x, dt, dx) orelse return 0;
+    return @backingInt(id) + 1;
+}
+
+export fn coo_editor_snap_x(x: f64, grid: f64) f64 {
+    return edit.snapX(x, grid);
+}
+
+export fn coo_editor_step(tick: f64, divisor: f64, dir: f64) f64 {
+    return edit.step(tick, divisor, dir);
 }
 
 /// on a line of notes, slot 0: the indices of the notes touching the box, as u32

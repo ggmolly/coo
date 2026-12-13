@@ -9,7 +9,12 @@ import { bytes, call, floats, json, memory, reset, slot, string, text, wasm } fr
 export const TPB = 10080;
 
 export type Id = string;
-/** 1 = tap, 2 = drag, 3 = hold, 4 = flick; `x` in line units, `speed` a multiplier */
+/**
+ * 1 = tap, 2 = drag, 3 = hold, 4 = flick; `x` in line units, `speed` a multiplier. the rest is how Phira draws it,
+ * absent for its default: never judged, alpha 0 to 1, size, seconds `visible` before its time, `yOffset` in RPE
+ * pixels, `tint` and `hitTint` as 0xRRGGBB (-1 none), `reach` the share of its line's width it judges over, a hit
+ * sound's file
+ */
 export type Note = {
   id: Id;
   type: 1 | 2 | 3 | 4;
@@ -18,17 +23,112 @@ export type Note = {
   x: number;
   above: boolean;
   speed: number;
+  fake?: boolean;
+  alpha?: number;
+  size?: number;
+  visible?: number;
+  yOffset?: number;
+  tint?: number;
+  hitTint?: number;
+  reach?: number;
+  sound?: Id;
 };
-/** `ease` is the RPE easing number (ease.ts) */
-export type Ev = { id: Id; start: number; end: number; from: number; to: number; ease: number };
-export const TRACKS = ["x", "y", "rotate", "alpha", "speed"] as const;
+/**
+ * `ease` is the RPE easing number (ease.ts), 0 a bezier of (x1, y1) and (x2, y2), cropped to `left` to `right`. a
+ * text event's values are strings. layers add up on the first five tracks
+ */
+export type Ev = {
+  id: Id;
+  start: number;
+  end: number;
+  from: number;
+  to: number;
+  ease: number;
+  layer?: number;
+  left?: number;
+  right?: number;
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
+};
+export const TRACKS = [
+  "x",
+  "y",
+  "rotate",
+  "alpha",
+  "speed",
+  "scaleX",
+  "scaleY",
+  "color",
+  "text",
+  "incline",
+  "paint",
+  "gif",
+] as const;
 export type Track = (typeof TRACKS)[number];
-/** a track's value when it has no event */
-export const BLANK: Record<Track, number> = { x: 0.5, y: 0.5, rotate: 0, alpha: 1, speed: 1 };
-export type Line = { id: Id; z: number; notes: Note[] } & Record<Track, Ev[]>;
+/** the tracks with layers, how many */
+export const LAYERED = TRACKS.slice(0, 5) as Track[];
+export const LAYERS = 5;
+/** a track's value when it has no event (color 0xRRGGBB, text "") */
+export const BLANK: Record<Track, number | string> = {
+  x: 0.5,
+  y: 0.5,
+  rotate: 0,
+  alpha: 1,
+  speed: 1,
+  scaleX: 1,
+  scaleY: 1,
+  color: 0xffffff,
+  text: "",
+  incline: 0,
+  paint: -1,
+  gif: 0,
+};
+/**
+ * a line's own fields, absent for their default: the line it moves with (turning with it when `turns`), a texture
+ * file, a UI element it stands for (pause, combo...), whether it hides the notes under it (`covers`, true), a name,
+ * the controls of Phira
+ */
+export type Head = {
+  id: Id;
+  z: number;
+  parent?: Id;
+  turns?: boolean;
+  texture?: Id;
+  ui?: Id;
+  covers?: boolean;
+  name?: Id;
+  controls?: Id;
+};
+export type Line = Head & { notes: Note[] } & Record<Track, Ev[]>;
 export type Child = "notes" | Track;
 export const CHILDREN: Child[] = ["notes", ...TRACKS];
 export type Bpm = { id: Id; beat: number; bpm: number };
+/** a shader (a preset's name or a file) over the screen, or only under the UI when not `global` */
+export type Effect = { id: Id; start: number; end: number; shader: Id; global?: boolean };
+/** a video file from a beat, `scale` 0 crops to the screen, 1 fits inside it, 2 stretches */
+export type Video = { id: Id; beat: number; file: Id; scale?: number };
+/** a value of an effect's uniform or of a video (alpha, dim) going from `from` to `to`: a number or a vec */
+export type Var = {
+  id: Id;
+  of: Id;
+  name: string;
+  start: number;
+  end: number;
+  from: number | number[];
+  to: number | number[];
+  ease?: number;
+  left?: number;
+  right?: number;
+};
+/** a file of the project, its id its name */
+export type File = { id: Id; hash: string; size: number; mime: string };
+/** how the chart is shown: the picture's dim, the aspect ratio forced or not, Phira's compatibility switches */
+export type Stage = { dim: number; aspect: number; forceAspect: boolean; uiFix: boolean; legacy: boolean; rpe: number };
+export const STAGE: Stage = { dim: 0.6, aspect: 16 / 9, forceAspect: false, uiFix: false, legacy: false, rpe: 170 };
+export const ROOTS = ["bpm", "lines", "effects", "videos", "vars", "files"] as const;
+export type Root = (typeof ROOTS)[number];
 export type Meta = {
   title: string;
   composer: string;
@@ -50,21 +150,25 @@ export const META: Meta = {
   difficulty: 0,
   bar: 4,
 };
-export type Project = {
-  v: 1;
+/** a mirror holds every list and the stage's keys, a project.json may lack those of version 2 */
+export type Project = Stage & {
+  v: 1 | 2;
   id: Id;
   meta: Meta;
   offset: number;
   bpm: Bpm[];
   lines: Line[];
+  effects: Effect[];
+  videos: Video[];
+  vars: Var[];
+  files: File[];
   blocks?: RawBlockArea[];
 };
 
-type List = "lines" | "bpm" | Child;
-/** a line in `put` carries only its own fields, its notes and events are put one by one */
-export type Head = Omit<Line, Child>;
+type List = Root | Child;
+type Obj = Head | Bpm | Note | Ev | Effect | Video | Var | File;
 export type Op =
-  | { op: "put"; list: List; in?: Id; v: Head | Bpm | Note | Ev }
+  | { op: "put"; list: List; in?: Id; v: Obj }
   | { op: "del"; id: Id }
   | { op: "set"; id: Id; k: string; v: unknown };
 
@@ -135,11 +239,14 @@ type Change =
   | ["s", List, number, number, Put | null]
   | ["m", Meta]
   | ["o", number]
-  | ["b", RawBlockArea[] | null];
-type Obj = Line | Bpm | Note | Ev;
+  | ["b", RawBlockArea[] | null]
+  | ["g", keyof Stage, number | boolean];
 
-const blankLine = (head: Head): Line =>
-  ({ ...head, notes: [], x: [], y: [], rotate: [], alpha: [], speed: [] }) as Line;
+const blankLine = (head: Head): Line => {
+  const line = { ...head } as Line;
+  for (const c of CHILDREN) line[c] = [] as never;
+  return line;
+};
 
 // whether two objects hold the same values, one level down
 function same(a: object, b: object): boolean {
@@ -168,18 +275,22 @@ function replay(doc: Project, log: string): Project {
     return (all[i] = owned(all[i]!));
   };
   const list = (name: List, at: number): Obj[] => {
-    if (name === "bpm") return (root.bpm = owned(root.bpm));
     if (name === "lines") return lines();
+    if ((ROOTS as readonly string[]).includes(name)) {
+      const r = name as Exclude<Root, "lines">;
+      return (root[r] = owned(root[r]) as never);
+    }
     const l = line(at);
-    return (l[name] = owned(l[name] as Obj[]) as never);
+    return (l[name as Child] = owned(l[name as Child] as Obj[]) as never);
   };
   // the objects taken out so far: a moved line keeps its notes and events, an unchanged object itself
-  const gone = new Map<Id, Obj>();
-  const item = (put: Put | null, old: Obj | undefined, id: Id): Obj => {
+  const gone = new Map<Id, Obj | Line>();
+  const item = (put: Put | null, old: Obj | Line | undefined, id: Id): Obj | Line => {
     if (put?.list === "lines") {
-      const head = put.v as Head;
-      if (!old) return fresh(blankLine(head));
-      return (old as Line).z === head.z ? old : fresh({ ...(old as Line), z: head.z });
+      const line = blankLine(put.v as Head);
+      if (!old) return fresh(line);
+      for (const c of CHILDREN) line[c] = (old as Line)[c] as never;
+      return same(line, old) ? old : fresh(line);
     }
     if (!put) return old ?? fresh(blankLine({ id, z: 0 }));
     return old && same(old, put.v) ? old : (put.v as Obj);
@@ -209,6 +320,9 @@ function replay(doc: Project, log: string): Project {
         if (change[1]) root.blocks = change[1];
         else delete root.blocks;
         break;
+      case "g":
+        Object.assign(root, { [change[1]]: change[2] });
+        break;
     }
   }
   // copies holding what they copied are the originals again: lists, then lines, then the root's own
@@ -225,7 +339,7 @@ function replay(doc: Project, log: string): Project {
     });
     root.lines = back(all);
   }
-  if (was.has(root.bpm)) root.bpm = back(root.bpm);
+  for (const r of ROOTS) if (r !== "lines" && was.has(root[r])) root[r] = back(root[r]) as never;
   if (root.meta !== doc.meta && same(root.meta, doc.meta) && sameAudio(root.meta, doc.meta)) root.meta = doc.meta;
   return same(root, doc) ? doc : root;
 }
@@ -236,9 +350,9 @@ const sameAudio = (a: Meta, b: Meta) =>
 /** padded so ids of one session sort in the order they were made */
 export const newId = (): Id => answer(undefined, "newId");
 
-const rank = (o: Obj) => ("z" in o ? o.z : "beat" in o ? o.beat : o.start);
-/** sorts a list in its derived order: lines by z, bpm and notes by beat, events by start, then id */
-export const sortSet = <T extends Line | Bpm | Note | Ev>(items: T[]): T[] =>
+const rank = (o: Obj) => ("z" in o ? o.z : "beat" in o ? o.beat : "start" in o ? o.start : 0);
+/** sorts a list in its derived order: lines by z, bpm, notes and videos by beat, events by start, then id */
+export const sortSet = <T extends Obj>(items: T[]): T[] =>
   items.sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 export const head = (line: Head): Head => {
@@ -318,17 +432,19 @@ function floatsOf(i: number): Float64Array {
 const lists = new WeakMap<object, number>();
 const unkept = new FinalizationRegistry<number>((handle) => wasm.coo_editor_keep_free!(handle));
 const FIELDS = [
-  ["start", "end", "from", "to", "ease"],
+  ["start", "end", "from", "to", "ease", "layer", "left", "right", "x1", "y1", "x2", "y2"],
   ["beat", "hold", "x"],
   ["tick", "sec", "bpm"],
 ] as const;
+// the fields an object leaves out when they hold their default
+const DEFAULT: Record<string, number> = { layer: 0, left: 0, right: 1, x1: 0, y1: 0, x2: 1, y2: 1 };
 
 /** kind 0: events, 1: notes, 2: marks */
 function kept(list: Ev[] | Note[] | Mark[], kind: 0 | 1 | 2): number {
   let handle = lists.get(list);
   if (handle === undefined) {
     reset();
-    const values = (list as Record<string, number>[]).flatMap((o) => FIELDS[kind].map((k) => o[k]!));
+    const values = (list as Record<string, number>[]).flatMap((o) => FIELDS[kind].map((k) => o[k] ?? DEFAULT[k]!));
     handle = wasm.coo_editor_keep!(kind, numbers(values), list.length);
     if (!handle) throw new Error("out of memory");
     lists.set(list, handle);
@@ -345,8 +461,13 @@ function trackIndex(track: Track): number {
 
 // gestures
 
-/** a hold lasts at least one official tick (1/32 beat), a new one a quarter beat */
+/** a hold lasts at least one official tick (1/32 beat), a new one half a beat */
 export const HOLD_MIN = TPB / 32;
+export const HOLD = TPB / 2;
+/** the beat divisions of the grid, the x grids in line units, the easings charts use most in that order */
+export const DIVISORS = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
+export const X_GRIDS = [1, 0.5, 0.25, 1.8, 0.9, 0.45];
+export const QUICK_EASES = [1, 4, 6, 2, 5, 9, 3, 7];
 
 /** a note or event with the id of its line */
 export type Item = { list: Child; line: Id; v: Note | Ev };
@@ -372,8 +493,8 @@ function made(doc: Project, name: string, ...args: unknown[]): Made {
 }
 
 /** the clip in pasted text, none when the text is anything else */
-export function readClip(text: string): Clip | undefined {
-  const clip = answer<Clip | null>(undefined, "readClip", text);
+export function readClip(doc: Project, text: string): Clip | undefined {
+  const clip = answer<Clip | null>(doc, "readClip", text);
   // the ids are new ones once placed
   return clip ? { ...clip, items: clip.items.map((i) => ({ ...i, v: { ...i.v, id: "" } })) } : undefined;
 }
@@ -390,10 +511,42 @@ export const spot = (n: Note): string => `${n.beat}/${n.above}`;
 export const sameSpot = (a: Note, b: Note): boolean =>
   a.beat === b.beat && a.above === b.above && Math.abs(a.x - b.x) < 1e-3;
 
-/** the value of a track of a line at a tick, as bake makes it (before the first event, its `from`) */
+/** the value of a track of a line at a tick, its layers added, as bake makes it (before the first event, its `from`) */
 export function valueAt(line: Line, track: Track, tick: number): number {
   return wasm.coo_editor_value!(kept(line[track], 0), trackIndex(track), tick);
 }
+
+/** one layer's value */
+export function layerAt(line: Line, track: Track, layer: number, tick: number): number {
+  return wasm.coo_editor_layer!(kept(line[track], 0), trackIndex(track), layer, tick);
+}
+
+/** a text track's value at a tick: the event's `from` where one is, else the last one's `to` */
+export function textAt(line: Line, tick: number): string {
+  let said: unknown = BLANK.text;
+  for (const e of line.text) {
+    if (e.start > tick) break;
+    said = tick < e.end ? e.from : e.to;
+  }
+  return said as string;
+}
+
+/** the event of a layer of a track covering a tick, the latest starting when several do */
+export function eventAt(line: Line, track: Track, layer: number, tick: number): Ev | undefined {
+  const i = wasm.coo_editor_event_at!(kept(line[track], 0), trackIndex(track), layer, tick);
+  return i ? line[track][i - 1] : undefined;
+}
+
+/** the note nearest (tick, x) within dt ticks and dx across, a hold over its length */
+export function pick(line: Line, tick: number, x: number, dt: number, dx: number): Note | undefined {
+  const i = wasm.coo_editor_pick!(kept(line.notes, 1), tick, x, dt, dx);
+  return i ? line.notes[i - 1] : undefined;
+}
+
+/** the nearest x on a grid of `grid` line units */
+export const snapX = (x: number, grid: number): number => wasm.coo_editor_snap_x!(x, grid);
+/** the next tick on a 1/divisor beat grid in a direction (1 or -1) */
+export const step = (tick: number, divisor: number, dir: number): number => wasm.coo_editor_step!(tick, divisor, dir);
 
 /** a note of speed 1; one already on its spot is deleted, a hold lasts `hold` (at least HOLD_MIN) */
 export function placeNote(
@@ -416,46 +569,52 @@ export function move(doc: Project, ids: Iterable<Id>, dTick: number, dx = 0, to?
 
 export const flipSide = (doc: Project, ids: Iterable<Id>): Op[] => gesture(doc, "flipSide", [...ids]);
 export const mirror = (doc: Project, ids: Iterable<Id>): Op[] => gesture(doc, "mirror", [...ids]);
-export const setX = (doc: Project, ids: Iterable<Id>, x: number): Op[] => gesture(doc, "setX", [...ids], x);
-export const setSpeed = (doc: Project, ids: Iterable<Id>, speed: number): Op[] =>
-  gesture(doc, "setSpeed", [...ids], speed);
+/** one field of every object of the selection that has it, those refusing the value left out */
+export const setFields = (doc: Project, ids: Iterable<Id>, k: string, v: unknown): Op[] =>
+  gesture(doc, "setFields", [...ids], k, v);
+/** the selection's times on a 1/divisor beat grid */
+export const quantize = (doc: Project, ids: Iterable<Id>, divisor: number): Op[] =>
+  gesture(doc, "quantize", [...ids], divisor);
+/** a copy of each note mirrored across the line's middle, at its own beat */
+export const twin = (doc: Project, ids: Iterable<Id>): Made => made(doc, "twin", [...ids]);
+/** notes of a type every 1/divisor beat between two notes, x following an easing */
+export const fill = (doc: Project, a: Id, b: Id, divisor: number, type: Note["type"], ease: number): Made =>
+  made(doc, "fill", a, b, divisor, type, ease);
 /** a hold needs a length, the others none (it would still move their bake) */
 export const setType = (doc: Project, ids: Iterable<Id>, type: Note["type"]): Op[] =>
   gesture(doc, "setType", [...ids], type);
 
-/** a flat linear event holding the track's value at its start */
+/** a flat linear event of a layer holding its value at its start */
 export const makeEvent = (
   doc: Project,
   lineId: Id,
   track: Track,
+  layer: number,
   start: number,
   end: number,
   id?: Id,
-): Op[] => gesture(doc, "makeEvent", lineId, track, start, end, id);
+): Op[] => gesture(doc, "makeEvent", lineId, track, layer, start, end, id);
 
 /** one edge of an event, stopping at the other */
 export const moveEdge = (doc: Project, id: Id, edge: "start" | "end", tick: number): Op[] =>
   gesture(doc, "moveEdge", id, edge, tick);
 
-export const setEvents = (
-  doc: Project,
-  ids: Iterable<Id>,
-  k: "from" | "to" | "ease",
-  v: number,
-): Op[] => gesture(doc, "setEvents", [...ids], k, v);
+/** a layer's value can be set at a tick unless the tick is inside one of its events */
+export const editableAt = (line: Line, track: Track, layer: number, tick: number): boolean =>
+  wasm.coo_editor_editable!(kept(line[track], 0), trackIndex(track), layer, tick) === 1;
 
-/** a track's value can be set at a tick unless the tick is inside an event */
-export const editableAt = (line: Line, track: Track, tick: number): boolean =>
-  wasm.coo_editor_editable!(kept(line[track], 0), trackIndex(track), tick) === 1;
-
-/** a line dragged on the stage at the playhead, a value per track: events ending or starting there follow, else a jump */
+/**
+ * a line dragged on the stage at the playhead, a value per track of a layer: events ending or starting there follow,
+ * else a jump
+ */
 export function setValueAt(
   doc: Project,
   lineId: Id,
   tick: number,
+  layer: number,
   values: Partial<Record<Track, number>>,
 ): Op[] {
-  return gesture(doc, "setValueAt", lineId, tick, TRACKS.map((t) => values[t]));
+  return gesture(doc, "setValueAt", lineId, tick, layer, TRACKS.map((t) => values[t]));
 }
 
 export const remove = (doc: Project, ids: Iterable<Id>): Op[] => gesture(doc, "remove", [...ids]);
@@ -481,6 +640,11 @@ export function clone(doc: Project, ids: Iterable<Id>, step: number): Made {
 }
 
 export const selectAll = (doc: Project, lineId: Id): Id[] => answer(doc, "selectAll", lineId);
+export const selectType = (doc: Project, lineId: Id, type: Note["type"]): Id[] =>
+  answer(doc, "selectType", lineId, type);
+/** the events of a line's tracks touching ticks t0 to t1 */
+export const eventsIn = (doc: Project, lineId: Id, t0: number, t1: number): Id[] =>
+  answer(doc, "eventsIn", lineId, t0, t1);
 
 /** the notes touching a box, its ranges in order */
 export const notesIn = (line: Line, t0: number, t1: number, x0: number, x1: number): Id[] => {
@@ -492,12 +656,33 @@ export const notesIn = (line: Line, t0: number, t1: number, x0: number, x1: numb
   return Array.from({ length: found.byteLength / 4 }, (_, i) => line.notes[indices.getUint32(i * 4, true)]!.id);
 };
 
-export function addLine(doc: Project): { ops: Op[]; id: Id } {
-  const [ops, id] = calls(doc, "addLine");
+function one(doc: Project, name: string, ...args: unknown[]): { ops: Op[]; id: Id } {
+  const [ops, id] = calls(doc, name, ...args);
   return { ops: JSON.parse(ops) as Op[], id: JSON.parse(id) as Id };
 }
 
-export const removeLine = (id: Id): Op[] => [{ op: "del", id }];
+/** a line after the last; one `like` another starts where that one is at `tick`, with its parent and looks */
+export const addLine = (doc: Project, like?: Id, tick = 0) => one(doc, "addLine", like, tick);
+/** a line and what it holds, the lines following it following its parent */
+export const removeLine = (doc: Project, id: Id): Op[] => gesture(doc, "removeLine", id);
+export const addEffect = (doc: Project, start: number, end: number, shader: string) =>
+  one(doc, "addEffect", start, end, shader);
+export const addVideo = (doc: Project, beat: number, file: Id) => one(doc, "addVideo", beat, file);
+/** a uniform of an effect (or a video's alpha, dim) going from `from` to `to` over its time */
+export const setVar = (doc: Project, of: Id, name: string, from: number[], to: number[], ease: number): Op[] =>
+  gesture(doc, "setVar", of, name, from, to, ease);
+export const clearVar = (doc: Project, of: Id, name: string): Op[] => gesture(doc, "clearVar", of, name);
+/** a file of the project, put again when its content changes */
+export const putFile = (doc: Project, name: string, hash: string, size: number, mime: string): Op[] =>
+  gesture(doc, "putFile", name, hash, size, mime);
+export const setStage = <K extends keyof Stage>(doc: Project, k: K, v: Stage[K]): Op[] =>
+  gesture(doc, "setStage", k, v);
+
+/** the presets of the shaders */
+export const shaders = (): string[] => answer(undefined, "shaders");
+export type Uniform = { name: string; default: number[]; min?: number; max?: number };
+/** a preset's uniforms, or those a shader file's text declares */
+export const uniforms = (shader: string): Uniform[] => answer(undefined, "uniforms", shader);
 
 /** moves a line to `index` among the others, with a z between its new neighbours */
 export function reorder(doc: Project, id: Id, index: number): Op[] {
@@ -672,6 +857,9 @@ type Kind =
   | "badBpm"
   | "sameBeatBpm"
   | "tooManyLines"
+  | "missingFile"
+  | "unknownShader"
+  | "parentLoop"
   | "noTitle"
   | "noComposer"
   | "noCharter"
@@ -682,6 +870,35 @@ export type Issue = { kind: Kind; line?: Id; ids: Id[]; tick?: number };
 
 export function verify(doc: Project, songSeconds?: number): Issue[] {
   return answer(doc, "verify", songSeconds);
+}
+
+/** how hard the project plays on the scale of the game's constants (0 to 20), as difficultyOf rates a .phc */
+export const difficulty = (doc: Project): number => answer(doc, "difficulty");
+
+/** the project as a .pez holds it, its song and picture named so */
+export function exportPez(doc: Project, song: string, picture: string): { chart: string; info: string; extra?: string } {
+  reset();
+  call("coo_editor_pez", docOf(doc).doc, ...text(song), ...text(picture));
+  const extra = string(2);
+  return { chart: string(0), info: string(1), extra: extra || undefined };
+}
+
+/** a project of a .pez's chart.json, its info.yml's keys and its extra.json */
+export function openPez(chart: string, info: object, extra?: string): Project {
+  reset();
+  const ref = own(wasm.coo_editor_open_pez!(...text(chart), ...text(exact(info)), ...(extra ? text(extra) : [0, 0])));
+  return bind(ref, JSON.parse(string(1)) as Project);
+}
+
+/** the full mirror of a project.json, every list and the stage in it */
+export function mirrorOf(doc: Project): Project {
+  reset();
+  const ref = docOf(doc);
+  if (!ref.raw) return doc;
+  call("coo_editor_mirror", ref.doc);
+  const full = JSON.parse(string(0)) as Project;
+  const copy = own(wasm.coo_editor_copy!(ref.doc));
+  return bind(copy, full);
 }
 
 /** a project from a .phc or an official chart's json, at the BPM of its line with the most notes */
@@ -705,7 +922,12 @@ export interface Have {
   n: number;
   dirty: boolean;
   ahead: number;
+  /** the version of the project's format the side speaks (VERSION), absent for the first */
+  v?: number;
 }
+
+/** the version of the project's format both ends must speak to pair */
+export const VERSION = 2;
 
 // the song is at `at` seconds when the game's clock says `time` ms
 export interface Transport {
@@ -731,7 +953,8 @@ export type Outcome =
   | { do: "live" }
   | { do: "open"; by: Side }
   | { do: "ask"; what: "project" | "version" }
-  | { do: "snap"; from: Side };
+  | { do: "snap"; from: Side }
+  | { do: "update"; side: Side };
 
 export function outcome(game: Have, window: Have): Outcome {
   return answer(undefined, "outcome", game, window);

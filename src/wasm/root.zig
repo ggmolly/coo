@@ -10,6 +10,7 @@ comptime {
     _ = @import("judge.zig");
     _ = @import("fan.zig");
     _ = @import("chart.zig");
+    _ = @import("difficulty.zig");
     _ = @import("ease.zig");
     _ = @import("editor.zig");
 }

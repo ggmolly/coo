@@ -17,6 +17,7 @@ const PACKAGES = [_]Package{
     .{ .name = "judge", .root = "src/judge/root.zig", .imports = &.{ "base", "phc", "replay", "rules" } },
     .{ .name = "fan", .root = "src/fan/root.zig", .imports = &.{ "base", "ease", "phc" } },
     .{ .name = "chart", .root = "src/chart/root.zig", .imports = &.{"base"} },
+    .{ .name = "difficulty", .root = "src/difficulty.zig", .imports = &.{ "phc", "chart" }, .fixtures = false },
     .{ .name = "editor", .root = "src/editor/root.zig", .imports = &.{ "base", "ease", "phc" } },
 };
 const CORE = names: {

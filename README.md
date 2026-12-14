@@ -62,7 +62,11 @@ faster and lighter on every row, often by an order of magnitude or more.
 before the rewrite: charts, replays, the 9815 Phira charts of `bench/pez` and a real editor project. Times are the
 best of 5 runs, memory is the peak of bytes held at once (the old code's heap usage for Lua and TS).
 
-[bench/game.md](bench/game.md) measures the Lua bindings in the game itself: JSON and loading an editor project.
+In the game itself, on a Xiaomi tablet running Phigros 4.1.0.1, the Lua bindings beat the Lua they replaced: JSON,
+loading a 2.2 MB editor project and the editor mod's hot reload. A 21 KB decode also holds 41 KB of Lua memory, down
+from 376 KB.
+
+<img src="bench/game.svg" alt="Time of JSON and editor project loading in the game, coo against the Lua it replaced" width="100%">
 
 ## Layout
 

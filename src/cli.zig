@@ -5,8 +5,8 @@ const Dir = std.Io.Dir;
 const phc = @import("phc");
 
 const USAGE =
-    \\usage: coo phc decode <in.phc> <out.json>   the chart's json, its extras in <out>.extras.json
-    \\       coo phc encode <in.json> <out.phc>   with the extras of <in>.extras.json when it exists
+    \\usage: coo phc decode <in.phc> <out.json>   the chart's json, its extras in <out without .json>.extras.json
+    \\       coo phc encode <in.json> <out.phc>   with the extras of <in without .json>.extras.json when it exists
     \\       coo phc build <raw dir> <encoded dir>   every <raw>/<id>/<LEVEL>.json to <encoded>/<id>/<LEVEL>.phc
     \\
 ;
@@ -36,7 +36,13 @@ const Cli = struct {
         var text: std.Io.Writer.Allocating = .init(cli.arena);
         try phc.writeJson(&chart, &text.writer);
         try cli.write(out, text.written());
-        if (chart.extras) |extras| try cli.write(try cli.sibling(out), extras);
+        const extras_path = try cli.sibling(out);
+        if (chart.extras) |extras| return cli.write(extras_path, extras);
+        // a stale sibling would be embedded again on encode
+        Dir.cwd().deleteFile(cli.io, extras_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
     }
 
     // the chart of a json file with its extras, as it is encoded

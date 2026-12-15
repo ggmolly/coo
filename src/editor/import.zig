@@ -10,7 +10,6 @@ const Doc = doc_zig.Doc;
 const Ids = doc_zig.Ids;
 const Track = doc_zig.Track;
 const round = @import("time.zig").round;
-const js = @import("js.zig");
 
 const Seg = struct { s: f64, e: f64, a: f64, b: f64 };
 
@@ -77,7 +76,7 @@ const Events = struct {
                 if (!self.made and a != lead.?) try self.push(s, s, lead.?, a);
                 try self.push(s, e, a, b);
             }
-            end = js.max(s, e);
+            end = base.num.jsMax(s, e);
         }
     }
 };

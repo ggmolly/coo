@@ -54,7 +54,7 @@ fn hitsOf(gpa: Allocator, c: *const phc.Chart, rate: f64, hits: *std.ArrayList(H
         for ([_][]const phc.Note{ l.above, l.below }) |notes| for (notes) |n| {
             const sec = @as(f64, @floatFromInt(n.time)) * 1.875 / bpm;
             // engine placeholders are no notes
-            if (sec < 0 or sec > 3600) continue;
+            if (!(sec >= 0 and sec <= 3600)) continue;
             const pose = chart.pose(&line, sec * bpm / 1.875);
             const reach = @as(f64, n.pos) * NOTE_UNIT;
             try hits.append(gpa, .{ .t = sec / rate, .type = n.type, .x = pose.x + @cos(pose.rotate) * reach, .y = pose.y * ASPECT + @sin(pose.rotate) * reach });
@@ -73,7 +73,7 @@ pub fn of(gpa: Allocator, c: *const phc.Chart) Allocator.Error!f64 {
 
 /// what a play with these modifiers is worth over one without: the chart's difficulty at their speed and with their
 /// lanes over its own, times the score's percent of those changing no note (Easy, Hard Rock, Hidden, Flashlight)
-pub fn factor(gpa: Allocator, c: *phc.Chart, mods: u32, seed: u32, mirror: bool) Allocator.Error!f64 {
+pub fn factor(gpa: Allocator, c: *const phc.Chart, mods: u32, seed: u32, mirror: bool) Allocator.Error!f64 {
     var f: f64 = 1;
     for (rules.LIST) |m| {
         if (mods & m.bit & (rules.EZ | rules.HR | rules.HD | rules.FL) != 0) f *= @as(f64, @floatFromInt(m.percent)) / 100;
@@ -81,8 +81,11 @@ pub fn factor(gpa: Allocator, c: *phc.Chart, mods: u32, seed: u32, mirror: bool)
     if (mods & (rules.HT | rules.NC | rules.RD) == 0) return f;
     const plain = try rated(gpa, c, 1);
     if (plain <= 0) return f;
-    rules.modChart(c, mods, seed, mirror);
-    return f * @max(0, try rated(gpa, c, rules.rate(mods))) / plain;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var modded = try phc.clone(arena.allocator(), c);
+    rules.modChart(&modded, mods, seed, mirror);
+    return f * @max(0, try rated(gpa, &modded, rules.rate(mods))) / plain;
 }
 
 // the fitted scale, uncapped so a ratio of two keeps its meaning past the official range

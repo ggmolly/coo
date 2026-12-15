@@ -38,8 +38,9 @@ fn putVarint(gpa: Allocator, out: *std.ArrayList(u8), at: usize, length: usize) 
 // longer. with a window of its own the decompressor fills it, and `stream` only copies out of it up to our limit
 fn inflated(arena: Allocator, data: []const u8, from: usize, diag: *phc.Diagnostic) phc.Error![]const u8 {
     var at = from;
-    const size: u32 = @truncate(varint(data, &at));
-    if (size > phc.MAX_TAIL) return diag.refuse(BROKEN);
+    const said = varint(data, &at);
+    if (said > phc.MAX_TAIL) return diag.refuse(BROKEN);
+    const size: u32 = @intCast(said);
     var in: std.Io.Reader = .fixed(data[at..]);
     var inflate: flate.Decompress = .init(&in, .raw, try arena.alloc(u8, flate.max_window_len));
     var text: Writer.Allocating = .init(arena);

@@ -46,6 +46,20 @@ pub fn min(a: f64, b: f64) f64 {
     return if (b < a) b else a;
 }
 
+/// js Math.max: NaN wins, 0 is above -0
+pub fn jsMax(a: f64, b: f64) f64 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.nan(f64);
+    if (a == b) return if (std.math.signbit(a)) b else a;
+    return @max(a, b);
+}
+
+/// js Math.min: NaN wins, -0 is below 0
+pub fn jsMin(a: f64, b: f64) f64 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.nan(f64);
+    if (a == b) return if (std.math.signbit(a)) a else b;
+    return @min(a, b);
+}
+
 /// @floor(x + 0.5): js Math.round and lua floor(x + 0.5)
 pub fn round(x: f64) f64 {
     return @floor(x + 0.5);
@@ -67,13 +81,13 @@ pub fn imod(a: i64, b: i64) ?i64 {
 
 /// lua % on floats: C fmod, then + b when the signs differ
 pub fn fmod(a: f64, b: f64) f64 {
-    var m = cfmod(a, b);
+    var m = rem(a, b);
     if (if (m > 0) b < 0 else m < 0 and b > 0) m += b;
     return m;
 }
 
-// @rem is exact as C's fmod is, but leaves these cases undefined
-fn cfmod(a: f64, b: f64) f64 {
+/// C fmod, which is js %. @rem is as exact but leaves these cases undefined
+pub fn rem(a: f64, b: f64) f64 {
     if (std.math.isNan(a) or std.math.isNan(b) or std.math.isInf(a) or b == 0) return std.math.nan(f64);
     if (std.math.isInf(b)) return a;
     return @rem(a, b);

@@ -9,7 +9,6 @@ const Value = base.Value;
 const num = base.num;
 const easing = @import("ease");
 const fan = @import("fan");
-const js = @import("js.zig");
 const doc_zig = @import("doc.zig");
 const Doc = doc_zig.Doc;
 const Id = doc_zig.Id;
@@ -536,7 +535,7 @@ fn born(doc: *Doc, line: u32, track: Track, layer: u8, start: f64, end: f64, id:
 pub fn makeEvent(doc: *Doc, ids: *Ids, line: Id, track: Track, layer: u8, start: f64, end: f64, id: ?Id, out: *std.ArrayList(Op)) Error!void {
     const made = id orelse try newId(doc, ids);
     const at = doc.lineAt(line) orelse return error.Refused;
-    try born(doc, at, track, layer, js.min(start, end), js.max(start, end), made, null, out);
+    try born(doc, at, track, layer, num.jsMin(start, end), num.jsMax(start, end), made, null, out);
 }
 
 /// one edge of an event, stopping at the other
@@ -546,8 +545,8 @@ pub fn moveEdge(doc: *Doc, ids: *Ids, id: Id, edge: Edge, tick: f64, out: *std.A
     if (!doc_zig.isTrack(at.list)) return;
     const e = doc.itemAt(at).ev;
     switch (edge) {
-        .start => try set(doc, out, e.id, .start, e.start, js.min(tick, e.end)),
-        .end => try set(doc, out, e.id, .end, e.end, js.max(tick, e.start)),
+        .start => try set(doc, out, e.id, .start, e.start, num.jsMin(tick, e.end)),
+        .end => try set(doc, out, e.id, .end, e.end, num.jsMax(tick, e.start)),
     }
 }
 
@@ -663,9 +662,9 @@ pub fn paste(doc: *Doc, ids: *Ids, clip: *const Clip, tick: f64, line: Id, made:
 pub fn clone(doc: *Doc, ids: *Ids, sel: []const Id, gap: f64, made: *std.ArrayList(Id), out: *std.ArrayList(Op)) Error!void {
     var scratch: std.heap.ArenaAllocator = .init(doc.gpa);
     defer scratch.deinit();
-    const clip = try clipOf(scratch.allocator(), doc, sel, js.min);
+    const clip = try clipOf(scratch.allocator(), doc, sel, num.jsMin);
     var last = -std.math.inf(f64);
-    for (clip.items) |i| last = js.max(last, endOf(i.v));
+    for (clip.items) |i| last = num.jsMax(last, endOf(i.v));
     try place(doc, ids, &clip, last - clip.origin + gap, null, made, out);
 }
 
@@ -752,7 +751,7 @@ fn skip(self: u32, i: usize) usize {
 /// an effect from start to end of a preset or a shader file, returns its id
 pub fn addEffect(doc: *Doc, ids: *Ids, start: f64, end: f64, shader: []const u8, out: *std.ArrayList(Op)) Error!Id {
     const id = try newId(doc, ids);
-    const e: doc_zig.Effect = .{ .id = id, .start = js.min(start, end), .end = js.max(start, end), .shader = try doc.intern(shader) };
+    const e: doc_zig.Effect = .{ .id = id, .start = num.jsMin(start, end), .end = num.jsMax(start, end), .shader = try doc.intern(shader) };
     try out.append(doc.gpa, .{ .put = .{ .list = .effects, .in = null, .v = .{ .effect = e } } });
     return id;
 }

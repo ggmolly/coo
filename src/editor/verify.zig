@@ -11,7 +11,6 @@ const TPB = doc_zig.TPB;
 const time = @import("time.zig");
 const bake = @import("bake.zig");
 const edit = @import("edit.zig");
-const js = @import("js.zig");
 
 pub const Kind = enum {
     shortHold,
@@ -65,7 +64,7 @@ const Verifier = struct {
         var tick = std.math.inf(f64);
         const ids = try self.arena.alloc(Id, self.hits.items.len);
         for (self.hits.items, ids) |hit, *id| {
-            tick = js.min(tick, hit.start);
+            tick = base.num.jsMin(tick, hit.start);
             id.* = hit.id;
         }
         try self.push(kind, ids, tick, line);

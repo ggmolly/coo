@@ -61,26 +61,9 @@ pub const Result = struct {
     hits: []const Hit,
 };
 
-/// js's Math.max: NaN wins, +0 over -0
-pub fn jsMax(a: f64, b: f64) f64 {
-    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.nan(f64);
-    if (a == b) return if (std.math.signbit(a)) b else a;
-    return if (a > b) a else b;
-}
-
-/// js's Math.min: NaN wins, -0 over +0
-pub fn jsMin(a: f64, b: f64) f64 {
-    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.nan(f64);
-    if (a == b) return if (std.math.signbit(a)) a else b;
-    return if (a < b) a else b;
-}
-
-// js's % on numbers: C's fmod
-fn jsRem(a: f64, b: f64) f64 {
-    if (!std.math.isFinite(a) or std.math.isNan(b) or b == 0) return std.math.nan(f64);
-    if (std.math.isInf(b)) return a;
-    return @rem(a, b);
-}
+const jsMax = base.num.jsMax;
+const jsMin = base.num.jsMin;
+const jsRem = base.num.rem;
 
 // the game's ChartNote, with its control's state. its times and positions are f32 roundings, kept exactly
 const Note = struct {

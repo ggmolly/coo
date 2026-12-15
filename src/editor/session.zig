@@ -176,9 +176,9 @@ pub const Session = struct {
     pub fn commit(self: *Session, ops: ?[]const Op) Error!void {
         if (ops) |given| try self.preview(given) else self.begin();
         if (!self.active) return;
+        try self.undone.ensureUnusedCapacity(self.gpa, 1);
         self.active = false;
         if (self.held.len == 0) return;
-        try self.undone.ensureUnusedCapacity(self.gpa, 1);
         // the step's arena is the one of the inverse's values
         var step_arena = self.back_values;
         const back = step_arena.allocator().dupe(Op, self.back.items) catch |err| {

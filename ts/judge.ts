@@ -101,18 +101,23 @@ export function createJudge(
   );
   if (!handle) throw new Error(string(0));
   let result: Result | undefined;
+  const live = () => {
+    if (!handle) throw new Error("judge freed");
+    return handle;
+  };
   return {
     get result() {
+      const h = live();
       if (!result) {
         reset();
-        call("coo_judge_result", handle);
+        call("coo_judge_result", h);
         result = resultOf(0);
       }
       return result;
     },
     feed(chunk) {
       reset();
-      call("coo_judge_feed", handle, ...bytes(chunk));
+      call("coo_judge_feed", live(), ...bytes(chunk));
       result = undefined;
       return framesOf(1, 2);
     },

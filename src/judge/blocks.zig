@@ -150,7 +150,7 @@ fn ease(kind: f64, progress: f64) f64 {
     if (i < 0) return row[0];
     const k: usize = @trunc(i);
     const v = row[k] + (x - i) * (row[k + 1] - row[k]);
-    return if (v < 0) 0 else judge.jsMin(v, 1);
+    return if (v < 0) 0 else base.num.jsMin(v, 1);
 }
 
 fn current(events: anytype, t: f64) isize {
@@ -281,7 +281,7 @@ pub fn blocking(areas: []const Block, t: f64, drawn: f64, x: f64, y: f64, W: f64
             if (b.isSubtract) subtract += 1 else normal = true;
         }
         const sign: f64 = if (b.isSubtract) 1 else -1;
-        if (lx <= judge.jsMax(0.5 + (sign * inset) / p.w, 0) and ly <= judge.jsMax(0.5 + (sign * inset) / p.h, 0)) {
+        if (lx <= base.num.jsMax(0.5 + (sign * inset) / p.w, 0) and ly <= base.num.jsMax(0.5 + (sign * inset) / p.h, 0)) {
             if (b.isSubtract) subtractInset += 1 else normalInset = true;
         }
     }

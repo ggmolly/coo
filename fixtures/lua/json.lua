@@ -1,5 +1,6 @@
--- phigrospp.json: encode writes the bytes of the lua encoder it replaced, decode reads them back (lists keeping their
--- mark, null as nil, integers as integers), a cut text raises the lua decoder's messages, and editor.doc takes an id
+-- phigrospp.json: encode writes the bytes of the lua encoder it replaced but refuses nan and infinities, decode reads
+-- them back (lists keeping their mark, null as nil, integers as integers), a cut text raises the lua decoder's
+-- messages, and editor.doc takes an id
 local json, E = phigrospp.json, phigrospp.editor
 local LIST = getmetatable(json.list())
 
@@ -29,7 +30,7 @@ local function encode(value)
 end
 
 local values = { "", 'a "quote", a \\ and a /', "\0\1\31\127 é 🎵", 0, -7, math.maxinteger, math.mininteger, 0.1,
-  1 / 3, -0.0, 3.0, 1e15, 1e100, 123456789012.5, 2 ^ 53, 5e-324, math.huge, -math.huge, 0 / 0, true, false,
+  1 / 3, -0.0, 3.0, 1e15, 1e100, 123456789012.5, 2 ^ 53, 5e-324, true, false,
   {}, json.list(), { 1, "2", { 3, json.list() } }, { a = 1, b = { c = json.list({}), d = "x" } }, { 1, nil, 3 },
   { [2] = "two", [true] = false, [1.5] = 0 }, setmetatable({ 5 }, LIST) }
 local floats = #values + 1
@@ -58,6 +59,9 @@ for _ = 1, 20 do
   local loop = {}
   loop[1] = loop
   raises("json: nested too deep", json.encode, loop)
+  for _, x in ipairs({ math.huge, -math.huge, 0 / 0 }) do
+    raises("json: nan and infinities aren't json", json.encode, { score = x })
+  end
 
   for _, cut in ipairs({ "", "  ", "[", "[1,", '{"a":', '{"a":1,', "-" }) do
     raises("json: the answer ends early", json.decode, cut)

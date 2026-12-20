@@ -209,7 +209,7 @@ const Encoder = struct {
     L: ?*State,
     w: *std.Io.Writer,
 
-    const Error = error{ WriteFailed, Deep };
+    const Error = error{ WriteFailed, Deep, NotFinite };
 
     /// the value at the absolute index i, as the lua encoder wrote it
     fn value(e: Encoder, i: c_int, depth: u16) Error!void {
@@ -245,20 +245,20 @@ const Encoder = struct {
         try w.writeByte('"');
     }
 
-    // tostring's text when it reads back as the same float, else %.17g
+    // tostring's text when it reads back as the same float, else %.17g. nan and infinities have no json, written
+    // they'd break every later read of the text
     fn number(e: Encoder, i: c_int) Error!void {
         const L = e.L;
         if (c.lua_isinteger(L, i) != 0) return e.w.print("{d}", .{c.lua_tointegerx(L, i, null)});
         const x = c.lua_tonumberx(L, i, null);
+        if (!std.math.isFinite(x)) return error.NotFinite;
         var buf: [64]u8 = undefined;
         var len: usize = @intCast(c.snprintf(&buf, buf.len, "%.14g", x));
-        if (std.math.isFinite(x)) {
-            if ((std.fmt.parseFloat(f64, buf[0..len]) catch unreachable) != x) {
-                len = @intCast(c.snprintf(&buf, buf.len, "%.17g", x));
-            } else if (std.mem.findNone(u8, buf[0..len], "-0123456789") == null) {
-                buf[len..][0..2].* = ".0".*;
-                len += 2;
-            }
+        if ((std.fmt.parseFloat(f64, buf[0..len]) catch unreachable) != x) {
+            len = @intCast(c.snprintf(&buf, buf.len, "%.17g", x));
+        } else if (std.mem.findNone(u8, buf[0..len], "-0123456789") == null) {
+            buf[len..][0..2].* = ".0".*;
+            len += 2;
         }
         try e.w.writeAll(buf[0..len]);
     }
@@ -312,6 +312,7 @@ fn encode(L: ?*State) callconv(.c) c_int {
     (Encoder{ .L = L, .w = &out.writer }).value(1, 0) catch |err| return api.raise(L, switch (err) {
         error.WriteFailed => "not enough memory",
         error.Deep => "json: nested too deep",
+        error.NotFinite => "json: nan and infinities aren't json",
     });
     api.pushBytes(L, out.written());
     return 1;
@@ -330,7 +331,8 @@ fn list(L: ?*State) callconv(.c) c_int {
 
 /// decode(text): json -> lua values, null as nil, integers as integers, lists carrying the LIST metatable. raises
 /// "json: the answer ends early", "json: a string never ends" or "json: a list never ends" for a cut text
-/// encode(value): tables, strings, numbers and booleans -> json, a table being a list when it has a [1] or LIST
+/// encode(value): tables, strings, numbers and booleans -> json, a table being a list when it has a [1] or LIST.
+/// raises "json: nan and infinities aren't json" for a number without json
 /// list(t): marks t (or a new table) as a list, so an empty one encodes as []
 pub fn open(L: *c.lua_State) void {
     c.lua_createtable(L, 0, 0);

@@ -78,6 +78,18 @@ export interface ReplayFrame {
   still?: boolean;
 }
 
+// a frame's clocks as the game read them (src/replay/root.zig's Clocks): mono and dsp in microseconds, the rest in
+// seconds or as Unity gives them
+export interface ReplayClocks {
+  mono: number;
+  dsp: number;
+  udt: number;
+  scale: number;
+  real: number;
+  music: number;
+  focus: boolean;
+}
+
 export const BEGAN = 0;
 const ENDED = 3;
 const CANCELED = 4;
@@ -86,6 +98,7 @@ export const lifted = (phase: number) => phase === ENDED || phase === CANCELED;
 // sizes of the packed structs coo.wasm reads and writes (src/wasm/replay.zig checks their offsets)
 const FRAME = 16;
 const TOUCH = 24;
+const CLOCKS = 40;
 
 // json loses -0 and the infinities: the header's floats cross as f64 before the json of the rest, in this order
 const FLOATS = ["accuracy", "duration", "refresh", "offset", "dpi"] as const;
@@ -126,10 +139,29 @@ export const replayHeader = (data: Uint8Array): ReplayHeader => {
 export function decodeReplay(
   data: Uint8Array,
   signed = false,
-): { header: ReplayHeader; frames: ReplayFrame[] } {
+): { header: ReplayHeader; frames: ReplayFrame[]; clocks: ReplayClocks[] } {
   reset();
   call("coo_replay_decode", ...bytes(data), +signed);
-  return { header: headerOf(0), frames: framesOf(1, 2) };
+  return { header: headerOf(0), frames: framesOf(1, 2), clocks: clocksOf(3) };
+}
+
+/** the clocks a call left packed in output slot `i` (Clocks[]) */
+function clocksOf(i: number): ReplayClocks[] {
+  const packed = viewOf(i);
+  const out = new Array<ReplayClocks>(packed.byteLength / CLOCKS);
+  for (let k = 0; k < out.length; k++) {
+    const at = k * CLOCKS;
+    out[k] = {
+      mono: Number(packed.getBigInt64(at, true)),
+      dsp: Number(packed.getBigInt64(at + 8, true)),
+      udt: packed.getFloat32(at + 16, true),
+      scale: packed.getFloat32(at + 20, true),
+      real: packed.getFloat32(at + 24, true),
+      music: packed.getFloat32(at + 28, true),
+      focus: packed.getUint8(at + 32) !== 0,
+    };
+  }
+  return out;
 }
 
 /** the frames a call left packed in output slots `frames` (Frame[]) and `touches` (Touch[]) */
@@ -168,9 +200,13 @@ export function publicReplay(data: Uint8Array): Uint8Array {
   return slot(0).slice();
 }
 
-// for the seeder (server/seed.ts): the other clocks are written as predicted from the delta times, nothing on the
-// site reads them. a position off the 1/1024 pixel grid is refused
-export function encodeReplay(header: ReplayHeader, frames: ReplayFrame[]): Uint8Array {
+// for the seeder (server/seed.ts): without `clocks`, they are written as predicted from the delta times, which the
+// site refuses as rebuilt. a position off the 1/1024 pixel grid is refused
+export function encodeReplay(
+  header: ReplayHeader,
+  frames: ReplayFrame[],
+  clocks: ReplayClocks[] = [],
+): Uint8Array {
   let count = 0;
   for (const frame of frames) count += frame.touches.length;
   const packed = new DataView(new ArrayBuffer(frames.length * FRAME));
@@ -190,12 +226,24 @@ export function encodeReplay(header: ReplayHeader, frames: ReplayFrame[]): Uint8
       touches.setUint8(to + 20, touch.phase);
     }
   });
+  const timed = new DataView(new ArrayBuffer(clocks.length * CLOCKS));
+  clocks.forEach((clock, k) => {
+    const at = k * CLOCKS;
+    timed.setBigInt64(at, BigInt(clock.mono), true);
+    timed.setBigInt64(at + 8, BigInt(clock.dsp), true);
+    timed.setFloat32(at + 16, clock.udt, true);
+    timed.setFloat32(at + 20, clock.scale, true);
+    timed.setFloat32(at + 24, clock.real, true);
+    timed.setFloat32(at + 28, clock.music, true);
+    timed.setUint8(at + 32, +clock.focus);
+  });
   reset();
   call(
     "coo_replay_encode",
     ...bytes(headerBytes(header)),
     ...bytes(new Uint8Array(packed.buffer)),
     ...bytes(new Uint8Array(touches.buffer)),
+    ...bytes(new Uint8Array(timed.buffer)),
   );
   return slot(0).slice();
 }

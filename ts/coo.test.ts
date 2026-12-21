@@ -100,11 +100,15 @@ test("decodeReplay gives the old lua's decode and encodeReplay keeps it", () => 
     // an upload's last 96 bytes are its key and signature, which `signed` leaves out
     const signed = new Uint8Array(file.length + 96);
     signed.set(file);
-    expect(decodeReplay(signed, true)).toEqual({ header, frames });
+    const { clocks, ...decoded } = decodeReplay(signed, true);
+    expect(decoded).toEqual({ header, frames });
+    expect(clocks).toHaveLength(frames.length);
     // the version is the oldest that holds the header, the clocks are written again, events are not kept
     const again = decodeReplay(encodeReplay(header, frames));
     expect({ ...again.header, version: 0 }).toEqual({ ...header, version: 0 });
     expect(again.frames).toEqual(frames.map(({ still: _, ...frame }) => frame));
+    // clocks given to the encoder are kept as they are
+    expect(decodeReplay(encodeReplay(header, frames, clocks)).clocks).toEqual(clocks);
   }
   expect(() => decodeReplay(new TextEncoder().encode("PIGEO"))).toThrow();
 });
@@ -144,7 +148,8 @@ test("judge whole and through createJudge in chunks of 30 frames", () => {
     if (plain) {
       const judged = judge(phc, play);
       expect(judged).toMatchObject({ header: screen });
-      expect(judged).toMatchObject(decodeReplay(play));
+      const { clocks: _, ...decoded } = decodeReplay(play);
+      expect(judged).toMatchObject(decoded);
       expectGolden(judged.result, golden);
     }
     // encodeReplay keeps no pause, so a play with one is fed as its own file in one chunk

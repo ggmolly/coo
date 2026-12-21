@@ -123,9 +123,9 @@ fn structs(comptime T: type, ptr: u32, len: u32) ?[]T {
     return all;
 }
 
-/// the header as `json` writes it, Frame[] and Touch[] packed as coo_replay_decode leaves them. slot 0: the replay
-/// bytes
-export fn coo_replay_encode(header_ptr: u32, header_len: u32, frames_ptr: u32, frames_len: u32, touches_ptr: u32, touches_len: u32) u32 {
+/// the header as `json` writes it, Frame[], Touch[] and Clocks[] packed as coo_replay_decode leaves them, no clocks
+/// for clocks as predicted from the delta times. slot 0: the replay bytes
+export fn coo_replay_encode(header_ptr: u32, header_len: u32, frames_ptr: u32, frames_len: u32, touches_ptr: u32, touches_len: u32, clocks_ptr: u32, clocks_len: u32) u32 {
     const arena = abi.arena();
     var diag: base.Diagnostic = .{};
     const given = abi.input(header_ptr, header_len);
@@ -135,10 +135,12 @@ export fn coo_replay_encode(header_ptr: u32, header_len: u32, frames_ptr: u32, f
     const head = headers.gather(arena, Object{ .floats = given[0..FLOATS], .map = tree }, &diag) catch |err| return abi.fail(err, &diag);
     const frames = structs(replay.Frame, frames_ptr, frames_len) orelse return abi.refuse(replay.MALFORMED);
     const touches = structs(replay.Touch, touches_ptr, touches_len) orelse return abi.refuse(replay.MALFORMED);
+    const clocks = if (clocks_len == 0) null else structs(replay.Clocks, clocks_ptr, clocks_len) orelse return abi.refuse(replay.MALFORMED);
+    if (clocks) |all| if (all.len != frames.len) return abi.refuse(replay.MALFORMED);
     // a byte js wrote is not a bool
     for (frames) |*frame| frame.still = false;
     var out: std.ArrayList(u8) = .empty;
-    replay.encodeAs(arena, &.{ .header = head, .frames = frames, .touches = touches, .clocks = null, .events = &.{} }, head.version, &out, &diag) catch |err|
+    replay.encodeAs(arena, &.{ .header = head, .frames = frames, .touches = touches, .clocks = clocks, .events = &.{} }, head.version, &out, &diag) catch |err|
         return abi.fail(err, &diag);
     abi.out(0, out.items);
     return 0;

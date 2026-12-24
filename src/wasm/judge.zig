@@ -15,19 +15,21 @@ comptime {
     for (std.meta.fieldNames(@TypeOf(offsets))) |name| std.debug.assert(@offsetOf(judge.Hit, name) == @field(offsets, name));
 }
 
-/// the result packed: score, maxcombo, perfect, good, bad, miss, early, late, the count of hits and of the timeline
-/// as 10 f64, then Hit[], then the timeline as 3 f64 each
+/// the result packed: score, maxcombo, perfect, good, bad, miss, early, late, frozen, the count of hits and of the
+/// timeline as 11 f64, then Hit[], then the timeline as 3 f64 each
 fn pack(result: judge.Result) base.Error![]const u8 {
     const hits = std.mem.sliceAsBytes(result.hits);
     const timeline = std.mem.sliceAsBytes(result.timeline);
-    const out = try abi.arena().alignedAlloc(u8, .of(f64), 80 + hits.len + timeline.len);
-    const head = [10]f64{
-        result.score, result.maxcombo, result.perfect, result.good,                    result.bad,
-        result.miss,  result.early,    result.late,    @floatFromInt(result.hits.len), @floatFromInt(result.timeline.len),
+    const head = [_]f64{
+        result.score,                       result.maxcombo, result.perfect, result.good,   result.bad,
+        result.miss,                        result.early,    result.late,    result.frozen, @floatFromInt(result.hits.len),
+        @floatFromInt(result.timeline.len),
     };
-    @memcpy(out[0..80], std.mem.asBytes(&head));
-    @memcpy(out[80..][0..hits.len], hits);
-    @memcpy(out[80 + hits.len ..], timeline);
+    const size = @sizeOf(@TypeOf(head));
+    const out = try abi.arena().alignedAlloc(u8, .of(f64), size + hits.len + timeline.len);
+    @memcpy(out[0..size], std.mem.asBytes(&head));
+    @memcpy(out[size..][0..hits.len], hits);
+    @memcpy(out[size + hits.len ..], timeline);
     return out;
 }
 

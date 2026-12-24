@@ -33,6 +33,9 @@ export function timingAccuracy(hits: Hit[], mods = 0): number | null {
 }
 
 export interface Result extends Tally {
+  // the score a miss made while touching a block area leaves a play of chapter 9's story with, as the game freezes it
+  // there. a replay doesn't say it was one: its header then has this score
+  frozen?: number;
   hits: Hit[];
   // [song time, combo, score] after each frame that changed them, for the viewer
   timeline: [number, number, number][];
@@ -44,17 +47,18 @@ export type Screen = Pick<
   "mods" | "seed" | "mirror" | "challenge" | "width" | "height" | "dpi"
 >;
 
-// the packed result src/wasm/judge.zig leaves: the tally, the counts of hits and of the timeline as 10 f64, then
-// hits of 40 bytes, then the timeline as 3 f64 each
+// the packed result src/wasm/judge.zig leaves: the tally, the frozen score, the counts of hits and of the timeline as
+// 11 f64, then hits of 40 bytes, then the timeline as 3 f64 each
 const TALLY = ["score", "maxcombo", "perfect", "good", "bad", "miss", "early", "late"] as const;
 const HIT = 40;
 
 function resultOf(i: number): Result {
   const data = slot(i);
   const packed = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const hits = new Array<Hit>(packed.getFloat64(64, true));
-  const timeline = new Array<[number, number, number]>(packed.getFloat64(72, true));
-  let at = 80;
+  const frozen = packed.getFloat64(64, true);
+  const hits = new Array<Hit>(packed.getFloat64(72, true));
+  const timeline = new Array<[number, number, number]>(packed.getFloat64(80, true));
+  let at = 88;
   for (let k = 0; k < hits.length; k++, at += HIT)
     hits[k] = {
       line: packed.getUint32(at + 24, true),
@@ -72,6 +76,7 @@ function resultOf(i: number): Result {
       packed.getFloat64(at + 16, true),
     ];
   const result = { hits, timeline } as Result;
+  if (!Number.isNaN(frozen)) result.frozen = frozen;
   TALLY.forEach((name, k) => (result[name] = packed.getFloat64(k * 8, true)));
   return result;
 }

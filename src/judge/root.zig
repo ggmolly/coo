@@ -56,6 +56,9 @@ pub const Result = struct {
     miss: f64,
     early: f64,
     late: f64,
+    /// the score PetrichorLevelMod leaves the play with: a miss while a finger is in a block area freezes it. only
+    /// chapter 9's story loads it and replays don't say when. NaN without such a miss
+    frozen: f64,
     /// song time, combo, score after each frame that changed them
     timeline: []const [3]f64,
     hits: []const Hit,
@@ -255,6 +258,9 @@ pub const Judge = struct {
     seen: [2]?f64 = .{ null, null },
     fingers: std.ArrayList(Finger) = .empty,
     blocked: std.ArrayList(i32) = .empty,
+    // whether a live touch was in a block area at the last CheckBlocks
+    touching: bool = false,
+    frozen: f64 = std.math.nan(f64),
     hits: std.ArrayList(Hit) = .empty,
     timeline: std.ArrayList([3]f64) = .empty,
     tally: [8]f64 = @splat(0),
@@ -516,6 +522,9 @@ pub const Judge = struct {
             .hasHit = hit != null,
             .hasOffset = late != null,
         });
+        // ScoreControl.Update runs after the notes: the frozen score is the last frame's
+        if (judgement == MISS and self.touching and std.math.isNan(self.frozen))
+            self.frozen = if (self.timeline.getLastOrNull()) |last| last[2] else 0;
         self.tally[2 + judgement] += 1;
         if (judgement == BAD or judgement == MISS) self.combo = 0 else self.combo += 1;
         if (judgement == GOOD) {
@@ -674,11 +683,15 @@ pub const Judge = struct {
             // JudgeControl.CheckBlocks: a live touch in an enabled area loses its finger. the areas move in their own
             // Update after it, so they stand where the last frame drew them
             if (self.areas.len > 0) {
+                self.touching = false;
                 for (touches) |touch| {
-                    if (replay.lifted(touch.phase) or has(self.blocked.items, touch.id)) continue;
-                    const x, const y = self.toWorld(touch.x, touch.y);
-                    if (blocks.blocking(self.areas, now, self.before, x, y, self.areaW, 10, INSET))
+                    if (replay.lifted(touch.phase)) continue;
+                    if (!has(self.blocked.items, touch.id)) {
+                        const x, const y = self.toWorld(touch.x, touch.y);
+                        if (!blocks.blocking(self.areas, now, self.before, x, y, self.areaW, 10, INSET)) continue;
                         try self.blocked.append(self.gpa, touch.id);
+                    }
+                    self.touching = true;
                 }
                 var k: usize = 0;
                 for (self.fingers.items) |finger| if (!has(self.blocked.items, finger.id)) {
@@ -973,6 +986,7 @@ pub const Judge = struct {
             .miss = t[5],
             .early = t[6],
             .late = t[7],
+            .frozen = self.frozen,
             .timeline = self.timeline.items,
             .hits = self.hits.items,
         };

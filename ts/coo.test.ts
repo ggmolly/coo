@@ -15,6 +15,7 @@ import {
   encodePhc,
   encodeReplay,
   judge,
+  outcome,
   replayHeader,
   session,
   timingAccuracy,
@@ -223,6 +224,12 @@ test("an editor session of steps.json gives the lua's document, undone gives alt
   delete want.blockAreaList;
   if (start.blocks) want.blockAreaList = start.blocks;
   expect(bake(s.state.doc)).toEqual(want);
+});
+
+test("two ends of the link agree on stamps of the server's clock", () => {
+  const have = { id: "a", name: "A", edited: 1, count: 3, n: 1766666666004, dirty: false, ahead: 0, v: 2 };
+  expect(outcome(have, have)).toEqual({ do: "live" });
+  expect(outcome(have, { ...have, n: have.n + 1 })).toEqual({ do: "snap", from: "window" });
 });
 
 test("valueAt and pose follow the lua's tracks in both orders", () => {

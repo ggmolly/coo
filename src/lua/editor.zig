@@ -1561,7 +1561,7 @@ fn have(L: ?*State, i: c_int) Fail!editor.Have {
         .name = try string(L, i, "name"),
         .edited = try number(L, i, "edited"),
         .count = try whole(L, i, "count"),
-        .n = try whole(L, i, "n"),
+        .n = try number(L, i, "n"),
         .dirty = try flag(L, i, "dirty"),
         .ahead = try whole(L, i, "ahead"),
         // the ends before versions were told are the first

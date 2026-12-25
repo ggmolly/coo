@@ -426,7 +426,7 @@ const Args = struct {
             .name = try of.text(1),
             .edited = try of.num(2),
             .count = try of.int(u32, 3),
-            .n = try of.int(u32, 4),
+            .n = try of.num(4),
             .dirty = dirty.bool,
             .ahead = try of.int(u32, 5),
             // the ends before versions were told are the first

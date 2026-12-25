@@ -21,8 +21,9 @@ pub const TEXT = 12000;
 /// what an end's ops and messages are: two ends of another version can't pair
 pub const VERSION = 2;
 
-/// id is "" for none, ahead counts the transactions the server didn't ack yet, v is the end's VERSION
-pub const Have = struct { id: []const u8, name: []const u8, edited: f64, count: u32, n: u32, dirty: bool, ahead: u32, v: u32 = VERSION };
+/// id is "" for none, n is the server's last stamp seen (from its clock in ms, over a u32), ahead counts the
+/// transactions it didn't ack yet, v is the end's VERSION
+pub const Have = struct { id: []const u8, name: []const u8, edited: f64, count: u32, n: f64, dirty: bool, ahead: u32, v: u32 = VERSION };
 
 /// live, open by a side, ask (the project when the two ids differ, else the version), snap from a side, or update
 /// the side of an older version

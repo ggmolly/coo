@@ -217,6 +217,7 @@ pub const Clock = struct {
 /// the bpm list's marks: ipairs(bpms), each { startTime, bpm }. a bpm is only read as a number by the next mark
 pub fn newClock(arena: Allocator, bpms: Value, diag: *Diagnostic) Error!Clock {
     const list = base.items(bpms);
+    if (list.len == 0) return diag.refuse("malformed");
     const marks = try arena.alloc(Mark, list.len);
     for (list, marks, 0..) |b, *m, i| {
         const at = try beat(get(b, "startTime"), diag);

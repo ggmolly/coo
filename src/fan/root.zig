@@ -190,6 +190,16 @@ fn treeOf(a: Allocator, file: []const u8) !base.Value {
     return base.parse(a, out.written());
 }
 
+// a site may give anything as a chart: an empty file, its error page
+test "a chart without a bpm is refused" {
+    for ([_][]const u8{ "", "<html></html>", "{\"META\":{\"RPEVersion\":140},\"BPMList\":[],\"judgeLineList\":[]}" }) |chart| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.Refused, official(arena.allocator(), chart, &.{ .info = .null, .offset = 0 }, &diag));
+    }
+}
+
 // as the old rpe.lua and pec.lua were given a .pez: its manifest and offset, no other file
 test "fixtures convert to the old path's charts" {
     const cases = [_][3][]const u8{

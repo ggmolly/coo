@@ -17,6 +17,7 @@ const Track = doc_zig.Track;
 const List = doc_zig.List;
 const TPB = doc_zig.TPB;
 const time = @import("time.zig");
+const edit = @import("edit.zig");
 
 /// RPE's screen in pixels, and a note's x unit in them
 const W = fan.bake.W;
@@ -320,9 +321,10 @@ pub fn writeExtra(doc: *const Doc, w: *Writer) Writer.Error!bool {
         try w.writeAll(",\"end\":");
         try triple(w, e.end);
         try w.writeAll(",\"shader\":");
-        // a file of the package is named from its root
-        try w.writeAll(if (doc.where(e.shader) != null) "\"/" else "\"");
-        try std.json.Stringify.encodeJsonStringChars(doc.text(e.shader), .{}, w);
+        // a file is named from the package's root, one the project lacks too: only its effect is left out
+        const shader = doc.text(e.shader);
+        try w.writeAll(if (doc.where(e.shader) != null or edit.preset(shader) == null) "\"/" else "\"");
+        try std.json.Stringify.encodeJsonStringChars(shader, .{}, w);
         try w.writeByte('"');
         try w.print(",\"global\":{},\"vars\":{{", .{e.global});
         try vars(doc, e.id, null, w);
@@ -766,4 +768,9 @@ test "a chart opened then written converts as the chart itself" {
     try std.testing.expect(std.mem.find(u8, baked.extras.?, "\"looks\":[{\"above\":1,\"i\":0,\"size\":1.5}") != null);
     try std.testing.expect(std.mem.find(u8, baked.extras.?, "\"shader\":\"glitch\"") != null);
     try std.testing.expectEqual(want.lines[1].above.len + want.lines[1].below.len, baked.lines[1].above.len + baked.lines[1].below.len);
+
+    // an effect whose shader's file is gone is left out alone
+    try doc.effects.append(gpa, .{ .id = try doc.intern("gone"), .start = 0, .end = 960, .shader = try doc.intern("gone.glsl") });
+    baking.forget(&cache, null);
+    try std.testing.expectEqualStrings(baked.extras.?, (try baking.bake(a, &doc, &cache)).extras.?);
 }
